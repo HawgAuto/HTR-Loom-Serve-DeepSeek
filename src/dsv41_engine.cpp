@@ -2,6 +2,7 @@
 #include "dsv41_engine.hpp"
 #include "dsv41_dspark.hpp"
 #include "dsv41_npu_shared.hpp"
+#include "prefix_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -380,6 +381,7 @@ struct EngineAux {
   htr::HrxBuffer b_cand_mask_full;
   // Exact-BMW-CSA2 per-kv_src block-64 min/max pools (512 B/block = 8 B/slot).
   std::array<htr::HrxBuffer, 4> idx_bmw_pool;
+  std::array<size_t, 4> bmw_slot_stride_bytes{0, 0, 0, 0};
   std::vector<std::array<int, 4>> bmw_valid_slots;
   int max_bmw_blks = 0;
   htr::HrxBuffer b_bmw_ub;   // [idx_t, max_bmw_blks] F32
@@ -606,8 +608,12 @@ void Dsv41Engine::init_rope_freqs() {
       }
       hf[i] = freq;
     }
-    // Optional table-free FP64-turns RoPE (512 B total vs 512 MiB @ 1M; 0/704 BF16 flips!).
-    const bool rope_cw = (std::getenv("DSV41_ROPE_CW") != nullptr && std::getenv("DSV41_ROPE_CW")[0] == '1');
+    // Table-free FP64-turns RoPE (512 B total vs 512 MiB @ 1M; 0/704 BF16 flips!).
+    // Default ON when max_seq_len >= 128K (override via DSV41_ROPE_CW=0|1).
+    const char* rope_cw_env = std::getenv("DSV41_ROPE_CW");
+    const bool rope_cw = (rope_cw_env && *rope_cw_env)
+                             ? (rope_cw_env[0] != '0')
+                             : (opts_.max_seq_len >= 131072);
     if (aux.has_batch_rope && !rope_cw) {
       const int n_pos = std::max(1, opts_.max_seq_len);
       const size_t tab_bytes =
@@ -701,7 +707,18 @@ void Dsv41Engine::alloc_runtime_buffers() {
     return (v == 272 || v == 512) ? static_cast<size_t>(v) : 512u;
   }();
 
-  const size_t idx_t = std::min(T, static_cast<size_t>(512));
+  // Dynamically strip-chunk b_idx_scores_ <= 132 MiB so 1M ctx uses 128 MiB (idx_strip=32, aliased in b_arena_)
+  // instead of 2048 MiB un-stripped; <=64K ctx stays at idx_strip=512 with zero change.
+  const size_t row_score_bytes = std::max<size_t>(1, static_cast<size_t>(max_comp_cap_) * sizeof(float));
+  size_t strip_cap = (132u << 20) / row_score_bytes;
+  if (strip_cap >= 512) strip_cap = 512;
+  else if (strip_cap >= 256) strip_cap = 256;
+  else if (strip_cap >= 128) strip_cap = 128;
+  else if (strip_cap >= 64) strip_cap = 64;
+  else if (strip_cap >= 32) strip_cap = 32;
+  else strip_cap = std::max<size_t>(1, strip_cap);
+  const size_t idx_t = std::min(T, strip_cap);
+  idx_strip_ = static_cast<int>(std::max<size_t>(1, idx_t));
   const size_t cb_stride = static_cast<size_t>((max_comp_cap_ + 63) >> 6);
   const bool lean_sh = htr_.use_iu8_dense() && htr_.has_dense_swiglu_i8() &&
                        (std::getenv("DSV41_NO_FUSED_SH") == nullptr || std::atoi(std::getenv("DSV41_NO_FUSED_SH")) == 0);
@@ -720,9 +737,10 @@ void Dsv41Engine::alloc_runtime_buffers() {
       ? std::max(T * 8u * 4352u, max_logits_t * 2u * static_cast<size_t>(D) * sizeof(uint16_t))
       : std::max(T * static_cast<size_t>(D), T * static_cast<size_t>(H) * HD) * sizeof(uint16_t);
   const size_t idx_scores_bytes = idx_t * static_cast<size_t>(max_comp_cap_) * sizeof(float);
-  if (idx_scores_bytes > (128u << 20)) {
-    std::fprintf(stderr, "[WARN] b_idx_scores_ is %.1f MiB (max_comp_cap_=%d); enable strip-chunked BMW indexer to cap <=32 MiB.\n",
-                 static_cast<double>(idx_scores_bytes) / (1024.0 * 1024.0), max_comp_cap_);
+  if (idx_strip_ < 512) {
+    std::printf("[IDX_STRIP] max_comp_cap=%d idx_strip=%d b_idx_scores=%.1f MiB\n",
+                max_comp_cap_, idx_strip_,
+                static_cast<double>(idx_scores_bytes) / (1024.0 * 1024.0));
   }
 
   // Persistent per-pool BMW buffers (exact per-pool comp_kv_cap(k) instead of cr=1 for all 4 pools!)
@@ -734,6 +752,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
       const int k_cap = std::max(1, static_cast<int>(comp_kv_slot_bytes(k) / 288u));
       const int k_blks = std::max(1, (k_cap + 63) >> 6);
       const size_t bmw_slot_bytes = static_cast<size_t>(k_blks) * bmw_blk_bytes;
+      aux_b.bmw_slot_stride_bytes[static_cast<size_t>(k)] = bmw_slot_bytes;
       aux_b.idx_bmw_pool[static_cast<size_t>(k)] = alloc_dev(static_cast<size_t>(max_seqs_) * bmw_slot_bytes);
     }
     aux_b.b_bmw_ub   = alloc_dev(std::max<size_t>(4096, idx_t * static_cast<size_t>(aux_b.max_bmw_blks) * 4u));
@@ -794,8 +813,8 @@ void Dsv41Engine::alloc_runtime_buffers() {
   add_item(b_idx_k_tmp_,   T * Config::INDEX_HEAD_DIM * sizeof(uint16_t), 9, 16);
   add_item(b_idx_q_,       idx_t * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * sizeof(uint16_t), 10, 16);
   add_item(b_idx_w_,       idx_t * Config::INDEX_N_HEADS * sizeof(float), 10, 16);
-  // Keep b_idx_scores_ aliased when <= 128 MiB; separate only if huge (1M un-stripped).
-  if (idx_scores_bytes <= (128u << 20)) {
+  // Keep b_idx_scores_ aliased in b_arena_ when <= 136 MiB (includes 1M strip=32 at 128.0 MiB!).
+  if (idx_scores_bytes <= (136u << 20)) {
     add_item(b_idx_scores_, idx_scores_bytes, 11, 16);
   } else {
     b_idx_scores_ = alloc_dev(idx_scores_bytes);
@@ -1661,7 +1680,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
         comp_idx_ptr = &b_comp_idxs_;
         if (lw.has_indexer) {
           if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
-          constexpr int kIdxStrip = 512;
+          const int kIdxStrip = std::max(1, idx_strip_);
           const bool cm_active =
               (comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
           const bool use_cm = cm_active && (l > Config::CANDIDATE_SOURCE_LAYER);
@@ -1704,7 +1723,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                 static_cast<size_t>(slot) < aux.bmw_valid_slots.size() &&
                 aux.b_bmw_ub && aux.b_bmw_seed && aux.b_bmw_surv) {
               const size_t bmw_slot_off =
-                  static_cast<size_t>(slot) * static_cast<size_t>(aux.max_bmw_blks) * 512u;
+                  static_cast<size_t>(slot) * aux.bmw_slot_stride_bytes[static_cast<size_t>(kv_src)];
               int& valid_s = aux.bmw_valid_slots[static_cast<size_t>(slot)][static_cast<size_t>(kv_src)];
               if (comp_len > valid_s) {
                 const int blk0 = valid_s >> 6;
@@ -2218,15 +2237,138 @@ void Dsv41Engine::prefill(const std::vector<int32_t>& prompt_tokens,
           true, out_logits, hook);
 }
 
+void Dsv41Engine::export_kv_page(int slot, int block_idx, KvPage128* dst) const {
+  if (!dst) throw std::runtime_error("Dsv41Engine::export_kv_page: null dst");
+  if (slot < 0 || slot >= max_seqs_) {
+    throw std::runtime_error("Dsv41Engine::export_kv_page: slot out of range");
+  }
+  if (block_idx < 0 || (block_idx + 1) * static_cast<int>(kPrefixBlockSize) > max_comp_cap_) {
+    throw std::runtime_error("Dsv41Engine::export_kv_page: block_idx out of range");
+  }
+  for (int k = 0; k < 3; ++k) {
+    const size_t c_off = static_cast<size_t>(slot) * comp_kv_slot_bytes(k) +
+                         static_cast<size_t>(block_idx) * kCr2SlotsPerPage * kCompKvSlotBytes;
+    const size_t i_off = static_cast<size_t>(slot) * idx_k_slot_bytes(k) +
+                         static_cast<size_t>(block_idx) * kCr2SlotsPerPage * kIdxKSlotBytes;
+    std::memcpy(dst->comp_kv_cr2[k],
+                static_cast<const uint8_t*>(comp_kv_pool_[static_cast<size_t>(k)].host_ptr()) + c_off,
+                kCr2SlotsPerPage * kCompKvSlotBytes);
+    std::memcpy(dst->idx_k_cr2[k],
+                static_cast<const uint8_t*>(idx_k_pool_[static_cast<size_t>(k)].host_ptr()) + i_off,
+                kCr2SlotsPerPage * kIdxKSlotBytes);
+  }
+  {
+    const size_t c_off = static_cast<size_t>(slot) * comp_kv_slot_bytes(3) +
+                         static_cast<size_t>(block_idx) * kCr1SlotsPerPage * kCompKvSlotBytes;
+    const size_t i_off = static_cast<size_t>(slot) * idx_k_slot_bytes(3) +
+                         static_cast<size_t>(block_idx) * kCr1SlotsPerPage * kIdxKSlotBytes;
+    std::memcpy(dst->comp_kv_cr1,
+                static_cast<const uint8_t*>(comp_kv_pool_[3].host_ptr()) + c_off,
+                kCr1SlotsPerPage * kCompKvSlotBytes);
+    std::memcpy(dst->idx_k_cr1,
+                static_cast<const uint8_t*>(idx_k_pool_[3].host_ptr()) + i_off,
+                kCr1SlotsPerPage * kIdxKSlotBytes);
+  }
+  std::memset(dst->bmw_v2_cr2, 0, sizeof(dst->bmw_v2_cr2));
+  std::memset(dst->bmw_v2_cr1, 0, sizeof(dst->bmw_v2_cr1));
+}
+
+void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>& pages,
+                                  const int32_t* prefix_tokens, int prefix_len,
+                                  const WinKvSnapshot* win_snap) {
+  if (slot < 0 || slot >= max_seqs_) {
+    throw std::runtime_error("Dsv41Engine::import_kv_pages: slot out of range");
+  }
+  if (prefix_len < 0 || (prefix_len % static_cast<int>(kPrefixBlockSize)) != 0 ||
+      static_cast<size_t>(prefix_len / static_cast<int>(kPrefixBlockSize)) != pages.size() ||
+      prefix_len > opts_.max_seq_len) {
+    throw std::runtime_error("Dsv41Engine::import_kv_pages: invalid prefix_len/pages");
+  }
+  reset_slot(slot);
+  for (size_t b = 0; b < pages.size(); ++b) {
+    const KvPage128* pg = pages[b];
+    if (!pg) throw std::runtime_error("Dsv41Engine::import_kv_pages: null page");
+    for (int k = 0; k < 3; ++k) {
+      const size_t c_off = static_cast<size_t>(slot) * comp_kv_slot_bytes(k) +
+                           b * kCr2SlotsPerPage * kCompKvSlotBytes;
+      const size_t i_off = static_cast<size_t>(slot) * idx_k_slot_bytes(k) +
+                           b * kCr2SlotsPerPage * kIdxKSlotBytes;
+      std::memcpy(static_cast<uint8_t*>(comp_kv_pool_[static_cast<size_t>(k)].host_ptr()) + c_off,
+                  pg->comp_kv_cr2[k], kCr2SlotsPerPage * kCompKvSlotBytes);
+      std::memcpy(static_cast<uint8_t*>(idx_k_pool_[static_cast<size_t>(k)].host_ptr()) + i_off,
+                  pg->idx_k_cr2[k], kCr2SlotsPerPage * kIdxKSlotBytes);
+    }
+    {
+      const size_t c_off = static_cast<size_t>(slot) * comp_kv_slot_bytes(3) +
+                           b * kCr1SlotsPerPage * kCompKvSlotBytes;
+      const size_t i_off = static_cast<size_t>(slot) * idx_k_slot_bytes(3) +
+                           b * kCr1SlotsPerPage * kIdxKSlotBytes;
+      std::memcpy(static_cast<uint8_t*>(comp_kv_pool_[3].host_ptr()) + c_off,
+                  pg->comp_kv_cr1, kCr1SlotsPerPage * kCompKvSlotBytes);
+      std::memcpy(static_cast<uint8_t*>(idx_k_pool_[3].host_ptr()) + i_off,
+                  pg->idx_k_cr1, kCr1SlotsPerPage * kIdxKSlotBytes);
+    }
+  }
+  if (win_snap && win_snap->num_layers > 0) {
+    const size_t wbytes = win_kv_slot_bytes();
+    const size_t woff = static_cast<size_t>(slot) * wbytes;
+    const int nl = std::min(win_snap->num_layers, Config::NUM_LAYERS);
+    if (win_snap->data.size() >= static_cast<size_t>(nl) * wbytes) {
+      for (int l = 0; l < nl; ++l) {
+        std::memcpy(static_cast<uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + woff,
+                    win_snap->data.data() + static_cast<size_t>(l) * wbytes, wbytes);
+      }
+    }
+  }
+  if (prefix_tokens && prefix_len > 0) {
+    push_slot_engram_hist(slot, prefix_tokens, prefix_len);
+  }
+  slots_[static_cast<size_t>(slot)].cur_pos = prefix_len;
+}
+
+void Dsv41Engine::capture_win_kv(int slot, int num_layers, WinKvSnapshot& dst) const {
+  if (slot < 0 || slot >= max_seqs_) {
+    throw std::runtime_error("Dsv41Engine::capture_win_kv: slot out of range");
+  }
+  if (ctx_) ctx_->sync();
+  const int nl = std::max(0, std::min(num_layers, Config::NUM_LAYERS));
+  const size_t wbytes = win_kv_slot_bytes();
+  const size_t woff = static_cast<size_t>(slot) * wbytes;
+  dst.num_layers = nl;
+  dst.data.resize(static_cast<size_t>(nl) * wbytes);
+  for (int l = 0; l < nl; ++l) {
+    std::memcpy(dst.data.data() + static_cast<size_t>(l) * wbytes,
+                static_cast<const uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + woff,
+                wbytes);
+  }
+}
+
 void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* out_logits,
                                std::atomic<bool>* cancelled) {
-  reset_slot(slot);
+  prefill_slot_from_prefix(slot, tokens, T, /*prefix_len=*/0, /*has_full_win40=*/false,
+                           out_logits, cancelled, -1, nullptr, nullptr);
+}
+
+void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int T,
+                                           int prefix_len, bool has_full_win40,
+                                           float* out_logits,
+                                           std::atomic<bool>* cancelled,
+                                           int enc_checkpoint_pos,
+                                           WinKvSnapshot* out_enc_win20,
+                                           WinKvSnapshot* out_end_win) {
+  if (prefix_len <= 0) {
+    reset_slot(slot);
+    prefix_len = 0;
+  }
   if (!tokens || T <= 0) return;
   if (slot < 0 || slot >= max_seqs_) {
     throw std::runtime_error("Dsv41Engine::prefill_slot: slot out of range");
   }
   if (T > opts_.max_seq_len) {
     throw std::runtime_error("Dsv41Engine::prefill_slot: sequence length exceeds max_seq_len");
+  }
+  if (prefix_len >= T || (prefix_len % static_cast<int>(kPrefixBlockSize)) != 0) {
+    throw std::runtime_error("Dsv41Engine::prefill_slot_from_prefix: invalid prefix_len");
   }
 
   auto& aux = get_aux(this);
@@ -2235,6 +2377,8 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
     ~ClearHintGuard() { a.next_engram_tails = nullptr; a.next_engram_n = 0; }
   } clear_hint{aux};
 
+  const int rem_total = T - prefix_len;
+  const int comp_base = std::max(0, prefix_len - 3);
   // Precompute compressed token IDs when Engram is ready so chunk N+1 can be warmed
   // during chunk N's post-L14 GPU execution.
   std::vector<int64_t> comp_ids;
@@ -2245,24 +2389,26 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
       const int p = start + i;
       std::array<int64_t, 4> t4{-1, -1, -1, -1};
       for (int k = 0; k < 4 && p >= k; ++k) {
-        t4[static_cast<size_t>(k)] = comp_ids[static_cast<size_t>(p - k)];
+        t4[static_cast<size_t>(k)] = comp_ids[static_cast<size_t>(p - k - comp_base)];
       }
       dst[static_cast<size_t>(i)] = t4;
     }
   };
-  if (engram_.ready() && T > max_t_) {
-    comp_ids.resize(static_cast<size_t>(T));
-    for (int i = 0; i < T; ++i) {
-      comp_ids[static_cast<size_t>(i)] = engram_.compress_token(tokens[i]);
+  if (engram_.ready() && rem_total > max_t_) {
+    comp_ids.resize(static_cast<size_t>(T - comp_base));
+    for (int i = comp_base; i < T; ++i) {
+      comp_ids[static_cast<size_t>(i - comp_base)] = engram_.compress_token(tokens[i]);
     }
   }
 
   const int n_layers = weights_.loaded_layers();
   // DeepInfer #6: YOCO-native DSpark requires tail >= SLIDING_WINDOW (128) so draft SWA ring stays full.
   const int eff_ced_tail = dspark_ready() ? std::max(ced_tail_, Config::SLIDING_WINDOW) : ced_tail_;
-  const bool use_ced = (ced_tail_ > 0 && T > eff_ced_tail && n_layers == Config::NUM_LAYERS);
+  const bool use_full_40l_fast = (prefix_len > 0 && has_full_win40 && rem_total <= eff_ced_tail);
+  const bool use_ced = (!use_full_40l_fast && ced_tail_ > 0 && rem_total >= eff_ced_tail &&
+                        T > eff_ced_tail && n_layers == Config::NUM_LAYERS);
   if (!use_ced) {
-    int done = 0;
+    int done = prefix_len;
     while (done < T) {
       const int chunk = std::min(max_t_, T - done);
       const bool is_last = (done + chunk == T);
@@ -2283,11 +2429,15 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
       aux.next_engram_n = 0;
       done += chunk;
     }
+    if (out_end_win && (T % static_cast<int>(kPrefixBlockSize)) == 0 &&
+        !(cancelled && cancelled->load(std::memory_order_relaxed))) {
+      capture_win_kv(slot, n_layers, *out_end_win);
+    }
     return;
   }
 
   // ---- CED (Chunked Encoder-Decoder) L20..L39 Decoder-Tail Replay ----
-  // 1. Encoder pass over all tokens [0..T-1]: run L00..L19 + L20 compressor ONLY
+  // 1. Encoder pass over tokens [prefix_len..T-1]: run L00..L19 + L20 compressor ONLY
   //    (bit-exact comp_kv_pool_[3] & idx_k_pool_[3] for ALL tokens!), stash final
   //    ced_tail_ rows of L19 output into b_ced_stash_h_ (10 MiB).
   constexpr int D = Config::HIDDEN_SIZE;
@@ -2300,9 +2450,9 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
   const size_t idx_k_slot_off20 = static_cast<size_t>(slot) * idx_k_slot_bytes(kv_src20);
 
   if (engram_.ready() && comp_ids.empty()) {
-    comp_ids.resize(static_cast<size_t>(T));
-    for (int i = 0; i < T; ++i) {
-      comp_ids[static_cast<size_t>(i)] = engram_.compress_token(tokens[i]);
+    comp_ids.resize(static_cast<size_t>(T - comp_base));
+    for (int i = comp_base; i < T; ++i) {
+      comp_ids[static_cast<size_t>(i - comp_base)] = engram_.compress_token(tokens[i]);
     }
   }
   static const int ramp0_t = []() {
@@ -2312,17 +2462,20 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
   }();
   auto chunk_len_at = [&](int p0) -> int {
     int rem = T - p0;
-    if (p0 == 0 && engram_.ready() && ramp0_t > 0 && ramp0_t < max_t_ && T > max_t_) {
-      return std::min(ramp0_t, rem);
+    int c = (p0 == prefix_len && engram_.ready() && ramp0_t > 0 && ramp0_t < max_t_ && rem_total > max_t_)
+                ? std::min(ramp0_t, rem)
+                : std::min(max_t_, rem);
+    if (out_enc_win20 && enc_checkpoint_pos > p0 && enc_checkpoint_pos < p0 + c) {
+      c = enc_checkpoint_pos - p0;
     }
-    return std::min(max_t_, rem);
+    return c;
   };
   if (!comp_ids.empty()) {
-    build_tails(0, chunk_len_at(0), tails_cur);
+    build_tails(prefix_len, chunk_len_at(prefix_len), tails_cur);
   }
 
   ced_stash_len_ = 0;
-  for (int pos0 = 0; pos0 < T; ) {
+  for (int pos0 = prefix_len; pos0 < T; ) {
     if (cancelled && cancelled->load(std::memory_order_relaxed)) {
       if (engram_.ready()) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
       ctx_->sync();
@@ -2346,8 +2499,8 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
       // Embed is pure host RAM (~5 ms memcpy): launch Engram SSD I/O FIRST to overlap!
       if (engram_.ready()) {
         st.engram_hist.insert(st.engram_hist.end(),
-                              comp_ids.begin() + pos0,
-                              comp_ids.begin() + pos0 + tc);
+                              comp_ids.begin() + (pos0 - comp_base),
+                              comp_ids.begin() + (pos0 + tc - comp_base));
         engram_.set_direct_outputs(
             static_cast<uint16_t*>(b_eng_in_.host_ptr()), b_eng_in_.size() / sizeof(uint16_t),
             static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
@@ -2378,8 +2531,8 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
       gap_emb_ms = ms_gap(gt1, g_mid);
       if (engram_.ready()) {
         st.engram_hist.insert(st.engram_hist.end(),
-                              comp_ids.begin() + pos0,
-                              comp_ids.begin() + pos0 + tc);
+                              comp_ids.begin() + (pos0 - comp_base),
+                              comp_ids.begin() + (pos0 + tc - comp_base));
         engram_.set_direct_outputs(
             static_cast<uint16_t*>(b_eng_in_.host_ptr()), b_eng_in_.size() / sizeof(uint16_t),
             static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
@@ -2426,7 +2579,7 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
 
     static const bool use_pf_graph_enc = env_flag_enabled("DSV41_PREFILL_GRAPH");
     const bool do_prof = LayerProf::get().enabled;
-    const bool can_cap_enc_g = use_pf_graph_enc && opts_.use_graph && slot == 0 && pos0 == 0 &&
+    const bool can_cap_enc_g = use_pf_graph_enc && opts_.use_graph && slot == 0 && prefix_len == 0 && pos0 == 0 &&
                                ((tc & 1) == 0) && tc <= 2048 && !do_prof && !engram_.ready() &&
                                !env_flag_enabled("DSV41_MOE_SUBPROF") && ops_.has_snapshot_carry_ring() &&
                                aux.prefill_cids_cr2_ready;
@@ -2517,6 +2670,9 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
 
     if (do_prof) LayerProf::get().dump("ced_enc");
     st.cur_pos = pos0 + tc;
+    if (out_enc_win20 && enc_checkpoint_pos > 0 && (pos0 + tc) == enc_checkpoint_pos) {
+      capture_win_kv(slot, 20, *out_enc_win20);
+    }
     if (has_next_enc && engram_.ready()) tails_cur.swap(tails_next);
     pos0 += tc;
   }
@@ -2687,6 +2843,10 @@ void Dsv41Engine::prefill_slot(int slot, const int32_t* tokens, int T, float* ou
   }
   if (LayerProf::get().enabled) LayerProf::get().dump("ced_tail");
   st.cur_pos = T;
+  if (out_end_win && (T % static_cast<int>(kPrefixBlockSize)) == 0 &&
+      !(cancelled && cancelled->load(std::memory_order_relaxed))) {
+    capture_win_kv(slot, n_layers, *out_end_win);
+  }
 }
 
 void Dsv41Engine::prefill_batch_slots(const int* slots,
@@ -3291,7 +3451,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
                   ctx_->copy_d2d(b_x_, x_off, aux.b_prefill_x_stg, 0,
                                  static_cast<size_t>(Tg) * D * sizeof(uint16_t));
                 }
-                constexpr int kIdxStrip = 512;
+                const int kIdxStrip = std::max(1, idx_strip_);
                 const bool cm_active =
                     (comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
                 const bool use_cm = cm_active && (l > Config::CANDIDATE_SOURCE_LAYER);

@@ -28,14 +28,15 @@ void print_usage(const char* prog) {
       "  --model DIR             Model directory (or set DSV41_MODEL_DIR / HTR_MODEL_DIR)\n"
       "  --engram-dir DIR        Optional Engram tables directory\n"
       "  --engram-meta PATH      Engram metadata binary (default: build/engram_meta.bin)\n"
-      "  --engram-cache-mib N    Engram LRU cache size in MiB (default: 512)\n"
+      "  --engram-cache-mib N    Engram LRU cache size in MiB (default: 2048)\n"
+      "  --prefix-cache-mib N    Block-128 KV prefix cache size in MiB (default: 2048; 0=off)\n"
       "  --kernels DIR           Kernel .hsaco directory (default: build)\n"
       "  --host ADDR             HTTP bind host (default: 0.0.0.0)\n"
       "  --port PORT             HTTP bind port (default: 8000)\n"
-      "  --max-seqs N            Max concurrent sequences 1..48 (default: 16)\n"
-      "  --max-seq-len N         Max context length (default: 32768)\n"
+      "  --max-seqs N            Max concurrent sequences 1..48 (default: 2)\n"
+      "  --max-seq-len N         Max context length (default: 1048576)\n"
       "  --max-prefill-t N       Max prefill chunk size (default: 2048)\n"
-      "  --dspark-k K            DSpark draft length 0..5 (default: 0)\n"
+      "  --dspark-k K            DSpark draft length 0..5 (default: 5)\n"
       "  --dspark-conf-thresh F  DSpark confidence prune threshold (default: 0.0; set -1e9 to disable)\n"
       "  --dspark-max-batch N    Max batch size using DSpark 0..48 (default: 1; 0=off)\n"
       "  --no-graph              Disable HrxGraph decode capture\n"
@@ -52,15 +53,22 @@ void print_usage(const char* prog) {
 
 int main(int argc, char** argv) {
   dsv41::Dsv41EngineOptions opts;
-  opts.max_seqs = 16;
+  opts.max_seqs = 2;
+  opts.max_seq_len = 1048576;
   opts.max_prefill_t = 2048;
+  opts.engram_lru_mib = 2048;
+  opts.dspark_k = 5;
   std::string host = "0.0.0.0";
   std::string model_id = "deepseek-v4.1-flash";
   int port = 8000;
   int think_budget = 0;
+  size_t prefix_cache_mib = 2048;
 
   if (const char* e = std::getenv("DSV41_THINK_BUDGET"); e && *e) {
     think_budget = std::atoi(e);
+  }
+  if (const char* e = std::getenv("DSV41_PREFIX_CACHE_MIB"); e && *e) {
+    prefix_cache_mib = static_cast<size_t>(std::strtoull(e, nullptr, 10));
   }
 
   for (int i = 1; i < argc; ++i) {
@@ -79,6 +87,8 @@ int main(int argc, char** argv) {
       opts.engram_meta_bin = argv[++i];
     } else if (arg("--engram-cache-mib")) {
       opts.engram_lru_mib = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+    } else if (arg("--prefix-cache-mib")) {
+      prefix_cache_mib = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
     } else if (arg("--kernels")) {
       opts.kernel_dir = argv[++i];
     } else if (arg("--host")) {
@@ -183,6 +193,9 @@ int main(int argc, char** argv) {
 
   dsv41::Dsv41Scheduler scheduler(engine, tokenizer, opts.max_seqs);
   scheduler.set_think_budget(think_budget);
+  if (prefix_cache_mib > 0) {
+    scheduler.configure_prefix_cache(prefix_cache_mib);
+  }
   scheduler.start();
 
   dsv41::Dsv41HttpServer server(

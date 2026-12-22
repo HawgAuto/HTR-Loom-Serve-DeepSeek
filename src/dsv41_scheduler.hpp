@@ -4,6 +4,7 @@
 #include "dsv41_tokenizer.hpp"
 #include "dsml_fsm.hpp"
 #include "dual_sam.hpp"
+#include "prefix_cache.hpp"
 #include "sampler.hpp"
 #include "serve_metrics.hpp"
 
@@ -12,11 +13,13 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -87,6 +90,9 @@ struct HealthSnapshot {
   bool dspark_ready = false;
   bool graph_enabled = false;
   bool engram_ready = false;
+  size_t prefix_cache_mib = 0;
+  size_t prefix_cache_used_bytes = 0;
+  size_t prefix_cache_pages = 0;
 };
 
 // Continuous-batching scheduler (B = 1..48) targeting dsv41::Dsv41Engine Phase 2+ API:
@@ -112,6 +118,7 @@ class Dsv41Scheduler {
   void set_dspark_k_override(int k) { dspark_k_override_.store(k, std::memory_order_relaxed); }
   void set_think_budget(int budget) { default_think_budget_.store(budget, std::memory_order_relaxed); }
   void set_prefill_chunk_t(int chunk_t) { prefill_chunk_t_.store(chunk_t, std::memory_order_relaxed); }
+  void configure_prefix_cache(size_t max_mib);
 
   int max_seqs() const { return max_seqs_; }
   int prefill_chunk_t() const { return prefill_chunk_t_.load(std::memory_order_relaxed); }
@@ -177,7 +184,35 @@ class Dsv41Scheduler {
     std::unique_ptr<htr::SuffixDraftMatcher> sam;
     int sam_streak = 0;
     int sam_cooldown = 0;
+
+    // Prefix-cache token tracking & last Block-128 decode SWA snapshot
+    std::vector<int32_t> all_tokens;
+    int last_dec_win_pos = 0;
+    WinKvSnapshot last_dec_win40;
   };
+
+  struct WinKey {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    int32_t block_idx = -1;
+    bool operator==(const WinKey& o) const noexcept {
+      return lo == o.lo && hi == o.hi && block_idx == o.block_idx;
+    }
+  };
+  struct WinKeyHash {
+    size_t operator()(const WinKey& k) const noexcept {
+      return static_cast<size_t>(k.lo ^ (k.hi * 0x9E3779B97F4A7C15ULL) ^
+                                 (static_cast<uint64_t>(static_cast<uint32_t>(k.block_idx)) << 32));
+    }
+  };
+
+  int lookup_and_restore_prefix(const std::shared_ptr<Job>& job, bool& out_has_full_win40);
+  void commit_prefix_pages(const std::shared_ptr<Job>& job,
+                           const WinKvSnapshot* enc_win20, int enc_pos,
+                           const WinKvSnapshot* end_win, int end_pos);
+  void maybe_snapshot_decode_win(const std::shared_ptr<Job>& job);
+  void win_lru_put(const WinKey& key, WinKvSnapshot&& snap);
+  const WinKvSnapshot* win_lru_get(const WinKey& key);
 
   void worker_loop();
   void finish_job(const std::shared_ptr<Job>& job, const char* reason);
@@ -222,6 +257,15 @@ class Dsv41Scheduler {
   std::atomic<int> default_think_budget_{0};
   std::atomic<int> prefill_chunk_t_{512};
   std::atomic<uint32_t> next_branch_id_{1u};
+
+  // Optional Block-128 KV prefix cache + bounded WinKvSnapshot LRU
+  size_t prefix_cache_mib_ = 0;
+  std::unique_ptr<Dsv41PrefixCache> prefix_cache_;
+  mutable std::mutex win_lru_mu_;
+  size_t win_lru_max_bytes_ = 0;
+  size_t win_lru_used_bytes_ = 0;
+  std::list<std::pair<WinKey, WinKvSnapshot>> win_lru_list_;
+  std::unordered_map<WinKey, std::list<std::pair<WinKey, WinKvSnapshot>>::iterator, WinKeyHash> win_lru_map_;
 };
 
 }  // namespace dsv41

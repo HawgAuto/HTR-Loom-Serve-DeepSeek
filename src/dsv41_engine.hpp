@@ -43,6 +43,12 @@ using StageDumpHook = std::function<void(
 
 class Dsv41DSpark;
 class Dsv41NpuSharedExpert;
+struct KvPage128;
+
+struct WinKvSnapshot {
+  int num_layers = 0; // 20 (encoder L00..L19) or 40 (full L00..L39)
+  std::vector<uint8_t> data; // num_layers * win_kv_slot_bytes()
+};
 
 // DeepSeek-V4.1-Flash HTR-W1.1 engine over HRX/Loom.
 // Phase 1: single-stream prefill/decode with exact Engram, Compressor, Indexer, mHC, MoE.
@@ -75,6 +81,20 @@ class Dsv41Engine {
   // Prefill prompt into `slot`, writing final-token logits into out_logits[VOCAB_SIZE] if non-null.
   void prefill_slot(int slot, const int32_t* tokens, int T, float* out_logits = nullptr,
                     std::atomic<bool>* cancelled = nullptr);
+
+  // Prefix-cached KV page export/import & resume-prefill API (Block-128 KvPage128).
+  void export_kv_page(int slot, int block_idx, KvPage128* dst) const;
+  void import_kv_pages(int slot, const std::vector<const KvPage128*>& pages,
+                       const int32_t* prefix_tokens, int prefix_len,
+                       const WinKvSnapshot* win_snap);
+  void capture_win_kv(int slot, int num_layers, WinKvSnapshot& dst) const;
+  void prefill_slot_from_prefix(int slot, const int32_t* tokens, int T,
+                                int prefix_len, bool has_full_win40,
+                                float* out_logits = nullptr,
+                                std::atomic<bool>* cancelled = nullptr,
+                                int enc_checkpoint_pos = -1,
+                                WinKvSnapshot* out_enc_win20 = nullptr,
+                                WinKvSnapshot* out_end_win = nullptr);
 
   // Batched multi-prompt prefill: concatenates B independent prompts into shared dense+MoE
   // forward pass(es) (chunked at max_t_), running per-slot attention/KV/compressor per prompt.
@@ -204,6 +224,7 @@ class Dsv41Engine {
   int max_seqs_ = 1;
   int max_t_ = 512;
   int max_comp_cap_ = 4100;
+  int idx_strip_ = 512;
   std::vector<SlotState> slots_;
   // Contiguous multi-slot KV pools (0 extra VRAM vs per-slot allocations).
   std::vector<htr::HrxBuffer> win_kv_pool_;    // [NUM_LAYERS] of [max_seqs_, WIN, HD] BF16

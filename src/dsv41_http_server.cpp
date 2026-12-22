@@ -1823,6 +1823,9 @@ void Dsv41HttpServer::handle_health(int fd, bool head_only, bool keep_alive) {
     root.set("dspark_ready", Json::make_bool(h.dspark_ready));
     root.set("graph_enabled", Json::make_bool(h.graph_enabled));
     root.set("engram_ready", Json::make_bool(h.engram_ready));
+    root.set("prefix_cache_mib", Json::make_int(static_cast<int64_t>(h.prefix_cache_mib)));
+    root.set("prefix_cache_used_bytes", Json::make_int(static_cast<int64_t>(h.prefix_cache_used_bytes)));
+    root.set("prefix_cache_pages", Json::make_int(static_cast<int64_t>(h.prefix_cache_pages)));
   }
   send_http_response(fd, 200, "OK", "application/json", json_dump(root), keep_alive, head_only);
 }

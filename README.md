@@ -10,11 +10,12 @@ No Docker, no PyTorch, no Python runtime in the serving path. The server binary 
 
 ## Highlights
 
-- **Resident 106 GiB HTR-W1.1 serving on 128 GB Strix Halo:** 40 layers of DeepSeek-V4.1-Flash-1214 packed into Wave32-SoA weight slabs with in-place repack at load (~48 s cold load, ~1.3 GiB host RSS outside GPU BOs).
+- **Resident 106 GiB HTR-W1.1 serving on 128 GB Strix Halo:** 40 layers of DeepSeek-V4.1-Flash-1214 packed into Wave32-SoA weight slabs with in-place repack at load (~51 s cold load, ~1.5 GiB host RSS outside GPU BOs).
+- **1M-context default serving profile:** Ships out of the box with `1,048,576`-token context (`--max-seq-len 1048576`), `2` concurrent slots (`--max-seqs 2`), `2 GiB` Engram/PLE LRU cache (`--engram-cache-mib 2048`), `2 GiB` Block-128 KV prefix cache (`--prefix-cache-mib 2048`), `DSpark-5 + Deep-SAM`, automatic table-free FP64-turns RoPE (`>= 128K`), strip-chunked indexer (`b_idx_scores <= 128 MiB`), and [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) recommended sampling (`temperature=1.0`, `top_p=1.0`, uncapped `max_tokens` up to remaining context).
 - **Full DeepSeek-V4.1 architecture support:** Multi-head Latent / Compressed KV (`cr=2` carry ring + sliding window), DeepSeek Sparse Attention (DSA) with Loom BF16 WMMA indexer + BMW block pruning, Sinkhorn-20 Manifold-Constrained Hyper-Connections (`mHC`), 384-expert top-6 MoE (`HTR-W1.1`), and SSD-backed `LM4_G32_FP16` **Engram** conditional memory via `io_uring` + LRU cache.
 - **Continuous batching & HrxGraph decode:** 3-segment SuperGraph capture up to `B=32` (`max_seqs` up to 48) with on-GPU argmax and Philox-Gumbel sampling.
-- **DSpark-5 speculative decoding + Dual-SAM suffix matcher:** Optional 3-layer MTP draft model (`--dspark-k 1..5`) with confidence pruning, `T=6` graphed verify, exact KV rollback, and `0-TV` Dual-SAM suffix matching.
-- **OpenAI-compatible HTTP server:** `/v1/chat/completions` (streaming SSE & non-streaming), `/v1/completions`, `/v1/models`, `/health`, `/metrics` (Prometheus), DSML tool-call FSM, `--think-budget`, and BLAKE3 prefix caching.
+- **DSpark-5 speculative decoding + Dual-SAM suffix matcher:** 3-layer MTP draft model (`--dspark-k 5` by default; `0` to disable) with Adaptive PAV pruning, `T=6` graphed verify, exact KV rollback, and `0-TV` Dual-SAM suffix matching.
+- **OpenAI- & Anthropic-compatible HTTP server:** `/v1/chat/completions`, `/v1/messages`, `/v1/completions`, `/v1/responses`, `/v1/models`, `/health`, `/metrics` (Prometheus), DSML tool-call FSM, `--think-budget`, and Block-128 BLAKE3 KV prefix caching with bounded `WinKv` boundary LRU.
 - **Zero hidden privilege escalation:** The engine never invokes `sudo` or writes `/sys` power/DPM/EPP knobs. Optional host-level clock/EPP tuning is provided separately in `tools/strix-halo-power.sh`.
 
 ## Measured Performance
@@ -98,7 +99,7 @@ python3 tools/gen_engram_meta.py \
   --out build/engram_meta.bin
 ```
 
-Start the OpenAI-compatible server:
+Start the server with the shipped default profile (**1M context, `max_seqs=2`, `2 GiB` Engram LRU, `2 GiB` Block-128 KV prefix cache, `DSpark-5 + Deep-SAM`, DeepSeek sampling `temperature=1.0` / `top_p=1.0` / uncapped `max_tokens`**):
 
 ```bash
 build/dsv41-loom-serve \
@@ -106,15 +107,13 @@ build/dsv41-loom-serve \
   --kernels build \
   --engram-dir models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW \
   --engram-meta build/engram_meta.bin \
-  --max-seqs 16 \
-  --max-seq-len 32768 \
-  --max-prefill-t 2048 \
-  --dspark-k 5 \
   --host 0.0.0.0 \
   --port 8000
 ```
 
-Replace `--engram-dir`/`--engram-meta` with `--no-engram` if you do not have the SSD `engram_ssd/` LM4 tables on disk, or set `--dspark-k 0` to skip loading the 3.54 GiB draft model. (`--engram-dir` takes the checkpoint root directory containing `engram_ssd/`.)
+All default profile parameters can be overridden on the CLI (`--max-seq-len`, `--max-seqs`, `--engram-cache-mib`, `--prefix-cache-mib`, `--dspark-k`, `--think-budget`). Replace `--engram-dir`/`--engram-meta` with `--no-engram` if you do not have the SSD `engram_ssd/` LM4 tables on disk, set `--prefix-cache-mib 0` to disable prefix caching, or set `--dspark-k 0` to skip loading the 3.54 GiB draft model. (`--engram-dir` takes the checkpoint root directory containing `engram_ssd/`.)
+
+At 1M context (`max_seq_len=1048576`, `max_seqs=2`), total GTT usage is `~109.1 GiB` (thanks to NVFP4 compressed KV `~0.96 GiB/slot`, automatic table-free FP64-turns RoPE saving `512 MiB`, and dynamic indexer strip-chunking `idx_strip=32` capping `b_idx_scores` at `128 MiB` inside the scratch arena), leaving `~5.5 GiB` available on a 128 GB Strix Halo host before the 2 GiB prefix cache fills. Verified on live HTTP traffic: `5,557`-token warm prefix cache hit achieves `5,248 / 5,557` (`94.4%`) cached tokens, `5,989 ms → 977 ms` (`6.1×` faster end-to-end wall time), and exact token-for-token greedy parity with cold prefill.
 
 Check the build with `build/dsv41-loom-serve --version` (prints `dsv41-loom-serve 0.0.0`); the version is also shown in the startup banner.
 
@@ -130,8 +129,8 @@ sudo ./tools/strix-halo-power.sh auto   # restore dpm=auto + EPP=balance_perform
 
 ## Key Flags & Environment Variables
 
-- **Server CLI flags:** `--model`, `--kernels`, `--engram-dir`, `--engram-meta`, `--engram-cache-mib`, `--no-engram`, `--max-seqs <1..48>`, `--max-seq-len`, `--max-prefill-t`, `--dspark-k <0..5>`, `--dspark-conf-thresh`, `--dspark-max-batch`, `--no-graph`, `--think-budget`, `--load-threads`, `--model-id`, `--host`, `--port`, `--version`.
-- **Path env vars:** `DSV41_MODEL_DIR` (or `HTR_MODEL_DIR`), `DSV41_KERNEL_DIR` (or `HTR_KERNEL_DIR`).
+- **Server CLI flags:** `--model`, `--kernels`, `--engram-dir`, `--engram-meta`, `--engram-cache-mib` (default `2048`), `--prefix-cache-mib` (default `2048`; `0`=off), `--no-engram`, `--max-seqs <1..48>` (default `2`), `--max-seq-len` (default `1048576`), `--max-prefill-t` (default `2048`), `--dspark-k <0..5>` (default `5`), `--dspark-conf-thresh`, `--dspark-max-batch`, `--no-graph`, `--think-budget`, `--load-threads`, `--model-id`, `--host`, `--port`, `--version`.
+- **Path & cache env vars:** `DSV41_MODEL_DIR` (or `HTR_MODEL_DIR`), `DSV41_KERNEL_DIR` (or `HTR_KERNEL_DIR`), `DSV41_PREFIX_CACHE_MIB`, `DSV41_ROPE_CW` (auto `1` for `max_seq_len >= 131072`).
 - **Runtime / debug switches:** `DSV41_ENABLE_NPU=1` (opt-in XDNA2 shared-expert offload), `DSV41_CED_TAIL` (compressed early-exit tail depth, `0` = full 40L exact), `DSV41_NO_DENSE_SK=1` (disable `T=1` split-K dense GEMV for strict `T=1` vs `T=6` reduction parity), `DSV41_NO_B1_FUSIONS=1`, `DSV41_NO_DSPARK_FAST_LOOM=1`.
 
 ## Tests

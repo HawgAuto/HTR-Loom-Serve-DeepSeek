@@ -433,7 +433,214 @@ HealthSnapshot Dsv41Scheduler::health() const {
   h.dspark_ready = eng_.dspark_ready();
   h.graph_enabled = eng_.graph_enabled();
   h.engram_ready = eng_.engram_ready();
+  h.prefix_cache_mib = prefix_cache_mib_;
+  if (prefix_cache_ && prefix_cache_->enabled()) {
+    size_t win_bytes = 0;
+    {
+      std::lock_guard<std::mutex> lk(win_lru_mu_);
+      win_bytes = win_lru_used_bytes_;
+    }
+    h.prefix_cache_used_bytes = prefix_cache_->used_bytes() + win_bytes;
+    h.prefix_cache_pages = prefix_cache_->unique_sealed_pages();
+  }
   return h;
+}
+
+void Dsv41Scheduler::configure_prefix_cache(size_t max_mib) {
+  prefix_cache_mib_ = max_mib;
+  {
+    std::lock_guard<std::mutex> lk(win_lru_mu_);
+    win_lru_list_.clear();
+    win_lru_map_.clear();
+    win_lru_used_bytes_ = 0;
+    win_lru_max_bytes_ = 0;
+  }
+  if (max_mib == 0) {
+    prefix_cache_.reset();
+    return;
+  }
+  const size_t total_bytes = max_mib * 1024ULL * 1024ULL;
+  const size_t win_bytes = std::min<size_t>((total_bytes * 15ULL) / 100ULL, 320ULL * 1024ULL * 1024ULL);
+  const size_t page_bytes = (total_bytes > win_bytes) ? (total_bytes - win_bytes) : total_bytes;
+  {
+    std::lock_guard<std::mutex> lk(win_lru_mu_);
+    win_lru_max_bytes_ = win_bytes;
+  }
+  prefix_cache_ = std::make_unique<Dsv41PrefixCache>(page_bytes, 0x4453563431573131ULL);
+  std::printf("[PREFIX_CACHE] Enabled: total=%zu MiB (kv_pages=%.1f MiB / %zu pages = %.2fM tok, win_lru=%.1f MiB)\n",
+              max_mib,
+              static_cast<double>(page_bytes) / (1024.0 * 1024.0),
+              prefix_cache_->max_pages(),
+              static_cast<double>(prefix_cache_->max_pages() * kPrefixBlockSize) / 1e6,
+              static_cast<double>(win_bytes) / (1024.0 * 1024.0));
+}
+
+void Dsv41Scheduler::win_lru_put(const WinKey& key, WinKvSnapshot&& snap) {
+  if (snap.num_layers <= 0 || snap.data.empty() || win_lru_max_bytes_ == 0) return;
+  std::lock_guard<std::mutex> lk(win_lru_mu_);
+  const size_t snap_bytes = snap.data.size();
+  if (snap_bytes > win_lru_max_bytes_) return;
+  auto it = win_lru_map_.find(key);
+  if (it != win_lru_map_.end()) {
+    if (it->second->second.num_layers >= snap.num_layers) {
+      win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
+      return;
+    }
+    win_lru_used_bytes_ -= it->second->second.data.size();
+    it->second->second = std::move(snap);
+    win_lru_used_bytes_ += snap_bytes;
+    win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
+  } else {
+    win_lru_list_.emplace_front(key, std::move(snap));
+    win_lru_map_[key] = win_lru_list_.begin();
+    win_lru_used_bytes_ += snap_bytes;
+  }
+  while (win_lru_used_bytes_ > win_lru_max_bytes_ && win_lru_list_.size() > 1) {
+    auto& back = win_lru_list_.back();
+    win_lru_used_bytes_ -= back.second.data.size();
+    win_lru_map_.erase(back.first);
+    win_lru_list_.pop_back();
+  }
+}
+
+const WinKvSnapshot* Dsv41Scheduler::win_lru_get(const WinKey& key) {
+  std::lock_guard<std::mutex> lk(win_lru_mu_);
+  auto it = win_lru_map_.find(key);
+  if (it == win_lru_map_.end()) return nullptr;
+  win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
+  return &it->second->second;
+}
+
+int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, bool& out_has_full_win40) {
+  out_has_full_win40 = false;
+  if (!prefix_cache_ || !prefix_cache_->enabled()) return 0;
+  const int T = static_cast<int>(job->req.prompt_ids.size());
+  const int min_suffix = eng_.dspark_ready() ? Config::SLIDING_WINDOW : 1;
+  const int eff_ced_tail = eng_.dspark_ready()
+                               ? std::max(eng_.ced_tail(), Config::SLIDING_WINDOW)
+                               : eng_.ced_tail();
+  if (T < static_cast<int>(kPrefixBlockSize) + min_suffix) return 0;
+
+  std::vector<KvPageHandle> pinned;
+  PrefixLookupResult res = prefix_cache_->lookup_longest_handles(
+      job->req.prompt_ids, T - min_suffix, &pinned);
+  const int P_raw = res.cached_tokens;
+  if (P_raw < static_cast<int>(kPrefixBlockSize) || pinned.empty()) return 0;
+
+  int best40_blks = 0;
+  const WinKvSnapshot* best40_win = nullptr;
+  int best20_blks = 0;
+  const WinKvSnapshot* best20_win = nullptr;
+
+  for (int b = static_cast<int>(pinned.size()) - 1; b >= 0; --b) {
+    const int plen = (b + 1) * static_cast<int>(kPrefixBlockSize);
+    const PageMeta pm = prefix_cache_->page_meta(pinned[static_cast<size_t>(b)].id());
+    const WinKey wk{pm.hash_lo, pm.hash_hi, pm.block_idx};
+    const WinKvSnapshot* ws = win_lru_get(wk);
+    if (!ws) continue;
+    if (best40_blks == 0 && ws->num_layers >= Config::NUM_LAYERS && (T - plen) >= min_suffix) {
+      best40_blks = b + 1;
+      best40_win = ws;
+    }
+    if (best20_blks == 0 && ws->num_layers >= 20 && (T - plen) >= eff_ced_tail) {
+      best20_blks = b + 1;
+      best20_win = ws;
+    }
+    if (best40_blks > 0 && best20_blks > 0) break;
+  }
+
+  int mid_blks = 0;
+  if (P_raw >= 512) {
+    const int p_mid = std::min(P_raw - 256, ((T - eff_ced_tail) / static_cast<int>(kPrefixBlockSize)) *
+                                                static_cast<int>(kPrefixBlockSize));
+    if (p_mid >= static_cast<int>(kPrefixBlockSize)) {
+      mid_blks = p_mid / static_cast<int>(kPrefixBlockSize);
+    }
+  }
+
+  int chosen_blks = 0;
+  const WinKvSnapshot* chosen_win = nullptr;
+  if (best40_blks > 0 && best40_blks >= best20_blks && best40_blks >= mid_blks) {
+    chosen_blks = best40_blks;
+    chosen_win = best40_win;
+    out_has_full_win40 = true;
+  } else if (best20_blks > 0 && best20_blks >= mid_blks) {
+    chosen_blks = best20_blks;
+    chosen_win = best20_win;
+    out_has_full_win40 = (chosen_win->num_layers >= Config::NUM_LAYERS);
+  } else if (mid_blks > 0) {
+    chosen_blks = mid_blks;
+    chosen_win = nullptr;
+    out_has_full_win40 = false;
+  }
+  if (chosen_blks <= 0) return 0;
+
+  std::vector<const KvPage128*> ptrs(static_cast<size_t>(chosen_blks));
+  for (int b = 0; b < chosen_blks; ++b) {
+    ptrs[static_cast<size_t>(b)] = pinned[static_cast<size_t>(b)].page();
+  }
+  const int cached_toks = chosen_blks * static_cast<int>(kPrefixBlockSize);
+  eng_.import_kv_pages(job->slot, ptrs, job->req.prompt_ids.data(), cached_toks, chosen_win);
+  return cached_toks;
+}
+
+void Dsv41Scheduler::commit_prefix_pages(const std::shared_ptr<Job>& job,
+                                         const WinKvSnapshot* enc_win20, int enc_pos,
+                                         const WinKvSnapshot* end_win, int end_pos) {
+  if (!prefix_cache_ || !prefix_cache_->enabled() || !job || job->slot < 0) return;
+  const int kv_len = std::min<int>(eng_.slot_pos(job->slot), static_cast<int>(job->all_tokens.size()));
+  const int total_blks = kv_len / static_cast<int>(kPrefixBlockSize);
+  if (total_blks <= 0) return;
+
+  // Match existing RAM chain first (O(1) per block, zero re-export for already-cached pages).
+  std::vector<KvPageHandle> handles;
+  if (job->all_tokens.size() > kPrefixBlockSize) {
+    prefix_cache_->lookup_longest_handles(job->all_tokens, total_blks * static_cast<int>(kPrefixBlockSize), &handles);
+  }
+  const int matched_blks = std::min<int>(static_cast<int>(handles.size()), total_blks);
+  handles.resize(static_cast<size_t>(matched_blks));
+
+  uint32_t parent = (matched_blks > 0) ? handles.back().id() : static_cast<uint32_t>(kNilPageId);
+  handles.reserve(static_cast<size_t>(total_blks));
+
+  for (int b = matched_blks; b < total_blks; ++b) {
+    KvPageHandle h = prefix_cache_->allocate_page();
+    if (!h.valid()) break;
+    eng_.export_kv_page(job->slot, b, h.mutable_page());
+    h = prefix_cache_->seal_and_insert_page(
+        std::move(h),
+        job->all_tokens.data() + static_cast<size_t>(b) * kPrefixBlockSize,
+        b, parent);
+    if (!h.valid()) break;
+    parent = h.id();
+    handles.push_back(std::move(h));
+  }
+
+  auto save_win_at = [&](const WinKvSnapshot* ws, int pos) {
+    if (!ws || ws->num_layers <= 0 || ws->data.empty() || pos < static_cast<int>(kPrefixBlockSize) ||
+        (pos % static_cast<int>(kPrefixBlockSize)) != 0) {
+      return;
+    }
+    const int blk = pos / static_cast<int>(kPrefixBlockSize) - 1;
+    if (blk < 0 || blk >= static_cast<int>(handles.size())) return;
+    const PageMeta pm = prefix_cache_->page_meta(handles[static_cast<size_t>(blk)].id());
+    WinKvSnapshot copy = *ws;
+    win_lru_put(WinKey{pm.hash_lo, pm.hash_hi, pm.block_idx}, std::move(copy));
+  };
+  save_win_at(enc_win20, enc_pos);
+  save_win_at(end_win, end_pos);
+}
+
+void Dsv41Scheduler::maybe_snapshot_decode_win(const std::shared_ptr<Job>& job) {
+  if (!prefix_cache_ || !prefix_cache_->enabled() || !job || job->slot < 0) return;
+  const int sp = eng_.slot_pos(job->slot);
+  if (sp >= static_cast<int>(kPrefixBlockSize) &&
+      (sp % static_cast<int>(kPrefixBlockSize)) == 0 &&
+      sp > job->last_dec_win_pos &&
+      sp <= static_cast<int>(job->all_tokens.size())) {
+    eng_.capture_win_kv(job->slot, Config::NUM_LAYERS, job->last_dec_win40);
+    job->last_dec_win_pos = sp;
+  }
 }
 
 GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const TokenEmitFn& emit) {
@@ -565,6 +772,14 @@ bool Dsv41Scheduler::is_cancelled(const std::shared_ptr<Job>& job) const {
 }
 
 void Dsv41Scheduler::finish_job(const std::shared_ptr<Job>& job, const char* reason) {
+  if (prefix_cache_ && prefix_cache_->enabled() && job && job->slot >= 0 &&
+      eng_.slot_pos(job->slot) >= static_cast<int>(kPrefixBlockSize) &&
+      job->all_tokens.size() >= kPrefixBlockSize) {
+    maybe_snapshot_decode_win(job);
+    commit_prefix_pages(job, nullptr, -1,
+                        (job->last_dec_win_pos > 0 ? &job->last_dec_win40 : nullptr),
+                        job->last_dec_win_pos);
+  }
   if (std::string(reason) != "stop" && std::string(reason) != "abort") {
     flush_holdback(job);
   }
@@ -733,6 +948,10 @@ bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
   }
   if (job->dsml_fsm) {
     job->dsml_fsm->observe(tok);
+  }
+  if (prefix_cache_ && prefix_cache_->enabled()) {
+    job->all_tokens.push_back(tok);
+    maybe_snapshot_decode_win(job);
   }
 
   {
@@ -1160,12 +1379,27 @@ void Dsv41Scheduler::worker_loop() {
         // YOCO-Split chunked prefill: enqueue as PREFILL instead of blocking active decode!
         if constexpr (HasStepMixedYoco<Dsv41Engine>) {
           if (has_active_decode && prompt_n > chunk_t) {
-            eng_.reset_slot(job->slot);
-            job->phase = JobPhase::PREFILL;
-            job->pf_pos = 0;
-            job->t_decode_start = std::chrono::steady_clock::now();
-            active.push_back(std::move(job));
-            continue;
+            const int est_cached = (prefix_cache_ && prefix_cache_->enabled())
+                                       ? prefix_cache_->lookup_longest(job->req.prompt_ids, prompt_n - 1)
+                                       : 0;
+            if ((prompt_n - est_cached) > chunk_t) {
+              bool has_full40 = false;
+              int cached_n = 0;
+              if (prefix_cache_ && prefix_cache_->enabled()) {
+                cached_n = lookup_and_restore_prefix(job, has_full40);
+              }
+              if (cached_n == 0) {
+                eng_.reset_slot(job->slot);
+              } else {
+                job->stats.cached_tokens = cached_n;
+                sm.prefix_cached.fetch_add(static_cast<uint64_t>(cached_n), std::memory_order_relaxed);
+              }
+              job->phase = JobPhase::PREFILL;
+              job->pf_pos = cached_n;
+              job->t_decode_start = std::chrono::steady_clock::now();
+              active.push_back(std::move(job));
+              continue;
+            }
           }
         }
 
@@ -1179,25 +1413,68 @@ void Dsv41Scheduler::worker_loop() {
       }
       w_admit.resize(keep_n);
 
-      const int n_admit = static_cast<int>(w_admit.size());
-      if (n_admit == 1) {
-        auto& job = w_admit[0];
-        const int prompt_n = w_admit_lens[0];
+      const bool use_pc = (prefix_cache_ && prefix_cache_->enabled());
+      auto run_single_prefill = [&](std::shared_ptr<Job>& job, int prompt_n, bool defer_sam) {
         const auto t_pf0 = std::chrono::steady_clock::now();
-        eng_.reset_slot(job->slot);
+        bool has_full_win40 = false;
+        int cached_n = 0;
+        if (use_pc) {
+          cached_n = lookup_and_restore_prefix(job, has_full_win40);
+        }
+        if (cached_n == 0) {
+          eng_.reset_slot(job->slot);
+        }
         w_logits.resize(V);
-        eng_.prefill_slot(job->slot, job->req.prompt_ids.data(), prompt_n, w_logits.data());
+        WinKvSnapshot enc_win20;
+        WinKvSnapshot end_win;
+        int enc_ckpt = -1;
+        if (use_pc) {
+          const int eff_ced_tail = eng_.dspark_ready()
+                                       ? std::max(eng_.ced_tail(), Config::SLIDING_WINDOW)
+                                       : eng_.ced_tail();
+          if (prompt_n >= eff_ced_tail + static_cast<int>(kPrefixBlockSize)) {
+            const int cand = ((prompt_n - eff_ced_tail) / static_cast<int>(kPrefixBlockSize)) *
+                             static_cast<int>(kPrefixBlockSize);
+            if (cand > cached_n) enc_ckpt = cand;
+          }
+        }
+        const bool want_end_win = use_pc && ((prompt_n % static_cast<int>(kPrefixBlockSize)) == 0);
+        eng_.prefill_slot_from_prefix(
+            job->slot, job->req.prompt_ids.data(), prompt_n, cached_n, has_full_win40,
+            w_logits.data(), job->req.cancelled,
+            enc_ckpt, (enc_ckpt > 0 ? &enc_win20 : nullptr),
+            (want_end_win ? &end_win : nullptr));
         const auto t_pf1 = std::chrono::steady_clock::now();
 
         job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+        job->stats.cached_tokens = cached_n;
         sm.input_tokens.fetch_add(static_cast<uint64_t>(prompt_n), std::memory_order_relaxed);
-        sm.prefill_computed.fetch_add(static_cast<uint64_t>(prompt_n), std::memory_order_relaxed);
+        sm.prefill_computed.fetch_add(static_cast<uint64_t>(prompt_n - cached_n), std::memory_order_relaxed);
+        if (cached_n > 0) {
+          sm.prefix_cached.fetch_add(static_cast<uint64_t>(cached_n), std::memory_order_relaxed);
+        }
         sm.prefill_ns.fetch_add(
             static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(t_pf1 - t_pf0).count()),
             std::memory_order_relaxed);
 
-        finalize_admitted(job, prompt_n, t_pf1, w_logits.data(), !active.empty());
+        if (use_pc && !is_cancelled(job)) {
+          job->all_tokens = job->req.prompt_ids;
+          job->last_dec_win_pos = 0;
+          commit_prefix_pages(job,
+                              (enc_ckpt > 0 && enc_win20.num_layers > 0) ? &enc_win20 : nullptr, enc_ckpt,
+                              (want_end_win && end_win.num_layers > 0) ? &end_win : nullptr, prompt_n);
+        }
+        finalize_admitted(job, prompt_n, t_pf1, w_logits.data(), defer_sam);
+      };
+
+      const int n_admit = static_cast<int>(w_admit.size());
+      if (n_admit == 1) {
+        run_single_prefill(w_admit[0], w_admit_lens[0], !active.empty());
+      } else if (n_admit >= 2 && use_pc) {
+        for (int i = 0; i < n_admit; ++i) {
+          run_single_prefill(w_admit[static_cast<size_t>(i)], w_admit_lens[static_cast<size_t>(i)], true);
+        }
       } else if (n_admit >= 2) {
         uint64_t total_prompt_tokens = 0;
         for (int len : w_admit_lens) total_prompt_tokens += static_cast<uint64_t>(len);
@@ -1301,6 +1578,15 @@ void Dsv41Scheduler::worker_loop() {
           }
         }
         if (is_last) {
+          if (prefix_cache_ && prefix_cache_->enabled() && !is_cancelled(pf)) {
+            pf->all_tokens = pf->req.prompt_ids;
+            pf->last_dec_win_pos = 0;
+            WinKvSnapshot end_win;
+            const bool want_end_win = ((prompt_n % static_cast<int>(kPrefixBlockSize)) == 0);
+            if (want_end_win) eng_.capture_win_kv(pf->slot, Config::NUM_LAYERS, end_win);
+            commit_prefix_pages(pf, nullptr, -1,
+                                (want_end_win && end_win.num_layers > 0) ? &end_win : nullptr, prompt_n);
+          }
           finalize_admitted(pf, prompt_n, t1, w_logits.data(), !active.empty());
         } else {
           active.push_back(std::move(pf));
