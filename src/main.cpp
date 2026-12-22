@@ -22,6 +22,16 @@ void on_signal(int) {
   g_stop.store(true);
 }
 
+std::string default_kv_cache_dir() {
+  if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+    return std::string(xdg) + "/dsv41-kv";
+  }
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    return std::string(home) + "/.cache/dsv41-kv";
+  }
+  return ".dsv41-kv";
+}
+
 void print_usage(const char* prog) {
   std::printf(
       "Usage: %s [options]\n"
@@ -30,8 +40,9 @@ void print_usage(const char* prog) {
       "  --engram-meta PATH      Engram metadata binary (default: build/engram_meta.bin)\n"
       "  --engram-cache-mib N    Engram LRU cache size in MiB (default: 2048)\n"
       "  --prefix-cache-mib N    Block-128 KV prefix cache size in MiB (default: 2048; 0=off)\n"
-      "  --kv-cache-dir DIR      Optional NVMe Tier-2 persistent KV cache directory (survives restarts)\n"
-      "  --kv-cache-gb N         NVMe Tier-2 KV cache capacity in GiB (default: 32 when --kv-cache-dir set)\n"
+      "  --kv-cache-dir DIR      NVMe Tier-2 persistent KV cache directory (default: $XDG_CACHE_HOME/dsv41-kv or ~/.cache/dsv41-kv)\n"
+      "  --kv-cache-gb N         NVMe Tier-2 KV cache capacity in GiB (default: 32; 0=off)\n"
+      "  --no-kv-cache           Disable NVMe Tier-2 persistent KV cache (RAM-only)\n"
       "  --kernels DIR           Kernel .hsaco directory (default: build)\n"
       "  --host ADDR             HTTP bind host (default: 0.0.0.0)\n"
       "  --port PORT             HTTP bind port (default: 8000)\n"
@@ -65,7 +76,7 @@ int main(int argc, char** argv) {
   int port = 8000;
   int think_budget = 0;
   size_t prefix_cache_mib = 2048;
-  std::string kv_cache_dir;
+  std::string kv_cache_dir = default_kv_cache_dir();
   size_t kv_cache_gb = 32;
 
   if (const char* e = std::getenv("DSV41_THINK_BUDGET"); e && *e) {
@@ -74,7 +85,7 @@ int main(int argc, char** argv) {
   if (const char* e = std::getenv("DSV41_PREFIX_CACHE_MIB"); e && *e) {
     prefix_cache_mib = static_cast<size_t>(std::strtoull(e, nullptr, 10));
   }
-  if (const char* e = std::getenv("DSV41_KV_CACHE_DIR"); e && *e) {
+  if (const char* e = std::getenv("DSV41_KV_CACHE_DIR"); e != nullptr) {
     kv_cache_dir = e;
   }
   if (const char* e = std::getenv("DSV41_KV_CACHE_GB"); e && *e) {
@@ -103,6 +114,9 @@ int main(int argc, char** argv) {
       kv_cache_dir = argv[++i];
     } else if (arg("--kv-cache-gb")) {
       kv_cache_gb = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+    } else if (std::strcmp(argv[i], "--no-kv-cache") == 0) {
+      kv_cache_gb = 0;
+      kv_cache_dir.clear();
     } else if (arg("--kernels")) {
       opts.kernel_dir = argv[++i];
     } else if (arg("--host")) {

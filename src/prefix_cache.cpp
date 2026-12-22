@@ -1038,6 +1038,18 @@ bool Dsv41PrefixCache::configure_disk_tier(const std::string& dir,
                  dir.c_str(), ec.message().c_str());
     return false;
   }
+  {
+    const std::string probe_path =
+        (std::filesystem::path(dir) / (".odirect_probe.tmp." + std::to_string(static_cast<long>(::getpid())))).string();
+    const int pfd = ::open(probe_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+    if (pfd < 0) {
+      std::fprintf(stderr, "[PrefixCache] NVMe Tier-2 dir %s failed O_DIRECT probe (%s); pass --kv-cache-dir on an O_DIRECT-capable NVMe/ext4/xfs filesystem or --no-kv-cache.\n",
+                   dir.c_str(), std::strerror(errno));
+      return false;
+    }
+    ::close(pfd);
+    ::unlink(probe_path.c_str());
+  }
   if (!ensure_disk_io_locked(staging_bytes)) {
     std::fprintf(stderr, "[PrefixCache] Failed to allocate %zu B aligned staging buffer\n",
                  staging_bytes);
