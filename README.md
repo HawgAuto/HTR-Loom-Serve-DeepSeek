@@ -17,15 +17,29 @@ No Docker, no PyTorch, no Python runtime in the serving path. The server binary 
 
 ## Measured Performance
 
-Measured on AMD Strix Halo (`gfx1151`, 40 CU, 128 GB LPDDR5X-8000, GMKtec EVO-X2, host default `dpm=auto` + `EPP=balance_performance`, `--no-engram`, `ced_tail=256`, `test_dsv41_batch_graph` & `bench_prefill_depths` on `DeepSeek-V4.1-Flash-1214-HTR-W1.1`):
+Measured on AMD Strix Halo (`gfx1151`, 40 CU, 128 GB LPDDR5X-8000, GMKtec EVO-X2, host default `dpm=auto` + `EPP=balance_performance`) on `DeepSeek-V4.1-Flash-1214-HTR-W1.1`:
 
-### Single-Stream & Batched Decode
+### Live HTTP Server (`B = 1`, Engram ON + Deep-SAM + DSpark-5 + Adaptive PAV + 0-TV DICE)
+
+End-to-end `/v1/chat/completions` requests through `dsv41-loom-serve` with the full 3-tier speculative stack active (Tier-1 `|DSML|` FSM → Tier-2 Deep-SAM suffix matcher up to `K=47` → Tier-3 DSpark-5 `K=5` + Adaptive PAV + `0-TV` DICE) and NVMe `lm4` Engram enabled (`--engram-dir <model_dir> --engram-meta build/engram_meta.bin --dspark-k 5`):
+
+| Workload (`dsv41-loom-serve`, Engram ON) | Prompt / Gen | Wall Speed | Pure Decode | Draft Accept | Speedup vs. Target-Only |
+|---|---:|---:|---:|---:|---:|
+| **Code refactor / edit** (high-overlap Deep-SAM `K≤47` + DSpark-5, greedy) | `578` / `561` tok | **`59.47 tok/s`** | **`67.75 tok/s`** | `511 / 806` (`63.4%`) | **`~2.6×`** *(68.48 dec w/ `--no-engram`)* |
+| **Python code generation** (LRU cache, greedy) | `43` / `512` tok | **`37.23 tok/s`** | **`38.30 tok/s`** | `330 / 527` (`62.6%`) | **`1.46×`** *(vs. `25.51` base)* |
+| **Reasoning / thinking** (`T=0.6`, `top_p=0.95`, `thinking=ON`) | `58` / `382` tok | **`31.86 tok/s`** | — | — | **`1.36×`** *(vs. `23.34` base)* |
+| **Technical explanation** (virtual memory, greedy) | `49` / `512` tok | **`30.83 tok/s`** | **`31.66 tok/s`** | `262 / 439` (`59.7%`) | **`1.35×`** *(vs. `23.51` base)* |
+| **Creative prose** (`T=0.7`, `top_p=0.95`, `0-TV` DICE) | `38` / `512` tok | **`26.53 tok/s`** | **`27.06 tok/s`** | `218 / 425` (`51.3%`) | **`1.18×`** *(vs. `23.17` base)* |
+
+### Engine Microbenchmarks (`test_dsv41_batch_graph`, `--no-engram`)
+
+Bare C++ engine loops (without scheduler / Deep-SAM / Adaptive PAV):
 
 | Benchmark | Config | Latency | Throughput | Parity |
 |---|---|---:|---:|---|
 | Cold model load (40L, 106.2 GiB + DSpark 3.54 GiB) | `max_seqs=32`, `max_seq_len=32768` | `48.5 s` | — | — |
 | Decode `B=1` (`HrxGraph` ON vs OFF) | `T=1`, `dspark=OFF` / `ON` | `37.8–39.8 ms/tok` | **`25.1–26.4 tok/s`** | `min_cos=1.000000`, `tok_match=YES` |
-| Decode `B=1` + DSpark-5 (`K=5`, 64-tok greedy) | `draft=5.3 ms` (`996 tok/s`), `verify=76.7 ms` | `35.4 ms/tok` eff. | **`28.25 tok/s`** (`1.12×`) | `self=OK`, `mean_acc=1.37` |
+| Decode `B=1` raw DSpark-5 smoke (no Deep-SAM/PAV) | `K=5`, 28-tok prompt, `draft=5.3 ms` (`996 tok/s`), `verify=76.7 ms` | `35.4 ms/tok` eff. | **`28.25 tok/s`** (`1.12×`) | `self=OK`, `mean_acc=1.37` |
 | Decode `B=4` (`SuperGraph` ON) | 4 concurrent slots | `67.5 ms/step` | **`59.3 tok/s`** agg. | `min_cos=0.9984` vs `B=1`, `1.0000` graph |
 | Decode `B=8` (`SuperGraph` ON) | 8 concurrent slots | `95.6 ms/step` | **`83.7 tok/s`** agg. | `min_cos=0.9984` vs `B=1`, `1.0000` graph |
 | Decode `B=16` steady-state (`SuperGraph` ON) | 16 concurrent slots | `126.4–130.3 ms/step` | **`122.8–126.6 tok/s`** agg. | `min_cos=0.9969` vs `B=1`, `0/16` argmax diff |
@@ -88,6 +102,8 @@ Start the OpenAI-compatible server:
 build/dsv41-loom-serve \
   --model models/DeepSeek-V4.1-Flash-1214-HTR-W1.1 \
   --kernels build \
+  --engram-dir models/DeepSeek-V4.1-Flash-1214-HTR-W1.1 \
+  --engram-meta build/engram_meta.bin \
   --max-seqs 16 \
   --max-seq-len 32768 \
   --max-prefill-t 2048 \
@@ -96,7 +112,7 @@ build/dsv41-loom-serve \
   --port 8000
 ```
 
-Add `--no-engram` if you do not have the SSD `engram_ssd/` LM4 tables on disk, or `--dspark-k 0` to skip loading the 3.54 GiB draft model.
+Replace `--engram-dir`/`--engram-meta` with `--no-engram` if you do not have the SSD `engram_ssd/` LM4 tables on disk, or set `--dspark-k 0` to skip loading the 3.54 GiB draft model. (`--engram-dir` takes the checkpoint root directory containing `engram_ssd/`.)
 
 Query via any OpenAI-compatible client at `http://localhost:8000/v1` (health check at `/health`, Prometheus metrics at `/metrics`).
 
