@@ -2,6 +2,7 @@
 #include "dsv41_http_server.hpp"
 #include "dsv41_scheduler.hpp"
 #include "dsv41_tokenizer.hpp"
+#include "version.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -42,6 +43,7 @@ void print_usage(const char* prog) {
       "  --think-budget N        Thinking token cap (<0 off, 0 auto, >0 explicit)\n"
       "  --load-threads N        Weight loader threads (default: 8)\n"
       "  --model-id ID           API model id (default: deepseek-v4.1-flash)\n"
+      "  --version, -V           Print version and exit\n"
       "  --help                  Show this message\n",
       prog);
 }
@@ -65,6 +67,9 @@ int main(int argc, char** argv) {
     auto arg = [&](const char* flag) { return std::strcmp(argv[i], flag) == 0 && i + 1 < argc; };
     if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
       print_usage(argv[0]);
+      return 0;
+    } else if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
+      std::printf("dsv41-loom-serve %s (HTR-Loom-Serve-DeepSeek)\n", HTR_LOOM_SERVE_DSV_VERSION);
       return 0;
     } else if (arg("--model")) {
       opts.model_dir = argv[++i];
@@ -136,7 +141,8 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::printf("=== dsv41-loom-serve (DeepSeek-V4.1-Flash HTR-W1.1, HRX + native .loom gfx1151) ===\n");
+  std::printf("=== dsv41-loom-serve %s (DeepSeek-V4.1-Flash HTR-W1.1, HRX + native .loom gfx1151) ===\n",
+              HTR_LOOM_SERVE_DSV_VERSION);
 
   dsv41::Dsv41Tokenizer tokenizer;
   std::string tok_err;

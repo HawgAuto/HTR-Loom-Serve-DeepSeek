@@ -1,5 +1,7 @@
 # HTR Loom Serve — DeepSeek
 
+**Version `0.0.0`** · [Releases](https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases) · [Changelog](CHANGELOG.md)
+
 Bare-host, native C++20 OpenAI-compatible serving engine for **DeepSeek-V4.1-Flash-1214 (HTR-W1.1 trellis-quantized)** on **AMD Strix Halo** (`gfx1151` RDNA 3.5 GPU + optional `XDNA2` `AIE2P` NPU + Zen 5 CPU, unified LPDDR5X).
 
 No Docker, no PyTorch, no Python runtime in the serving path. The server binary links only `libhrx.so` (from [`ROCm/hrx-system`](https://github.com/ROCm/hrx-system)) plus `libc`/`libstdc++`/`libpthread`/`libm`. Core HTR-W1.1 trellis GEMV/WMMA, MoE, RHT-128, sparse attention, indexer, DSpark, and Gumbel-argmax GPU kernels are written in Loom Low-IR (`kernels/*.loom`) and compiled to `gfx1151` code objects with `loom-compile`, alongside two HIP utility modules (`kernels/dsv41_kernels_ops.hip` and `kernels/dsv41_attn_opt.hip`) compiled via `hipcc --genco`.
@@ -114,6 +116,8 @@ build/dsv41-loom-serve \
 
 Replace `--engram-dir`/`--engram-meta` with `--no-engram` if you do not have the SSD `engram_ssd/` LM4 tables on disk, or set `--dspark-k 0` to skip loading the 3.54 GiB draft model. (`--engram-dir` takes the checkpoint root directory containing `engram_ssd/`.)
 
+Check the build with `build/dsv41-loom-serve --version` (prints `dsv41-loom-serve 0.0.0`); the version is also shown in the startup banner.
+
 Query via any OpenAI-compatible client at `http://localhost:8000/v1` (health check at `/health`, Prometheus metrics at `/metrics`).
 
 ### Optional Host Power Tuning
@@ -126,7 +130,7 @@ sudo ./tools/strix-halo-power.sh auto   # restore dpm=auto + EPP=balance_perform
 
 ## Key Flags & Environment Variables
 
-- **Server CLI flags:** `--model`, `--kernels`, `--engram-dir`, `--engram-meta`, `--engram-cache-mib`, `--no-engram`, `--max-seqs <1..48>`, `--max-seq-len`, `--max-prefill-t`, `--dspark-k <0..5>`, `--dspark-conf-thresh`, `--dspark-max-batch`, `--no-graph`, `--think-budget`, `--load-threads`, `--model-id`, `--host`, `--port`.
+- **Server CLI flags:** `--model`, `--kernels`, `--engram-dir`, `--engram-meta`, `--engram-cache-mib`, `--no-engram`, `--max-seqs <1..48>`, `--max-seq-len`, `--max-prefill-t`, `--dspark-k <0..5>`, `--dspark-conf-thresh`, `--dspark-max-batch`, `--no-graph`, `--think-budget`, `--load-threads`, `--model-id`, `--host`, `--port`, `--version`.
 - **Path env vars:** `DSV41_MODEL_DIR` (or `HTR_MODEL_DIR`), `DSV41_KERNEL_DIR` (or `HTR_KERNEL_DIR`).
 - **Runtime / debug switches:** `DSV41_ENABLE_NPU=1` (opt-in XDNA2 shared-expert offload), `DSV41_CED_TAIL` (compressed early-exit tail depth, `0` = full 40L exact), `DSV41_NO_DENSE_SK=1` (disable `T=1` split-K dense GEMV for strict `T=1` vs `T=6` reduction parity), `DSV41_NO_B1_FUSIONS=1`, `DSV41_NO_DSPARK_FAST_LOOM=1`.
 
