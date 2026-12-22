@@ -129,8 +129,8 @@ sudo ./tools/strix-halo-power.sh auto   # restore dpm=auto + EPP=balance_perform
 
 ## Key Flags & Environment Variables
 
-- **Server CLI flags:** `--model`, `--kernels`, `--engram-dir`, `--engram-meta`, `--engram-cache-mib` (default `2048`), `--prefix-cache-mib` (default `2048`; `0`=off), `--no-engram`, `--max-seqs <1..48>` (default `2`), `--max-seq-len` (default `1048576`), `--max-prefill-t` (default `2048`), `--dspark-k <0..5>` (default `5`), `--dspark-conf-thresh`, `--dspark-max-batch`, `--no-graph`, `--think-budget`, `--load-threads`, `--model-id`, `--host`, `--port`, `--version`.
-- **Path & cache env vars:** `DSV41_MODEL_DIR` (or `HTR_MODEL_DIR`), `DSV41_KERNEL_DIR` (or `HTR_KERNEL_DIR`), `DSV41_PREFIX_CACHE_MIB`, `DSV41_ROPE_CW` (auto `1` for `max_seq_len >= 131072`).
+- **Server CLI flags:** `--model`, `--kernels`, `--engram-dir`, `--engram-meta`, `--engram-cache-mib` (default `2048`), `--prefix-cache-mib` (default `2048`; `0`=off), `--kv-cache-dir DIR` (optional NVMe Tier-2 `O_DIRECT` + `io_uring` persistent KV cache surviving restarts), `--kv-cache-gb N` (default `32` when `--kv-cache-dir` is set), `--no-engram`, `--max-seqs <1..48>` (default `2`), `--max-seq-len` (default `1048576`), `--max-prefill-t` (default `2048`), `--dspark-k <0..5>` (default `5`), `--dspark-conf-thresh`, `--dspark-max-batch`, `--no-graph`, `--think-budget`, `--load-threads`, `--model-id`, `--host`, `--port`, `--version`.
+- **Path & cache env vars:** `DSV41_MODEL_DIR` (or `HTR_MODEL_DIR`), `DSV41_KERNEL_DIR` (or `HTR_KERNEL_DIR`), `DSV41_PREFIX_CACHE_MIB`, `DSV41_KV_CACHE_DIR`, `DSV41_KV_CACHE_GB`, `DSV41_ROPE_CW` (auto `1` for `max_seq_len >= 131072`).
 - **Runtime / debug switches:** `DSV41_ENABLE_NPU=1` (opt-in XDNA2 shared-expert offload), `DSV41_CED_TAIL` (compressed early-exit tail depth, `0` = full 40L exact), `DSV41_NO_DENSE_SK=1` (disable `T=1` split-K dense GEMV for strict `T=1` vs `T=6` reduction parity), `DSV41_NO_B1_FUSIONS=1`, `DSV41_NO_DSPARK_FAST_LOOM=1`.
 
 ## Tests

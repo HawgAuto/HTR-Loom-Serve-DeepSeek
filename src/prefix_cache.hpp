@@ -200,9 +200,16 @@ class Dsv41PrefixCache {
   int lookup_longest(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const;
 
   // Extended lookup returning cached_tokens and (if pin==true on RAM hit) pinned handles.
+  // When check_disk=true and NVMe Tier-2 holds a strictly longer prefix than RAM, returns from_disk=true.
   PrefixLookupResult lookup_longest_handles(const std::vector<int32_t>& prompt_ids,
                                             int max_prefix_len,
-                                            std::vector<KvPageHandle>* out_pinned = nullptr);
+                                            std::vector<KvPageHandle>* out_pinned = nullptr,
+                                            bool check_disk = true);
+
+  // Return all matching NVMe Tier-2 prefix lengths <= min(prompt_ids.size()-1, max_prefix_len)
+  // in descending order (longest first).
+  std::vector<int> lookup_disk_candidates(const std::vector<int32_t>& prompt_ids,
+                                          int max_prefix_len) const;
 
   // --- NVMe Tier-2 (O_DIRECT + raw io_uring on 4 KiB-aligned staging buffer) ---
   bool configure_disk_tier(const std::string& dir,

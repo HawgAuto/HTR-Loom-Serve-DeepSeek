@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <limits>
 #include <random>
 #include <type_traits>
@@ -442,12 +444,83 @@ HealthSnapshot Dsv41Scheduler::health() const {
     }
     h.prefix_cache_used_bytes = prefix_cache_->used_bytes() + win_bytes;
     h.prefix_cache_pages = prefix_cache_->unique_sealed_pages();
+    if (!kv_cache_dir_.empty() && prefix_cache_->disk_max_bytes() > 0) {
+      const PrefixCacheStats ps = prefix_cache_->stats();
+      h.kv_cache_dir = kv_cache_dir_;
+      h.kv_cache_max_bytes = prefix_cache_->disk_max_bytes();
+      h.kv_cache_used_bytes = ps.disk_used_bytes;
+      h.kv_cache_entries = ps.disk_entries;
+      h.kv_cache_disk_hits = ps.disk_restore_hits;
+      h.kv_cache_disk_saves = ps.disk_saves;
+    }
   }
   return h;
 }
 
+namespace {
+
+struct alignas(8) DiskWinBoundaryHeader {
+  uint32_t magic = 0x31575344u;  // "DSW1"
+  int32_t  num_layers = 0;
+  uint64_t data_bytes = 0;
+};
+static_assert(sizeof(DiskWinBoundaryHeader) == 16, "DiskWinBoundaryHeader must be 16 B");
+
+void serialize_win_boundary(const WinKvSnapshot& ws, std::vector<uint8_t>& out) {
+  DiskWinBoundaryHeader hdr;
+  hdr.num_layers = ws.num_layers;
+  hdr.data_bytes = static_cast<uint64_t>(ws.data.size());
+  out.resize(sizeof(DiskWinBoundaryHeader) + ws.data.size());
+  std::memcpy(out.data(), &hdr, sizeof(hdr));
+  if (!ws.data.empty()) {
+    std::memcpy(out.data() + sizeof(hdr), ws.data.data(), ws.data.size());
+  }
+}
+
+bool deserialize_win_boundary(const std::vector<uint8_t>& buf, WinKvSnapshot& out) {
+  if (buf.size() < sizeof(DiskWinBoundaryHeader)) return false;
+  DiskWinBoundaryHeader hdr{};
+  std::memcpy(&hdr, buf.data(), sizeof(hdr));
+  if (hdr.magic != 0x31575344u || hdr.num_layers <= 0 || hdr.num_layers > Config::NUM_LAYERS) {
+    return false;
+  }
+  if (buf.size() != sizeof(DiskWinBoundaryHeader) + static_cast<size_t>(hdr.data_bytes)) {
+    return false;
+  }
+  out.num_layers = hdr.num_layers;
+  out.data.resize(static_cast<size_t>(hdr.data_bytes));
+  if (hdr.data_bytes > 0) {
+    std::memcpy(out.data.data(), buf.data() + sizeof(hdr), static_cast<size_t>(hdr.data_bytes));
+  }
+  return true;
+}
+
+uint64_t compute_kv_disk_model_fingerprint(const Dsv41Engine& eng) {
+  uint64_t h = 0x4453563431573131ULL;
+  auto mix_u64 = [&](uint64_t v) {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+  };
+  std::string mdir = eng.options().model_dir;
+  while (mdir.size() > 1 && mdir.back() == '/') mdir.pop_back();
+  const std::string base = std::filesystem::path(mdir).filename().string();
+  uint64_t fnv = 14695981039346656037ULL;
+  for (unsigned char c : base) {
+    fnv ^= c;
+    fnv *= 1099511628211ULL;
+  }
+  mix_u64(fnv);
+  mix_u64(static_cast<uint64_t>(eng.weights().loaded_layers()));
+  mix_u64(static_cast<uint64_t>(Config::HIDDEN_SIZE));
+  mix_u64(static_cast<uint64_t>(Config::VOCAB_SIZE));
+  mix_u64(static_cast<uint64_t>(Config::SLIDING_WINDOW));
+  return h;
+}
+
+}  // namespace
+
 void Dsv41Scheduler::configure_prefix_cache(size_t max_mib) {
   prefix_cache_mib_ = max_mib;
+  kv_cache_dir_.clear();
   {
     std::lock_guard<std::mutex> lk(win_lru_mu_);
     win_lru_list_.clear();
@@ -466,13 +539,36 @@ void Dsv41Scheduler::configure_prefix_cache(size_t max_mib) {
     std::lock_guard<std::mutex> lk(win_lru_mu_);
     win_lru_max_bytes_ = win_bytes;
   }
-  prefix_cache_ = std::make_unique<Dsv41PrefixCache>(page_bytes, 0x4453563431573131ULL);
+  prefix_cache_ = std::make_unique<Dsv41PrefixCache>(page_bytes, compute_kv_disk_model_fingerprint(eng_));
   std::printf("[PREFIX_CACHE] Enabled: total=%zu MiB (kv_pages=%.1f MiB / %zu pages = %.2fM tok, win_lru=%.1f MiB)\n",
               max_mib,
               static_cast<double>(page_bytes) / (1024.0 * 1024.0),
               prefix_cache_->max_pages(),
               static_cast<double>(prefix_cache_->max_pages() * kPrefixBlockSize) / 1e6,
               static_cast<double>(win_bytes) / (1024.0 * 1024.0));
+}
+
+bool Dsv41Scheduler::configure_kv_disk_cache(const std::string& dir, size_t max_gb) {
+  if (!prefix_cache_ || !prefix_cache_->enabled()) {
+    std::fprintf(stderr, "[PREFIX_CACHE] Cannot enable NVMe Tier-2 without RAM prefix cache (--prefix-cache-mib > 0).\n");
+    return false;
+  }
+  if (dir.empty() || max_gb == 0) {
+    kv_cache_dir_.clear();
+    return prefix_cache_->configure_disk_tier("", 0, 0);
+  }
+  const size_t max_bytes = max_gb * 1024ULL * 1024ULL * 1024ULL;
+  const uint64_t fp = compute_kv_disk_model_fingerprint(eng_);
+  if (!prefix_cache_->configure_disk_tier(dir, max_bytes, fp)) {
+    kv_cache_dir_.clear();
+    return false;
+  }
+  kv_cache_dir_ = dir;
+  std::printf("[PREFIX_CACHE] NVMe Tier-2 enabled: dir=%s cap=%zu GiB entries=%zu used=%.2f MiB fp=0x%016llx\n",
+              dir.c_str(), max_gb, prefix_cache_->disk_num_entries(),
+              static_cast<double>(prefix_cache_->disk_used_bytes()) / (1024.0 * 1024.0),
+              static_cast<unsigned long long>(fp));
+  return true;
 }
 
 void Dsv41Scheduler::win_lru_put(const WinKey& key, WinKvSnapshot&& snap) {
@@ -523,65 +619,141 @@ int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, b
 
   std::vector<KvPageHandle> pinned;
   PrefixLookupResult res = prefix_cache_->lookup_longest_handles(
-      job->req.prompt_ids, T - min_suffix, &pinned);
-  const int P_raw = res.cached_tokens;
-  if (P_raw < static_cast<int>(kPrefixBlockSize) || pinned.empty()) return 0;
+      job->req.prompt_ids, T - min_suffix, &pinned, true);
 
-  int best40_blks = 0;
-  const WinKvSnapshot* best40_win = nullptr;
-  int best20_blks = 0;
-  const WinKvSnapshot* best20_win = nullptr;
+  if (!res.from_disk && res.cached_tokens >= static_cast<int>(kPrefixBlockSize) && !pinned.empty()) {
+    const int P_raw = res.cached_tokens;
+    int best40_blks = 0;
+    const WinKvSnapshot* best40_win = nullptr;
+    int best20_blks = 0;
+    const WinKvSnapshot* best20_win = nullptr;
 
-  for (int b = static_cast<int>(pinned.size()) - 1; b >= 0; --b) {
-    const int plen = (b + 1) * static_cast<int>(kPrefixBlockSize);
-    const PageMeta pm = prefix_cache_->page_meta(pinned[static_cast<size_t>(b)].id());
-    const WinKey wk{pm.hash_lo, pm.hash_hi, pm.block_idx};
-    const WinKvSnapshot* ws = win_lru_get(wk);
-    if (!ws) continue;
-    if (best40_blks == 0 && ws->num_layers >= Config::NUM_LAYERS && (T - plen) >= min_suffix) {
-      best40_blks = b + 1;
-      best40_win = ws;
+    for (int b = static_cast<int>(pinned.size()) - 1; b >= 0; --b) {
+      const int plen = (b + 1) * static_cast<int>(kPrefixBlockSize);
+      const PageMeta pm = prefix_cache_->page_meta(pinned[static_cast<size_t>(b)].id());
+      const WinKey wk{pm.hash_lo, pm.hash_hi, pm.block_idx};
+      const WinKvSnapshot* ws = win_lru_get(wk);
+      if (!ws) continue;
+      if (best40_blks == 0 && ws->num_layers >= Config::NUM_LAYERS && (T - plen) >= min_suffix) {
+        best40_blks = b + 1;
+        best40_win = ws;
+      }
+      if (best20_blks == 0 && ws->num_layers >= 20 && (T - plen) >= eff_ced_tail) {
+        best20_blks = b + 1;
+        best20_win = ws;
+      }
+      if (best40_blks > 0 && best20_blks > 0) break;
     }
-    if (best20_blks == 0 && ws->num_layers >= 20 && (T - plen) >= eff_ced_tail) {
-      best20_blks = b + 1;
-      best20_win = ws;
+
+    int mid_blks = 0;
+    if (P_raw >= 512) {
+      const int p_mid = std::min(P_raw - 256, ((T - eff_ced_tail) / static_cast<int>(kPrefixBlockSize)) *
+                                                  static_cast<int>(kPrefixBlockSize));
+      if (p_mid >= static_cast<int>(kPrefixBlockSize)) {
+        mid_blks = p_mid / static_cast<int>(kPrefixBlockSize);
+      }
     }
-    if (best40_blks > 0 && best20_blks > 0) break;
+
+    int chosen_blks = 0;
+    const WinKvSnapshot* chosen_win = nullptr;
+    if (best40_blks > 0 && best40_blks >= best20_blks && best40_blks >= mid_blks) {
+      chosen_blks = best40_blks;
+      chosen_win = best40_win;
+      out_has_full_win40 = true;
+    } else if (best20_blks > 0 && best20_blks >= mid_blks) {
+      chosen_blks = best20_blks;
+      chosen_win = best20_win;
+      out_has_full_win40 = (chosen_win->num_layers >= Config::NUM_LAYERS);
+    } else if (mid_blks > 0) {
+      chosen_blks = mid_blks;
+      chosen_win = nullptr;
+      out_has_full_win40 = false;
+    }
+    if (chosen_blks > 0) {
+      std::vector<const KvPage128*> ptrs(static_cast<size_t>(chosen_blks));
+      for (int b = 0; b < chosen_blks; ++b) {
+        ptrs[static_cast<size_t>(b)] = pinned[static_cast<size_t>(b)].page();
+      }
+      const int cached_toks = chosen_blks * static_cast<int>(kPrefixBlockSize);
+      eng_.import_kv_pages(job->slot, ptrs, job->req.prompt_ids.data(), cached_toks, chosen_win);
+      return cached_toks;
+    }
+    pinned.clear();
   }
 
-  int mid_blks = 0;
-  if (P_raw >= 512) {
-    const int p_mid = std::min(P_raw - 256, ((T - eff_ced_tail) / static_cast<int>(kPrefixBlockSize)) *
-                                                static_cast<int>(kPrefixBlockSize));
-    if (p_mid >= static_cast<int>(kPrefixBlockSize)) {
-      mid_blks = p_mid / static_cast<int>(kPrefixBlockSize);
+  // NVMe Tier-2 O_DIRECT + io_uring restore path (survives full server restarts & RAM evictions).
+  if (prefix_cache_->disk_max_bytes() > 0) {
+    const std::vector<int> cands = prefix_cache_->lookup_disk_candidates(job->req.prompt_ids, T - min_suffix);
+    for (int cand_len : cands) {
+      const int n_blks = cand_len / static_cast<int>(kPrefixBlockSize);
+      if (n_blks <= 0) continue;
+
+      const auto t_r0 = std::chrono::steady_clock::now();
+      std::vector<KvPageHandle> handles;
+      std::vector<KvPage128> tmp_pages;
+      std::vector<KvPage128*> dst_ptrs(static_cast<size_t>(n_blks), nullptr);
+      bool using_pool = (static_cast<size_t>(n_blks) <= prefix_cache_->max_pages());
+      if (using_pool) {
+        handles.reserve(static_cast<size_t>(n_blks));
+        for (int b = 0; b < n_blks; ++b) {
+          KvPageHandle h = prefix_cache_->allocate_page();
+          if (!h.valid()) {
+            using_pool = false;
+            handles.clear();
+            break;
+          }
+          dst_ptrs[static_cast<size_t>(b)] = h.mutable_page();
+          handles.push_back(std::move(h));
+        }
+      }
+      if (!using_pool) {
+        tmp_pages.resize(static_cast<size_t>(n_blks));
+        for (int b = 0; b < n_blks; ++b) {
+          dst_ptrs[static_cast<size_t>(b)] = &tmp_pages[static_cast<size_t>(b)];
+        }
+      }
+
+      std::vector<uint8_t> boundary;
+      if (!prefix_cache_->restore_pages_from_disk(job->req.prompt_ids, cand_len, dst_ptrs, &boundary)) {
+        continue;
+      }
+      WinKvSnapshot ws;
+      if (!deserialize_win_boundary(boundary, ws)) {
+        continue;
+      }
+      const bool has_win40 = (ws.num_layers >= Config::NUM_LAYERS);
+      const bool ok_suffix = has_win40 ? ((T - cand_len) >= min_suffix)
+                                       : (ws.num_layers >= 20 && (T - cand_len) >= eff_ced_tail);
+      if (!ok_suffix) {
+        continue;
+      }
+
+      std::vector<const KvPage128*> const_ptrs(static_cast<size_t>(n_blks));
+      for (int b = 0; b < n_blks; ++b) {
+        const_ptrs[static_cast<size_t>(b)] = dst_ptrs[static_cast<size_t>(b)];
+      }
+      eng_.import_kv_pages(job->slot, const_ptrs, job->req.prompt_ids.data(), cand_len, &ws);
+      out_has_full_win40 = has_win40;
+
+      // Promote restored pages + WinKvSnapshot into Tier-1 RAM so subsequent turns hit RAM in ~0.1 ms.
+      if (using_pool) {
+        const int inserted = prefix_cache_->insert_pages(job->req.prompt_ids, cand_len, handles);
+        if (inserted == cand_len && !handles.empty()) {
+          const PageMeta pm = prefix_cache_->page_meta(handles.back().id());
+          win_lru_put(WinKey{pm.hash_lo, pm.hash_hi, pm.block_idx}, std::move(ws));
+        }
+      }
+
+      const double restore_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r0).count();
+      std::fprintf(stderr,
+                   "[PREFIX_CACHE] NVMe Tier-2 RESTORE: %d tok (%d pages, %dL win, ram_promote=%d) in %.2f ms\n",
+                   cand_len, n_blks, has_win40 ? Config::NUM_LAYERS : 20,
+                   static_cast<int>(using_pool), restore_ms);
+      return cand_len;
     }
   }
-
-  int chosen_blks = 0;
-  const WinKvSnapshot* chosen_win = nullptr;
-  if (best40_blks > 0 && best40_blks >= best20_blks && best40_blks >= mid_blks) {
-    chosen_blks = best40_blks;
-    chosen_win = best40_win;
-    out_has_full_win40 = true;
-  } else if (best20_blks > 0 && best20_blks >= mid_blks) {
-    chosen_blks = best20_blks;
-    chosen_win = best20_win;
-    out_has_full_win40 = (chosen_win->num_layers >= Config::NUM_LAYERS);
-  } else if (mid_blks > 0) {
-    chosen_blks = mid_blks;
-    chosen_win = nullptr;
-    out_has_full_win40 = false;
-  }
-  if (chosen_blks <= 0) return 0;
-
-  std::vector<const KvPage128*> ptrs(static_cast<size_t>(chosen_blks));
-  for (int b = 0; b < chosen_blks; ++b) {
-    ptrs[static_cast<size_t>(b)] = pinned[static_cast<size_t>(b)].page();
-  }
-  const int cached_toks = chosen_blks * static_cast<int>(kPrefixBlockSize);
-  eng_.import_kv_pages(job->slot, ptrs, job->req.prompt_ids.data(), cached_toks, chosen_win);
-  return cached_toks;
+  return 0;
 }
 
 void Dsv41Scheduler::commit_prefix_pages(const std::shared_ptr<Job>& job,
@@ -595,7 +767,8 @@ void Dsv41Scheduler::commit_prefix_pages(const std::shared_ptr<Job>& job,
   // Match existing RAM chain first (O(1) per block, zero re-export for already-cached pages).
   std::vector<KvPageHandle> handles;
   if (job->all_tokens.size() > kPrefixBlockSize) {
-    prefix_cache_->lookup_longest_handles(job->all_tokens, total_blks * static_cast<int>(kPrefixBlockSize), &handles);
+    prefix_cache_->lookup_longest_handles(
+        job->all_tokens, total_blks * static_cast<int>(kPrefixBlockSize), &handles, false);
   }
   const int matched_blks = std::min<int>(static_cast<int>(handles.size()), total_blks);
   handles.resize(static_cast<size_t>(matched_blks));
@@ -629,6 +802,28 @@ void Dsv41Scheduler::commit_prefix_pages(const std::shared_ptr<Job>& job,
   };
   save_win_at(enc_win20, enc_pos);
   save_win_at(end_win, end_pos);
+
+  // Persist checkpoints to NVMe Tier-2 (prefer 40L end_win first so same-pos upgrades cleanly).
+  if (prefix_cache_->disk_max_bytes() > 0) {
+    auto persist_disk_at = [&](const WinKvSnapshot* ws, int pos) {
+      if (!ws || ws->num_layers <= 0 || ws->data.empty() || pos < static_cast<int>(kPrefixBlockSize) ||
+          (pos % static_cast<int>(kPrefixBlockSize)) != 0) {
+        return;
+      }
+      const int n_blks = pos / static_cast<int>(kPrefixBlockSize);
+      if (n_blks <= 0 || n_blks > static_cast<int>(handles.size())) return;
+      if (prefix_cache_->disk_has_entry(job->all_tokens, pos)) return;
+      std::vector<const KvPage128*> ptrs(static_cast<size_t>(n_blks));
+      for (int b = 0; b < n_blks; ++b) {
+        ptrs[static_cast<size_t>(b)] = handles[static_cast<size_t>(b)].page();
+      }
+      std::vector<uint8_t> boundary;
+      serialize_win_boundary(*ws, boundary);
+      prefix_cache_->save_pages_to_disk(job->all_tokens, pos, ptrs, boundary.data(), boundary.size());
+    };
+    persist_disk_at(end_win, end_pos);
+    persist_disk_at(enc_win20, enc_pos);
+  }
 }
 
 void Dsv41Scheduler::maybe_snapshot_decode_win(const std::shared_ptr<Job>& job) {

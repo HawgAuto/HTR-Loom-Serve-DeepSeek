@@ -1826,6 +1826,14 @@ void Dsv41HttpServer::handle_health(int fd, bool head_only, bool keep_alive) {
     root.set("prefix_cache_mib", Json::make_int(static_cast<int64_t>(h.prefix_cache_mib)));
     root.set("prefix_cache_used_bytes", Json::make_int(static_cast<int64_t>(h.prefix_cache_used_bytes)));
     root.set("prefix_cache_pages", Json::make_int(static_cast<int64_t>(h.prefix_cache_pages)));
+    if (!h.kv_cache_dir.empty() && h.kv_cache_max_bytes > 0) {
+      root.set("kv_cache_dir", Json::make_string(h.kv_cache_dir));
+      root.set("kv_cache_max_bytes", Json::make_int(static_cast<int64_t>(h.kv_cache_max_bytes)));
+      root.set("kv_cache_used_bytes", Json::make_int(static_cast<int64_t>(h.kv_cache_used_bytes)));
+      root.set("kv_cache_entries", Json::make_int(static_cast<int64_t>(h.kv_cache_entries)));
+      root.set("kv_cache_disk_hits", Json::make_int(static_cast<int64_t>(h.kv_cache_disk_hits)));
+      root.set("kv_cache_disk_saves", Json::make_int(static_cast<int64_t>(h.kv_cache_disk_saves)));
+    }
   }
   send_http_response(fd, 200, "OK", "application/json", json_dump(root), keep_alive, head_only);
 }

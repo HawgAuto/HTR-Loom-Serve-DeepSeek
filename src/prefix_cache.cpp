@@ -696,40 +696,100 @@ int Dsv41PrefixCache::lookup_longest(const std::vector<int32_t>& prompt_ids,
   // Safe const lookup via const_cast since lookup_ram_chain_locked only mutates LRU when pin_pages=true.
   const int ram_len = const_cast<Dsv41PrefixCache*>(this)->lookup_ram_chain_locked(
       prompt_ids, max_prefix_len, nullptr, false);
-  if (ram_len > 0) return ram_len;
 
-  // Fallback: check NVMe Tier-2 index from longest candidate length down.
-  if (disk_index_.empty() || prompt_ids.size() <= kPrefixBlockSize) return 0;
+  // Also check NVMe Tier-2 index from longest candidate length down so a longer disk hit wins.
+  int disk_len = 0;
+  if (!disk_index_.empty() && prompt_ids.size() > kPrefixBlockSize) {
+    const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
+    const int max_blocks = cap / static_cast<int>(kPrefixBlockSize);
+    if (max_blocks > 0) {
+      std::vector<BlockHash> hashes;
+      hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
+      for (auto it = disk_len_counts_.rbegin(); it != disk_len_counts_.rend(); ++it) {
+        const int plen = it->first;
+        if (plen > cap) continue;
+        const int bidx = (plen / static_cast<int>(kPrefixBlockSize)) - 1;
+        if (bidx >= 0 && bidx < max_blocks) {
+          if (disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
+            disk_len = plen;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return std::max(ram_len, disk_len);
+}
+
+std::vector<int> Dsv41PrefixCache::lookup_disk_candidates(
+    const std::vector<int32_t>& prompt_ids,
+    int max_prefix_len) const {
+  std::vector<int> out;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (disk_index_.empty() || prompt_ids.size() <= kPrefixBlockSize) return out;
   const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
   const int max_blocks = cap / static_cast<int>(kPrefixBlockSize);
-  if (max_blocks <= 0) return 0;
+  if (max_blocks <= 0) return out;
   std::vector<BlockHash> hashes;
-  hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
+  hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes,
+                     &stat_hash_updates_);
   for (auto it = disk_len_counts_.rbegin(); it != disk_len_counts_.rend(); ++it) {
     const int plen = it->first;
     if (plen > cap) continue;
     const int bidx = (plen / static_cast<int>(kPrefixBlockSize)) - 1;
-    if (bidx >= 0 && bidx < max_blocks) {
-      if (disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
-        return plen;
-      }
+    if (bidx >= 0 && bidx < max_blocks &&
+        disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
+      out.push_back(plen);
     }
   }
-  return 0;
+  return out;
 }
 
 PrefixLookupResult Dsv41PrefixCache::lookup_longest_handles(
     const std::vector<int32_t>& prompt_ids,
     int max_prefix_len,
-    std::vector<KvPageHandle>* out_pinned) {
+    std::vector<KvPageHandle>* out_pinned,
+    bool check_disk) {
   PrefixLookupResult res;
   if (out_pinned) out_pinned->clear();
   {
     std::lock_guard<std::mutex> lk(mu_);
+    // Check NVMe Tier-2 longest candidate first (metadata-only hash check) so a longer disk hit
+    // wins over a shorter RAM prefix without temporarily pinning/unpinning RAM pages.
+    int disk_len = 0;
+    if (check_disk && !disk_index_.empty() && prompt_ids.size() > kPrefixBlockSize) {
+      const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
+      const int max_blocks = cap / static_cast<int>(kPrefixBlockSize);
+      if (max_blocks > 0) {
+        std::vector<BlockHash> hashes;
+        hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes,
+                           &stat_hash_updates_);
+        for (auto it = disk_len_counts_.rbegin(); it != disk_len_counts_.rend(); ++it) {
+          const int plen = it->first;
+          if (plen > cap) continue;
+          const int bidx = (plen / static_cast<int>(kPrefixBlockSize)) - 1;
+          if (bidx >= 0 && bidx < max_blocks &&
+              disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
+            disk_len = plen;
+            break;
+          }
+        }
+      }
+    }
+
     const int ram_len = lookup_ram_chain_locked(
-        prompt_ids, max_prefix_len, &res.page_ids, out_pinned != nullptr);
-    if (ram_len > 0) {
-      for (uint32_t pid : res.page_ids) touch_evict_lru_locked(pid);
+        prompt_ids, max_prefix_len, &res.page_ids, false);
+    if (ram_len > 0 && ram_len >= disk_len) {
+      for (uint32_t pid : res.page_ids) {
+        if (out_pinned) {
+          if (slots_[pid].meta.refcount == 0) {
+            remove_evict_lru_locked(pid);
+            ++pinned_pages_;
+          }
+          ++slots_[pid].meta.refcount;
+        }
+        touch_evict_lru_locked(pid);
+      }
       res.cached_tokens = ram_len;
       res.from_disk = false;
       stat_ram_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -743,26 +803,11 @@ PrefixLookupResult Dsv41PrefixCache::lookup_longest_handles(
       return res;
     }
 
-    // Check NVMe Tier-2 index.
-    if (!disk_index_.empty() && prompt_ids.size() > kPrefixBlockSize) {
-      const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
-      const int max_blocks = cap / static_cast<int>(kPrefixBlockSize);
-      if (max_blocks > 0) {
-        std::vector<BlockHash> hashes;
-        hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes,
-                           &stat_hash_updates_);
-        for (auto it = disk_len_counts_.rbegin(); it != disk_len_counts_.rend(); ++it) {
-          const int plen = it->first;
-          if (plen > cap) continue;
-          const int bidx = (plen / static_cast<int>(kPrefixBlockSize)) - 1;
-          if (bidx >= 0 && bidx < max_blocks &&
-              disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
-            res.cached_tokens = plen;
-            res.from_disk = true;
-            return res;
-          }
-        }
-      }
+    if (disk_len > 0) {
+      res.page_ids.clear();
+      res.cached_tokens = disk_len;
+      res.from_disk = true;
+      return res;
     }
   }
   stat_lookup_misses_.fetch_add(1, std::memory_order_relaxed);

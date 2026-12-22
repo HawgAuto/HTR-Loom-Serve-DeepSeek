@@ -30,6 +30,8 @@ void print_usage(const char* prog) {
       "  --engram-meta PATH      Engram metadata binary (default: build/engram_meta.bin)\n"
       "  --engram-cache-mib N    Engram LRU cache size in MiB (default: 2048)\n"
       "  --prefix-cache-mib N    Block-128 KV prefix cache size in MiB (default: 2048; 0=off)\n"
+      "  --kv-cache-dir DIR      Optional NVMe Tier-2 persistent KV cache directory (survives restarts)\n"
+      "  --kv-cache-gb N         NVMe Tier-2 KV cache capacity in GiB (default: 32 when --kv-cache-dir set)\n"
       "  --kernels DIR           Kernel .hsaco directory (default: build)\n"
       "  --host ADDR             HTTP bind host (default: 0.0.0.0)\n"
       "  --port PORT             HTTP bind port (default: 8000)\n"
@@ -63,12 +65,20 @@ int main(int argc, char** argv) {
   int port = 8000;
   int think_budget = 0;
   size_t prefix_cache_mib = 2048;
+  std::string kv_cache_dir;
+  size_t kv_cache_gb = 32;
 
   if (const char* e = std::getenv("DSV41_THINK_BUDGET"); e && *e) {
     think_budget = std::atoi(e);
   }
   if (const char* e = std::getenv("DSV41_PREFIX_CACHE_MIB"); e && *e) {
     prefix_cache_mib = static_cast<size_t>(std::strtoull(e, nullptr, 10));
+  }
+  if (const char* e = std::getenv("DSV41_KV_CACHE_DIR"); e && *e) {
+    kv_cache_dir = e;
+  }
+  if (const char* e = std::getenv("DSV41_KV_CACHE_GB"); e && *e) {
+    kv_cache_gb = static_cast<size_t>(std::strtoull(e, nullptr, 10));
   }
 
   for (int i = 1; i < argc; ++i) {
@@ -89,6 +99,10 @@ int main(int argc, char** argv) {
       opts.engram_lru_mib = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
     } else if (arg("--prefix-cache-mib")) {
       prefix_cache_mib = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+    } else if (arg("--kv-cache-dir")) {
+      kv_cache_dir = argv[++i];
+    } else if (arg("--kv-cache-gb")) {
+      kv_cache_gb = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
     } else if (arg("--kernels")) {
       opts.kernel_dir = argv[++i];
     } else if (arg("--host")) {
@@ -195,6 +209,12 @@ int main(int argc, char** argv) {
   scheduler.set_think_budget(think_budget);
   if (prefix_cache_mib > 0) {
     scheduler.configure_prefix_cache(prefix_cache_mib);
+    if (!kv_cache_dir.empty() && kv_cache_gb > 0) {
+      if (!scheduler.configure_kv_disk_cache(kv_cache_dir, kv_cache_gb)) {
+        std::fprintf(stderr, "[WARN] Failed to enable NVMe Tier-2 KV cache at %s; continuing RAM-only.\n",
+                     kv_cache_dir.c_str());
+      }
+    }
   }
   scheduler.start();
 

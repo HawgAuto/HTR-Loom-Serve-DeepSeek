@@ -93,6 +93,12 @@ struct HealthSnapshot {
   size_t prefix_cache_mib = 0;
   size_t prefix_cache_used_bytes = 0;
   size_t prefix_cache_pages = 0;
+  std::string kv_cache_dir;
+  size_t kv_cache_max_bytes = 0;
+  size_t kv_cache_used_bytes = 0;
+  size_t kv_cache_entries = 0;
+  uint64_t kv_cache_disk_hits = 0;
+  uint64_t kv_cache_disk_saves = 0;
 };
 
 // Continuous-batching scheduler (B = 1..48) targeting dsv41::Dsv41Engine Phase 2+ API:
@@ -119,6 +125,7 @@ class Dsv41Scheduler {
   void set_think_budget(int budget) { default_think_budget_.store(budget, std::memory_order_relaxed); }
   void set_prefill_chunk_t(int chunk_t) { prefill_chunk_t_.store(chunk_t, std::memory_order_relaxed); }
   void configure_prefix_cache(size_t max_mib);
+  bool configure_kv_disk_cache(const std::string& dir, size_t max_gb);
 
   int max_seqs() const { return max_seqs_; }
   int prefill_chunk_t() const { return prefill_chunk_t_.load(std::memory_order_relaxed); }
@@ -258,8 +265,9 @@ class Dsv41Scheduler {
   std::atomic<int> prefill_chunk_t_{512};
   std::atomic<uint32_t> next_branch_id_{1u};
 
-  // Optional Block-128 KV prefix cache + bounded WinKvSnapshot LRU
+  // Optional Block-128 KV prefix cache + bounded WinKvSnapshot LRU + NVMe Tier-2
   size_t prefix_cache_mib_ = 0;
+  std::string kv_cache_dir_;
   std::unique_ptr<Dsv41PrefixCache> prefix_cache_;
   mutable std::mutex win_lru_mu_;
   size_t win_lru_max_bytes_ = 0;
