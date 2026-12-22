@@ -1,0 +1,280 @@
+#pragma once
+
+#include "dsv41_config.hpp"
+#include "paths.hpp"
+#include "sampler.hpp"
+#include "dsv41_ops_hrx.hpp"
+#include "dsv41_weights.hpp"
+#include "engram.hpp"
+#include "hrx_ctx.hpp"
+#include "htr_w11_kernels.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace dsv41 {
+
+struct Dsv41EngineOptions {
+  std::string model_dir = default_model_dir();
+  std::string engram_dir; // if non-empty, load Engram tables from here instead of model_dir
+  std::string kernel_dir = default_kernel_dir();
+  std::string engram_meta_bin = "build/engram_meta.bin";
+  int max_seqs = 8;
+  int max_seq_len = 32768;
+  int max_prefill_t = 512;
+  int load_threads = 8;
+  int load_layers = Config::NUM_LAYERS;
+  bool load_head = true;
+  bool enable_engram = true;
+  size_t engram_lru_mib = 512;
+  bool use_graph = true;
+  int dspark_k = 0; // 0 = disabled (saves ~3.55 GiB); 1..5 = load draft/mtp_00..02
+  int ced_tail = -1; // -1 = read DSV41_CED_TAIL env (default 128); 0 = full-40L exact
+};
+
+// Optional per-stage FP64 verification dump callback.
+using StageDumpHook = std::function<void(
+    int layer, const char* stage, const void* host_ptr, int T, int dim, bool is_f32)>;
+
+class Dsv41DSpark;
+class Dsv41NpuSharedExpert;
+
+// DeepSeek-V4.1-Flash HTR-W1.1 engine over HRX/Loom.
+// Phase 1: single-stream prefill/decode with exact Engram, Compressor, Indexer, mHC, MoE.
+// Phase 2: multi-slot continuous batching (max_seqs=1..48), 3-segment HrxGraph, DSpark-5.
+class Dsv41Engine {
+ public:
+  Dsv41Engine();
+  ~Dsv41Engine();
+  Dsv41Engine(const Dsv41Engine&) = delete;
+  Dsv41Engine& operator=(const Dsv41Engine&) = delete;
+
+  void init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opts);
+  void reset_kv();
+
+  // ---- Phase 1 single-stream API (operates on slot 0) ----
+  void forward(const int32_t* tokens, int T, int start_pos,
+               bool compute_logits, float* out_logits,
+               const StageDumpHook& hook = {});
+  void prefill(const std::vector<int32_t>& prompt_tokens, float* out_logits = nullptr,
+               const StageDumpHook& hook = {});
+  int32_t decode_step(int32_t token, float* out_logits = nullptr,
+                      const StageDumpHook& hook = {});
+  int32_t argmax_logits() const;
+
+  // ---- Phase 2 multi-slot continuous batching + HrxGraph + DSpark-5 API ----
+  void reset_slot(int slot);
+  void rollback_slot(int slot, int n_tokens);
+  int slot_pos(int slot) const;
+
+  // Prefill prompt into `slot`, writing final-token logits into out_logits[VOCAB_SIZE] if non-null.
+  void prefill_slot(int slot, const int32_t* tokens, int T, float* out_logits = nullptr,
+                    std::atomic<bool>* cancelled = nullptr);
+
+  // Batched multi-prompt prefill: concatenates B independent prompts into shared dense+MoE
+  // forward pass(es) (chunked at max_t_), running per-slot attention/KV/compressor per prompt.
+  // Resets each slot[b] first, sets slot_pos(slots[b]) = lens[b], writes final-token logits
+  // to out_logits_batch[b * VOCAB_SIZE] (if non-null).
+  void prefill_batch_slots(const int* slots,
+                           const int32_t* const* tokens,
+                           const int* lens,
+                           int B,
+                           float* out_logits_batch,
+                           std::atomic<bool>* const* cancelled_batch = nullptr);
+
+  // Batched 1-token decode across `B` active slots (`slots[0..B-1]`, `toks[0..B-1]`).
+  // Writes out_logits_batch[b * VOCAB_SIZE .. (b+1) * VOCAB_SIZE) if non-null.
+  void decode_batch(const int* slots, const int32_t* tokens, int B,
+                    float* out_logits_batch = nullptr);
+
+  // Zero-copy GPU batched argmax variant (writes out_ids[0..B-1], skips 8 MiB logits D2H).
+  void decode_batch_argmax(const int* slots, const int32_t* tokens, int B,
+                           int32_t* out_ids);
+
+  // Zero-copy GPU batched Philox Gumbel-argmax variant (T>0, top_k==0, top_p>=0.9999).
+  // Copies 32 B/row params H2D and 4 B/row out_ids D2H; skips 7.89 MiB @ B=16 logits D2H.
+  bool has_batch_gumbel() const { return htr_.has_gumbel_argmax(); }
+  void decode_batch_gumbel(const int* slots, const int32_t* tokens,
+                           const HtrW11Kernels::GumbelArgmaxParams* params,
+                           int B, int32_t* out_ids);
+
+  // Single-pass speculative/Deep-SAM verify of `K_plus_1` tokens on `slot` (1 <= K_plus_1 <= 48).
+  // Writes out_logits_k1[i * VOCAB_SIZE .. (i+1) * VOCAB_SIZE) for all i in [0..K_plus_1).
+  void verify_slot(int slot, const int32_t* tokens, int K_plus_1, float* out_logits_k1);
+
+  // Propose up to `K` (1..5) draft tokens + confidences using DSpark-5 (returns actual count proposed).
+  int dspark_draft_slot(int slot, int32_t last_tok, int K,
+                        int32_t* draft_toks, float* draft_conf);
+  int dspark_draft_slot_dice(int slot, int32_t last_tok, int K,
+                             const htr::SamplingParams& sp,
+                             uint32_t seed_lo, uint32_t seed_hi, uint32_t draft_pos0,
+                             htr::SparseProbs& probs, htr::SamplerScratch& scratch,
+                             int32_t* draft_toks, float* draft_conf,
+                             uint32_t branch_id = 0u);
+
+  // Wave 5 Lane 2 (#75): post-verify DSpark KV seed (accepted+1 only) + FrSpec OOV tracker.
+  void dspark_seed_after_verify(int slot, int accepted_plus_1);
+  void dspark_note_emitted_token(int slot, int32_t tok);
+
+  // Wave 5 Lane 2: Batched speculative verify (T = sum(lens), e.g. B=4, K=3 -> T=16 t16_soa sweet spot!).
+  void verify_batch(const int* slots, const int32_t* const* toks, const int* lens,
+                    int B, float* out_logits);
+
+  // Wave 5 Lane 3: Sarathi YOCO-split chunked prefill + decode piggybacking.
+  // L00..L19 (+ L20 comp) runs [chunk_t | n_dec]; L20..L39 runs only n_dec (+ final chunk ced_tail).
+  void step_mixed_yoco(const int* pf_slots, const int32_t* const* pf_toks,
+                       const int* pf_pos, const int* pf_lens, const int* pf_is_last,
+                       int n_pf, float* out_pf_logits,
+                       const int* dec_slots, const int32_t* dec_toks, int n_dec,
+                       float* out_dec_logits);
+
+  static constexpr int kMaxCedTail = 256;
+  void set_ced_tail(int n);
+  int ced_tail() const { return ced_tail_; }
+
+  int current_pos() const { return slot_pos(0); }
+  int max_seqs() const { return max_seqs_; }
+  int max_seq_len() const { return opts_.max_seq_len; }
+  bool engram_ready() const { return engram_.ready(); }
+  bool dspark_ready() const;
+  bool npu_shared_ready() const;
+  bool graph_enabled() const { return opts_.use_graph; }
+  const Dsv41Weights& weights() const { return weights_; }
+  const Dsv41EngineOptions& options() const { return opts_; }
+  const htr::HrxContext& context() const { return *ctx_; }
+  Dsv41OpsHrx& ops() { return ops_; }
+  HtrW11Kernels& htr_kernels() { return htr_; }
+  const htr::HrxBuffer& rope_freq(int idx) const { return b_cos_[idx]; }
+
+ private:
+  struct SlotState {
+    int cur_pos = 0;
+    std::vector<int64_t> engram_hist; // compressed token IDs for Engram N-gram hashing
+  };
+
+  int comp_kv_cap(int kv_src) const {
+    return (kv_src < 3) ? (max_comp_cap_ / 2 + 4) : max_comp_cap_;
+  }
+  size_t comp_kv_slot_bytes(int kv_src) const {
+    return static_cast<size_t>(comp_kv_cap(kv_src)) * Config::COMP_KV_SLOT_BYTES;
+  }
+  size_t idx_k_slot_bytes(int kv_src) const {
+    return static_cast<size_t>(comp_kv_cap(kv_src)) * Config::IDX_K_SLOT_BYTES;
+  }
+  static constexpr size_t comp_carry_slot_bytes() {
+    // [2, HEAD_DIM] F32 per slot so k_comp_cr2_step_batched indexes slot*2*D + (pos&1)*D.
+    return static_cast<size_t>(2 * Config::HEAD_DIM) * sizeof(float);
+  }
+  static constexpr size_t win_kv_slot_bytes() {
+    return static_cast<size_t>(Config::SLIDING_WINDOW) * Config::HEAD_DIM * sizeof(uint16_t);
+  }
+
+  void init_rope_freqs();
+  void alloc_runtime_buffers();
+  void alloc_slot_kv(SlotState& s);
+  void ensure_graphs_slot0();
+  void decode_batch_impl(const int* slots, const int32_t* tokens, int B,
+                         float* out_logits_batch, int32_t* out_argmax_ids,
+                         const HtrW11Kernels::GumbelArgmaxParams* gumbel_params = nullptr);
+  void forward_chunk_slot(int slot, const int32_t* tokens, int T, int start_pos,
+                          bool compute_logits, bool all_logits, float* out_logits,
+                          const StageDumpHook& hook);
+  void forward_layer_slot(int slot, int l, int T, int start_pos,
+                          bool use_engram_stage, const StageDumpHook& hook,
+                          bool skip_l20_comp_write = false);
+  void forward_layer_range_slot(int slot, int l0, int l1, int T, int start_pos,
+                                bool use_engram_l0, const StageDumpHook& hook,
+                                bool skip_l20_comp_write = false);
+  void push_slot_engram_hist(int slot, const int32_t* tokens, int T);
+
+  const htr::HrxContext* ctx_ = nullptr;
+  Dsv41EngineOptions opts_;
+  Dsv41OpsHrx ops_;
+  HtrW11Kernels htr_;
+  Dsv41Weights weights_;
+  EngramReader engram_;
+  std::unique_ptr<Dsv41DSpark> dspark_;
+  std::unique_ptr<Dsv41NpuSharedExpert> npu_sh_;
+
+  int max_seqs_ = 1;
+  int max_t_ = 512;
+  int max_comp_cap_ = 4100;
+  std::vector<SlotState> slots_;
+  // Contiguous multi-slot KV pools (0 extra VRAM vs per-slot allocations).
+  std::vector<htr::HrxBuffer> win_kv_pool_;    // [NUM_LAYERS] of [max_seqs_, WIN, HD] BF16
+  std::array<htr::HrxBuffer, 4> comp_kv_pool_;      // [4] of [max_seqs_, comp_kv_cap(k), 288] U8
+  std::array<htr::HrxBuffer, 4> idx_k_pool_;        // [4] of [max_seqs_, comp_kv_cap(k), 68] U8
+  std::array<htr::HrxBuffer, 3> comp_carry_kv_pool_; // [3] of [max_seqs_, 2, HEAD_DIM] F32
+  std::array<htr::HrxBuffer, 3> comp_carry_sc_pool_; // [3] of [max_seqs_, 2, HEAD_DIM] F32
+  htr::HrxBuffer comp_idxs_pool_;                   // [max_seqs_, INDEX_TOPK] I32 (host-mapped)
+
+  // 3-segment HrxGraph for slot 0 B=1 decode (L00 | L01..L13 | L14..L39+head)
+  bool graphs_ready_ = false;
+  int graph_pos_ = -1;
+  htr::HrxGraph graph_seg0_;
+  htr::HrxGraph graph_seg1_;
+  htr::HrxGraph graph_seg2_;
+
+  // Table-free FP64 Cody-Waite RoPE frequencies (32 doubles = 256 B each)
+  htr::HrxBuffer b_cos_[2];
+
+  // Shared activation & scratch buffers (sized for max(max_prefill_t, max_seqs, 48))
+  htr::HrxBuffer b_h_;
+  htr::HrxBuffer b_x_;
+  htr::HrxBuffer b_sub_;
+  htr::HrxBuffer b_mhc_pmix_;
+  htr::HrxBuffer b_mhc_pss_;
+  htr::HrxBuffer b_mhc_pre_;
+  htr::HrxBuffer b_mhc_pre_next_;
+  htr::HrxBuffer b_mhc_id_pre_;
+  htr::HrxBuffer b_mhc_post_;
+  htr::HrxBuffer b_mhc_comb_;
+  htr::HrxBuffer b_qr_;
+  htr::HrxBuffer b_q_;
+  htr::HrxBuffer b_kv_;
+  htr::HrxBuffer b_attn_o_;
+  htr::HrxBuffer b_oa_;
+  htr::HrxBuffer b_eng_in_;
+  htr::HrxBuffer b_eng_kv_;
+  htr::HrxBuffer b_comp_kv_f32_;
+  htr::HrxBuffer b_comp_sc_f32_;
+  htr::HrxBuffer b_comp_lat_;
+  htr::HrxBuffer b_idx_k_tmp_;
+  htr::HrxBuffer b_idx_q_;
+  htr::HrxBuffer b_idx_w_;
+  htr::HrxBuffer b_idx_scores_;
+  htr::HrxBuffer b_cand_mask_;
+  htr::HrxBuffer b_comp_idxs_;
+  htr::HrxBuffer b_rlogits_;
+  htr::HrxBuffer b_topk_idx_;
+  htr::HrxBuffer b_topk_w_;
+  htr::HrxBuffer b_sh_gate_;
+  htr::HrxBuffer b_sh_up_;
+  htr::HrxBuffer b_sh_mid_;
+  htr::HrxBuffer b_ffn_acc_;
+  htr::HrxBuffer b_final_x_;
+  htr::HrxBuffer b_logits_;
+  htr::HrxBuffer b_argmax_;
+  htr::HrxBuffer b_last_main_h_; // [max_t_, HIDDEN_SIZE] BF16 saved for DSpark-5 conditioning
+
+  // HTR-W1.1 kernel scratch
+  htr::HrxBuffer b_arena_;  // Single lifetime-colored static scratch arena
+  htr::HrxBuffer b_htr_sx_;
+  htr::HrxBuffer b_moe_xrot_;
+  htr::HrxBuffer b_moe_mid_;
+  htr::HrxBuffer b_moe_h_;
+  htr::HrxBuffer b_moe_out_;
+
+  // CED L20..L39 decoder-tail stash ([kMaxCedTail, HC_DIM] BF16 = 10 MiB)
+  int ced_tail_ = 128;
+  int ced_stash_len_ = 0;
+  htr::HrxBuffer b_ced_stash_h_;
+  htr::HrxBuffer b_ced_stash_pre_;
+};
+
+}  // namespace dsv41

@@ -1,0 +1,208 @@
+#pragma once
+
+#include "dsv41_config.hpp"
+#include "dsv41_ops_hrx.hpp"
+#include "dsv41_weights.hpp"
+#include "hrx_ctx.hpp"
+#include "htr_w11_kernels.hpp"
+#include "sampler.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace dsv41 {
+
+// 24-byte host-mapped device metadata packet for zero-sync / 1-graph DSpark drafting.
+struct alignas(8) DSparkDraftMeta {
+  int32_t main_pos = 0;
+  int32_t rope_pos = 0;
+  int32_t last_tok = 0;
+  uint32_t seed_lo = 0;
+  uint32_t seed_hi = 0;
+  uint32_t branch_id = 0;
+};
+static_assert(sizeof(DSparkDraftMeta) == 24, "DSparkDraftMeta must be exactly 24 bytes");
+
+// DSpark-5 HTR-W1.1 speculative drafter (1..3 MTP layers, 128E MoE top-3, FrSpec-16K+512dyn Q4
+// GL2-resident Markov head, zero-copy FrSpec-16K lm_head slice, async GPU rollback, GPU DICE).
+// Encapsulates all DSpark runtime buffers (zero overhead when opts_.dspark_k == 0).
+class Dsv41DSpark {
+ public:
+  static constexpr int kFrSpecBase = 16384;  // exact 256 x 64-row Wave32-SoA blocks
+  static constexpr int kFrSpecDyn = 512;
+  static constexpr int kFrSpecMaxHot = kFrSpecBase + kFrSpecDyn;  // 16,896 (2.32 MiB Q4 g32)
+  static constexpr int kMarkovGroups = Config::DSPARK_MARKOV_RANK / 32;  // 8 groups of 32
+
+  Dsv41DSpark() = default;
+
+  void init(const htr::HrxContext& ctx,
+            const std::string& ops_hsaco_path,
+            const Dsv41Weights& weights,
+            int max_seqs);
+
+  bool ready() const { return ready_; }
+  bool fast_kernels_ready() const { return mod_fast_loaded_; }
+  bool frspec_ready() const { return frspec_ready_; }
+  int active_layers() const { return active_layers_; }
+  int max_seqs() const { return max_seqs_; }
+  uint64_t runtime_bytes() const { return runtime_bytes_; }
+
+  // Async/invariant reset & rollback (no host std::memset stall on win_kv_ by default).
+  void reset_slot(int slot);
+  void rollback_slot(int slot, int n_tokens);
+  void reset_slot_async(const htr::HrxContext& ctx, int slot);
+  void rollback_slot_async(const htr::HrxContext& ctx, int slot, int n_tokens);
+  void reset_all();
+
+  // Track emitted target tokens for automatic FrSpec-16K high-ID OOV fallback (>=10/32 OOV).
+  void note_emitted_token(int slot, int32_t tok);
+  bool frspec_oov_fallback(int slot) const;
+
+  // Capture hc_mean(h_bf16) at entry of DSPARK_TARGET_LAYERS ({37, 38, 39}).
+  // Saves only the trailing min(T, max_mh_rows_) rows (128-slot ring bound).
+  void capture_main_h(const htr::HrxContext& ctx,
+                      const htr::HrxBuffer& h_bf16,
+                      int T, int ti_slot);
+
+  // Project captured main_hiddens through main_proj + main_norm + active_layers_ x wkv/kv_norm/rope
+  // and write into slot's 128-slot sliding ring win_kv[slot][0..active_layers_-1].
+  void seed_slot_kv(const htr::HrxContext& ctx,
+                    const Dsv41OpsHrx& ops,
+                    const HtrW11Kernels& htr,
+                    const Dsv41DSparkWeights& ds,
+                    int slot, int count, int start_pos,
+                    const htr::HrxBuffer& cos0,
+                    int src_row_off = 0);
+
+  // Propose up to K (1..5) greedy draft tokens + confidence scores for `slot`.
+  int draft_slot(const htr::HrxContext& ctx,
+                 const Dsv41OpsHrx& ops,
+                 const HtrW11Kernels& htr,
+                 const Dsv41Weights& weights,
+                 int slot, int32_t last_tok, int main_pos, int K,
+                 const htr::HrxBuffer& cos0,
+                 int32_t* draft_toks, float* draft_conf);
+
+  // Exact TVD=0 DICE (Philox Gumbel-Max coupled) drafter for T > 0 probabilistic mode.
+  // branch_id defaults to 0 for backward compatibility with existing callers; pass immutable
+  // per-stream branch_id for compaction-invariant DiceTokKey coupling.
+  int draft_slot_dice(const htr::HrxContext& ctx,
+                      const Dsv41OpsHrx& ops,
+                      const HtrW11Kernels& htr,
+                      const Dsv41Weights& weights,
+                      int slot, int32_t last_tok, int main_pos, int K,
+                      const htr::HrxBuffer& cos0,
+                      const htr::SamplingParams& sp,
+                      uint32_t seed_lo, uint32_t seed_hi, uint32_t draft_pos0,
+                      htr::SparseProbs& probs, htr::SamplerScratch& scratch,
+                      int32_t* draft_toks, float* draft_conf,
+                      uint32_t branch_id = 0u);
+
+ private:
+  void init_frspec_markov_q4(const htr::HrxContext& ctx, const Dsv41Weights& weights);
+  void dispatch_zero_win_kv(const htr::HrxContext& ctx, int slot, int start_row, int clear_cnt);
+
+  bool ready_ = false;
+  bool mod_fast_loaded_ = false;
+  bool frspec_ready_ = false;
+  bool frspec_contiguous_ = false;
+  bool host_memset_fallback_ = false;
+  bool frspec_disabled_ = false;
+  int active_layers_ = Config::NUM_DRAFT_LAYERS;
+  int max_seqs_ = 1;
+  int max_mh_rows_ = Config::SLIDING_WINDOW;
+  uint64_t runtime_bytes_ = 0;
+  uint32_t meta_ring_idx_ = 0;
+  const htr::HrxContext* ctx_ = nullptr;
+
+  htr::HrxModule mod_ops_;
+  htr::HrxModule mod_fast_;
+  std::vector<uint16_t> noise_emb_;  // [HIDDEN_SIZE] BF16 cached DSPARK_NOISE_TOKEN_ID embedding
+
+  // Per-slot sliding window KV rings (BF16 [128, 512] x active_layers_ <= 384 KiB/slot)
+  std::vector<std::array<htr::HrxBuffer, Config::NUM_DRAFT_LAYERS>> win_kv_;
+  std::vector<int> slot_pos_;
+  std::vector<uint32_t> oov_hist_;   // sliding 32-token bitmask of non-FrSpec emitted tokens
+  std::vector<uint8_t> oov_mode_;    // hysteresis state per slot (0=FrSpec, 1=full vocab)
+  std::vector<uint8_t> is_hot_lut_;  // [VOCAB_SIZE] membership table for O(1) OOV tracking
+  int frspec_dyn_cursor_ = 0;
+
+  // Double-buffered host-mapped draft metadata + last token embedding (0 extra sync before draft).
+  std::array<htr::HrxBuffer, 2> b_draft_meta_;  // 24 B each
+  std::array<htr::HrxBuffer, 2> b_last_emb_;    // BF16 [HIDDEN_SIZE] each
+  htr::HrxBuffer b_noise_emb_;                  // BF16 [HIDDEN_SIZE]
+
+  // FrSpec-16K+512dyn Q4 (g32 F16 scales) GL2-resident markov_head (2.32 MiB total).
+  htr::HrxBuffer b_mkv_q_u4_;     // U32 [16896, 32] (2.06 MiB)
+  htr::HrxBuffer b_mkv_q_sc_;     // F16 [16896, 8]  (0.26 MiB)
+  htr::HrxBuffer b_mkv_hot_ids_;  // I32 [16896]     (66 KiB)
+  int frspec_n_hot_ = 0;
+
+  // Shared staging & B=5 draft scratch buffers
+  htr::HrxBuffer b_zero_bail_;     // 64 B all-zero bail flag for k_hc_mean_strided
+  htr::HrxBuffer b_main_hiddens_;  // BF16 [max_mh_rows_, 3 * HIDDEN_SIZE]
+  htr::HrxBuffer b_main_x_;        // BF16 [8, HIDDEN_SIZE]
+  htr::HrxBuffer b_kv_seed_;       // BF16 [8, HEAD_DIM]
+
+  htr::HrxBuffer b_mtp_h_;         // BF16 [B, HC_DIM]
+  htr::HrxBuffer b_x_;             // BF16 [B, HIDDEN_SIZE]
+  htr::HrxBuffer b_sub_;           // BF16 [B, HIDDEN_SIZE]
+  htr::HrxBuffer b_mhc_pmix_;      // F32  [B, HC_MIX * 40]
+  htr::HrxBuffer b_mhc_pss_;       // F32  [B, 40]
+  htr::HrxBuffer b_mhc_pre_;       // F32  [B, HC_MULT]
+  htr::HrxBuffer b_mhc_pre_next_;  // F32  [B, HC_MULT]
+  htr::HrxBuffer b_mhc_id_pre_;    // F32  [B, HC_MULT] constant [1,0,0,0]
+  htr::HrxBuffer b_mhc_post_;      // F32  [B, HC_MULT]
+  htr::HrxBuffer b_mhc_comb_;      // F32  [B, HC_MULT * HC_MULT]
+
+  htr::HrxBuffer b_qr_;            // BF16 [B, Q_LORA_RANK]
+  htr::HrxBuffer b_q_;             // BF16 [B, NUM_HEADS * HEAD_DIM]
+  htr::HrxBuffer b_kv_;            // BF16 [B, HEAD_DIM]
+  htr::HrxBuffer b_attn_o_;        // BF16 [B, NUM_HEADS * HEAD_DIM]
+  htr::HrxBuffer b_oa_;            // BF16 [B, O_GROUPS * O_LORA_RANK]
+
+  htr::HrxBuffer b_rlogits_;       // F32  [B, DSPARK_N_EXPERTS]
+  htr::HrxBuffer b_topk_idx_;      // I32  [B, DSPARK_TOP_K]
+  htr::HrxBuffer b_topk_w_;        // F32  [B, DSPARK_TOP_K]
+  htr::HrxBuffer b_sh_gate_;       // F32  [B, MOE_INTER_SIZE]
+  htr::HrxBuffer b_sh_up_;         // F32  [B, MOE_INTER_SIZE]
+  htr::HrxBuffer b_sh_mid_;        // BF16 [B, MOE_INTER_SIZE]
+  htr::HrxBuffer b_ffn_acc_;       // F32  [B, HIDDEN_SIZE]
+
+  htr::HrxBuffer b_mtp_logits_;    // F32  [B, VOCAB_SIZE]
+  htr::HrxBuffer b_mtp_toks_;      // I32  [B + 1]
+  htr::HrxBuffer b_mtp_margins_;   // F32  [B]
+  htr::HrxBuffer b_mtp_confs_;     // F32  [B]
+
+  htr::HrxBuffer b_htr_sx_;        // BF16/F16 scratch for HTR RHT-128
+  htr::HrxBuffer b_htr_sy_;        // F32 scratch for HTR
+  htr::HrxBuffer b_moe_xrot_;      // BF16 [B, HIDDEN_SIZE]
+  htr::HrxBuffer b_moe_mid_;       // F32  [B * DSPARK_TOP_K, 2 * MOE_INTER_SIZE]
+  htr::HrxBuffer b_moe_h_;         // BF16 [B * DSPARK_TOP_K, MOE_INTER_SIZE]
+  htr::HrxBuffer b_moe_out_;       // F32  [B * DSPARK_TOP_K, HIDDEN_SIZE]
+
+  // Position-independent HrxGraph DAGs (1..3 active draft layers, bridged by eager RoPE/attn/inv-RoPE).
+  bool graph_ready_ = false;
+  bool graph_fused_mhc_ = false;
+  bool graph_frspec_mode_ = false;
+  int graph_active_layers_ = 0;
+  htr::HrxGraph g_pre0_;
+  htr::HrxGraph g_mid01_;
+  htr::HrxGraph g_mid12_;
+  std::array<htr::HrxGraph, Config::DSPARK_BLOCK_SIZE + 1> g_post_head_;
+  std::array<bool, Config::DSPARK_BLOCK_SIZE + 1> g_post_ready_{};
+
+  bool run_backbone_and_head(const htr::HrxContext& ctx,
+                             const Dsv41OpsHrx& ops,
+                             const HtrW11Kernels& htr,
+                             const Dsv41Weights& weights,
+                             int slot, int32_t last_tok, int main_pos, int take,
+                             const htr::HrxBuffer& cos0,
+                             uint32_t seed_lo, uint32_t seed_hi,
+                             uint32_t dice_pos0, uint32_t branch_id,
+                             int& out_meta_slot);
+};
+
+}  // namespace dsv41

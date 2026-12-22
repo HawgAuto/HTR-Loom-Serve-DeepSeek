@@ -1,0 +1,387 @@
+#include "dsv41_http_server.hpp"
+#include "dsv41_scheduler.hpp"
+#include "dsv41_tokenizer.hpp"
+#include "dual_sam.hpp"
+#include "serve_metrics.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* name, const std::string& detail = {}) {
+  if (cond) {
+    ++g_pass;
+    std::printf("  [PASS] %s\n", name);
+  } else {
+    ++g_fail;
+    std::printf("  [FAIL] %s%s%s\n", name, detail.empty() ? "" : ": ", detail.c_str());
+  }
+}
+
+std::string http_request(int port, const std::string& method, const std::string& path,
+                         const std::string& body = {}) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return {};
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    ::close(fd);
+    return {};
+  }
+  std::ostringstream req;
+  req << method << " " << path << " HTTP/1.1\r\n"
+      << "Host: 127.0.0.1:" << port << "\r\n"
+      << "Content-Type: application/json\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n\r\n"
+      << body;
+  std::string s = req.str();
+  (void)::send(fd, s.data(), s.size(), 0);
+  std::string resp;
+  char buf[4096];
+  ssize_t n;
+  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) resp.append(buf, static_cast<size_t>(n));
+  ::close(fd);
+  return resp;
+}
+
+std::string http_body(const std::string& resp) {
+  size_t p = resp.find("\r\n\r\n");
+  return (p == std::string::npos) ? std::string{} : resp.substr(p + 4);
+}
+
+void test_tokenizer_vs_python(const dsv41::Dsv41Tokenizer& tok, const std::string& ref_json_path) {
+  std::ifstream ifs(ref_json_path);
+  if (!ifs) {
+    check(false, "load python reference json", "missing " + ref_json_path);
+    return;
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  dsv41::Json ref;
+  std::string err;
+  check(dsv41::json_parse(oss.str(), ref, &err), "parse python reference json", err);
+
+  const dsv41::Json* encode_cases = ref.find("encode_cases");
+  int exact = 0, total = 0;
+  if (encode_cases && encode_cases->is_array()) {
+    for (const auto& c : encode_cases->arr) {
+      ++total;
+      const std::string name = c.find("name")->as_string();
+      const std::string text = c.find("text")->as_string();
+      const dsv41::Json* want_j = c.find("ids");
+      std::vector<int32_t> want;
+      for (const auto& id : want_j->arr) want.push_back(static_cast<int32_t>(id.as_int()));
+      std::vector<int32_t> got = tok.encode(text, false);
+      bool ok = (got == want);
+      if (!ok) {
+        std::ostringstream d;
+        d << "got len=" << got.size() << " want len=" << want.size();
+        for (size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
+          if (got[i] != want[i]) {
+            d << " first diff @" << i << " got=" << got[i] << " (" << tok.id_to_token(got[i])
+              << ") want=" << want[i] << " (" << tok.id_to_token(want[i]) << ")";
+            break;
+          }
+        }
+        check(false, ("encode:" + name).c_str(), d.str());
+      } else {
+        ++exact;
+        check(true, ("encode:" + name).c_str());
+      }
+      // Decode round-trip check
+      std::string dec = tok.decode(got, false);
+      check(dec == text, ("decode_rt:" + name).c_str(),
+            dec == text ? "" : ("mismatch decoded len=" + std::to_string(dec.size()) + " vs " + std::to_string(text.size())));
+    }
+  }
+  std::printf("  [INFO] Tokenizer exact match: %d/%d\n", exact, total);
+
+  const dsv41::Json* chat_cases = ref.find("chat_cases");
+  int c_exact = 0, c_total = 0;
+  if (chat_cases && chat_cases->is_array()) {
+    for (const auto& c : chat_cases->arr) {
+      ++c_total;
+      const std::string name = c.find("name")->as_string();
+      const dsv41::Json* msgs = c.find("messages");
+      const dsv41::Json* tools = c.find("tools");
+      const std::string want = c.find("rendered")->as_string();
+      dsv41::ChatRenderOptions opts;
+      opts.add_generation_prompt = true;
+      if (const auto* et = c.find("enable_thinking"); et && et->is_bool()) {
+        opts.has_enable_thinking = true;
+        opts.enable_thinking = et->b;
+      }
+      if (const auto* re = c.find("reasoning_effort"); re && re->is_string()) {
+        opts.reasoning_effort = re->s;
+      }
+      dsv41::Json empty_tools = dsv41::Json::make_array();
+      std::string got = tok.render_chat_json(*msgs, (tools && tools->is_array()) ? *tools : empty_tools, opts);
+      bool ok = (got == want);
+      if (ok) ++c_exact;
+      std::string detail;
+      if (!ok) {
+        size_t pos = 0;
+        while (pos < got.size() && pos < want.size() && got[pos] == want[pos]) ++pos;
+        detail = "diff @" + std::to_string(pos) + " got=[" + got.substr(pos, 40) + "] want=[" + want.substr(pos, 40) + "]";
+      }
+      check(ok, ("render_chat:" + name).c_str(), detail);
+    }
+  }
+  std::printf("  [INFO] Chat template exact match: %d/%d\n", c_exact, c_total);
+}
+
+void test_think_dsml_utf8(const dsv41::Dsv41Tokenizer& tok) {
+  std::string raw =
+      "Let me check the weather.</think>Sure!\n\n"
+      "<｜DSML｜ calls>\n"
+      "<｜DSML｜ invoke name=\"get_weather\">\n"
+      "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n"
+      "<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n"
+      "<｜DSML｜ parameter name=\"metric\" string=\"false\">true</｜DSML｜ parameter>\n"
+      "</｜DSML｜ invoke>\n"
+      "</｜DSML｜ calls>";
+
+  auto p = dsv41::parse_assistant_output(raw, /*started_in_think=*/true);
+  check(p.reasoning_content == "Let me check the weather.", "parse_think_reasoning");
+  check(p.content == "Sure!", "parse_think_content", "got=[" + p.content + "]");
+  check(p.tool_calls.size() == 1, "parse_dsml_count");
+  if (p.tool_calls.size() == 1) {
+    check(p.tool_calls[0].name == "get_weather", "parse_dsml_name");
+    dsv41::Json args;
+    check(dsv41::json_parse(p.tool_calls[0].arguments_json, args), "parse_dsml_args_json");
+    check(args.find("city") && args.find("city")->as_string() == "Paris", "parse_dsml_str_arg");
+    check(args.find("days") && args.find("days")->as_int() == 3, "parse_dsml_int_arg");
+    check(args.find("metric") && args.find("metric")->as_bool(false) == true, "parse_dsml_bool_arg");
+  }
+
+  // Streaming split byte-by-byte / small chunks (verifies tag holdback + UTF-8 safety)
+  dsv41::StreamingOutputParser sp(/*started_in_think=*/true);
+  dsv41::Utf8StreamDecoder u8;
+  std::string sr, sc;
+  std::vector<dsv41::ParsedToolCall> stcs;
+  std::string raw_utf8 = "思考中…你好</think>答复 🚀\n\n"
+                         "<｜DSML｜ calls>\n"
+                         "<｜DSML｜ invoke name=\"ping\">\n"
+                         "<｜DSML｜ parameter name=\"host\" string=\"true\">localhost</｜DSML｜ parameter>\n"
+                         "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+  for (size_t i = 0; i < raw_utf8.size(); i += 3) {
+    std::string valid = u8.push(std::string_view(raw_utf8).substr(i, std::min<size_t>(3, raw_utf8.size() - i)));
+    if (!valid.empty()) {
+      auto ch = sp.push(valid);
+      sr += ch.reasoning_delta;
+      sc += ch.content_delta;
+      stcs.insert(stcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+  }
+  if (std::string tail = u8.flush(); !tail.empty()) {
+    auto ch = sp.push(tail);
+    sr += ch.reasoning_delta;
+    sc += ch.content_delta;
+    stcs.insert(stcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+  }
+  auto fin = sp.finish();
+  sr += fin.reasoning_delta;
+  sc += fin.content_delta;
+  stcs.insert(stcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+  check(sr == "思考中…你好", "stream_reasoning_utf8", "got=[" + sr + "]");
+  check(sc == "答复 🚀\n\n", "stream_content_utf8", "got=[" + sc + "]");
+  check(stcs.size() == 1 && stcs[0].name == "ping", "stream_dsml_tool_call");
+
+  // DSML FSM spec builder sanity
+  dsv41::Json tools;
+  dsv41::json_parse(R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}])", tools);
+  auto specs = tok.build_dsml_tool_specs(tools);
+  check(specs.size() == 1 && specs[0].params.size() == 2 && specs[0].params[0].required && specs[0].params[0].is_string && !specs[0].params[1].is_string,
+        "build_dsml_tool_specs");
+}
+
+void test_openai_anthropic_http(const dsv41::Dsv41Tokenizer& tok) {
+  // 1. Parser defaults (DeepSeek: temperature=1.0, top_p=1.0)
+  dsv41::OpenAiChatRequest oreq;
+  std::string err;
+  std::string obody = R"({"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Hello"}]})";
+  check(dsv41::parse_openai_chat_request(tok, obody, "deepseek-v4.1-flash", 0, 32768, oreq, &err),
+        "openai_parse_defaults", err);
+  check(oreq.gen.temperature == 1.0f && oreq.gen.top_p == 1.0f && oreq.started_in_think,
+        "openai_deepseek_defaults");
+
+  // 2. Anthropic parser (system + thinking disabled + Anthropic tool schema)
+  dsv41::AnthropicMessagesRequest areq;
+  std::string abody = R"({"model":"deepseek-v4.1-flash","max_tokens":128,"system":"Be concise.","thinking":{"type":"disabled"},"tools":[{"name":"add","description":"Add nums","input_schema":{"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}},"required":["a","b"]}}],"messages":[{"role":"user","content":[{"type":"text","text":"2+3?"}]}]})";
+  check(dsv41::parse_anthropic_messages_request(tok, abody, "deepseek-v4.1-flash", 0, 32768, areq, &err),
+        "anthropic_parse_request", err);
+  check(!areq.started_in_think && areq.gen.max_tokens == 128 &&
+            areq.rendered_prompt.find("Be concise.") != std::string::npos &&
+            areq.rendered_prompt.find("\"name\": \"add\"") != std::string::npos,
+        "anthropic_rendered_prompt");
+
+  // 3. Serialization checks
+  dsv41::ParsedAssistantOutput pout;
+  pout.reasoning_content = "need math";
+  pout.content = "Calling tool";
+  pout.tool_calls.push_back({"call_0", "add", R"({"a":2,"b":3})"});
+  dsv41::GenerationStats st;
+  st.prompt_tokens = 25;
+  st.completion_tokens = 12;
+  st.finish_reason = "stop";
+
+  std::string oresp = dsv41::format_openai_chat_response("chatcmpl-1", 1700000000, "deepseek-v4.1-flash", pout, st);
+  dsv41::Json oj;
+  check(dsv41::json_parse(oresp, oj) &&
+            oj.find("choices")->arr[0].find("finish_reason")->as_string() == "tool_calls" &&
+            oj.find("choices")->arr[0].find("message")->find("reasoning_content")->as_string() == "need math" &&
+            oj.find("usage")->find("total_tokens")->as_int() == 37,
+        "openai_response_json");
+
+  std::string aresp = dsv41::format_anthropic_messages_response("msg_1", "deepseek-v4.1-flash", pout, st);
+  dsv41::Json aj;
+  check(dsv41::json_parse(aresp, aj) &&
+            aj.find("stop_reason")->as_string() == "tool_use" &&
+            aj.find("content")->arr.size() == 3 &&
+            aj.find("content")->arr[0].find("type")->as_string() == "thinking" &&
+            aj.find("content")->arr[1].find("type")->as_string() == "text" &&
+            aj.find("content")->arr[2].find("type")->as_string() == "tool_use",
+        "anthropic_response_json");
+
+  // 4. Loopback HTTP/1.1 server end-to-end test (CPU mock engine, zero GPU!)
+  const std::string mock_reply = "step 1</think>Final answer!";
+  const std::vector<int32_t> mock_ids = tok.encode(mock_reply, false);
+  dsv41::Dsv41HttpServer srv(
+      tok, "deepseek-v4.1-flash",
+      [&](const dsv41::GenerationRequest& req, const dsv41::TokenEmitFn& emit) {
+        dsv41::GenerationStats s;
+        s.prompt_tokens = static_cast<int>(req.prompt_ids.size());
+        for (int32_t tid : mock_ids) {
+          if (!emit(tid)) break;
+          ++s.completion_tokens;
+        }
+        s.finish_reason = "stop";
+        htr::ServeMetrics::get().requests_total.fetch_add(1);
+        htr::ServeMetrics::get().output_tokens.fetch_add(static_cast<uint64_t>(s.completion_tokens));
+        return s;
+      },
+      []() {
+        dsv41::HealthSnapshot h;
+        h.max_seqs = 16;
+        h.max_seq_len = 32768;
+        h.dspark_k = 5;
+        h.dspark_ready = true;
+        h.graph_enabled = true;
+        h.engram_ready = true;
+        return h;
+      });
+  check(srv.start("127.0.0.1", 0), "http_server_start_ephemeral");
+  const int port = srv.port();
+
+  std::string h_body = http_body(http_request(port, "GET", "/health"));
+  check(h_body.find("\"status\":\"ok\"") != std::string::npos && h_body.find("\"max_seqs\":16") != std::string::npos,
+        "http_get_health", h_body);
+
+  std::string m_body = http_body(http_request(port, "GET", "/v1/models"));
+  check(m_body.find("\"deepseek-v4.1-flash\"") != std::string::npos, "http_get_models", m_body);
+
+  std::string o_ns = http_body(http_request(port, "POST", "/v1/chat/completions",
+      R"({"messages":[{"role":"user","content":"hi"}],"stream":false})"));
+  check(o_ns.find("\"reasoning_content\":\"step 1\"") != std::string::npos &&
+            o_ns.find("\"content\":\"Final answer!\"") != std::string::npos,
+        "http_openai_non_stream", o_ns);
+
+  std::string o_sse = http_body(http_request(port, "POST", "/v1/chat/completions",
+      R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})"));
+  check(o_sse.find("reasoning_content") != std::string::npos &&
+            o_sse.find("\"content\":\"Final\"") != std::string::npos &&
+            o_sse.find("\"content\":\" answer\"") != std::string::npos &&
+            o_sse.find("\"content\":\"!\"") != std::string::npos &&
+            o_sse.find("\"usage\":{\"prompt_tokens\":") != std::string::npos &&
+            o_sse.find("data: [DONE]") != std::string::npos,
+        "http_openai_sse", o_sse);
+
+  std::string a_ns = http_body(http_request(port, "POST", "/v1/messages",
+      R"({"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":false})"));
+  check(a_ns.find("\"type\":\"thinking\"") != std::string::npos &&
+            a_ns.find("\"stop_reason\":\"end_turn\"") != std::string::npos,
+        "http_anthropic_non_stream", a_ns);
+
+  std::string a_sse = http_body(http_request(port, "POST", "/v1/messages",
+      R"({"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true})"));
+  check(a_sse.find("event: message_start") != std::string::npos &&
+            a_sse.find("thinking_delta") != std::string::npos &&
+            a_sse.find("text_delta") != std::string::npos &&
+            a_sse.find("event: message_stop") != std::string::npos,
+        "http_anthropic_sse", a_sse);
+
+  std::string prom = http_body(http_request(port, "GET", "/metrics"));
+  check(prom.find("loom_serve_server_requests_total") != std::string::npos, "http_get_metrics", prom);
+
+  srv.stop();
+
+  // 5. Think budget & SuffixDraftMatcher (Deep-SAM) CPU sanity
+  check(dsv41::compute_think_budget_limit(true, 0, 512) == 0, "think_budget_auto_unlimited");
+  check(dsv41::compute_think_budget_limit(true, -1, 512) == 0, "think_budget_disabled");
+  check(dsv41::compute_think_budget_limit(true, 100, 512) == 100, "think_budget_explicit");
+
+  htr::SuffixDraftMatcher sam;
+  std::vector<int32_t> hist = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 10, 20, 30, 40, 50, 60};
+  sam.push_many(hist.data(), hist.size());
+  std::vector<int32_t> draft;
+  int mlen = 0;
+  int n_sam = sam.propose(4, 4, draft, &mlen);
+  check(n_sam == 4 && draft[0] == 70 && draft[1] == 80 && draft[2] == 90 && draft[3] == 100 && mlen >= 5,
+        "suffix_draft_matcher_propose",
+        "n_sam=" + std::to_string(n_sam) + " mlen=" + std::to_string(mlen));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const char* env_m = std::getenv("DSV41_MODEL_DIR");
+  if (!env_m || !*env_m) env_m = std::getenv("HTR_MODEL_DIR");
+  std::string model_dir = (argc > 1) ? argv[1] : ((env_m && *env_m) ? env_m : "models/DeepSeek-V4.1-Flash-1214-HTR-W1.1");
+  std::string ref_json = (argc > 2) ? argv[2] : "tests/tok_ref_cases.json";
+
+  std::printf("=== test_dsv41_server (CPU-only) ===\n");
+  dsv41::Dsv41Tokenizer tok;
+  std::string err;
+  auto t0 = std::chrono::steady_clock::now();
+  bool ok = tok.load(model_dir, &err);
+  double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  check(ok, "tokenizer_load", err);
+  if (!ok) return 1;
+  std::printf("  [INFO] Loaded tokenizer.json in %.1f ms (vocab_size=%d)\n", ms, tok.vocab_size());
+
+  check(tok.bos_id() == 0, "special_bos_0");
+  check(tok.eos_id() == 1, "special_eos_1");
+  check(tok.pad_id() == 2, "special_pad_2");
+  check(tok.system_id() == 128799, "special_system_128799");
+  check(tok.user_id() == 128803, "special_user_128803");
+  check(tok.assistant_id() == 128804, "special_assistant_128804");
+  check(tok.think_start_id() == 128821, "special_think_start_128821");
+  check(tok.think_end_id() == 128822, "special_think_end_128822");
+  check(tok.dsml_id() == 128825, "special_dsml_128825");
+
+  test_tokenizer_vs_python(tok, ref_json);
+  test_think_dsml_utf8(tok);
+  test_openai_anthropic_http(tok);
+
+  std::printf("=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}

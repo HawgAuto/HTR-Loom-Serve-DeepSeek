@@ -1,0 +1,2079 @@
+amdgpu.target<gfx1151> @htr_gfx1151 {subgroup_size = 32}
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_w11_router_topk_packed_t4(
+    %tid: reg<amdgpu.vgpr>, %bx: reg<amdgpu.sgpr>,
+    %topk_idx: reg<amdgpu.sgpr x2>, %topk_w: reg<amdgpu.sgpr x2>,
+    %logits: reg<amdgpu.sgpr x2>, %bias: reg<amdgpu.sgpr x2>,
+    %T: reg<amdgpu.sgpr>, %E: reg<amdgpu.sgpr>, %K: reg<amdgpu.sgpr>, %route_scale_bits: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 2048} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %rtp4_s0_1 = s_mov_b32 0
+  %rtp4_s1_2 = s_mov_b32 1
+  %rtp4_s2_3 = s_mov_b32 2
+  %rtp4_s32_4 = s_mov_b32 32
+  %rtp4_s128_5 = s_mov_b32 128
+  %rtp4_stpw_6 = s_mov_b32 4
+  %rtp4_wv_7 = v_lshrrev_b32_src0_inline %tid, 5
+  %rtp4_ws_8 = v_readfirstlane_b32 %rtp4_wv_7
+  %rtp4_ln_9 = v_and_b32_src0_inline %tid, 31
+  %rtp4_ev_10 = v_mov_b32_copy %E
+  %rtp4_bok_0_11 = v_cmp_lt_i32 %tid, %rtp4_ev_10
+  %rtp4_ex0_0_12, %rtp4_exc0_0_13 = s_and_saveexec_b64 %rtp4_bok_0_11
+  %rtp4_bad_0_14 = v_lshlrev_b32_src0_inline %tid, 2
+  %rtp4_bv_0_15 = global_load_b32_saddr %rtp4_bad_0_14, %bias
+  %rtp4_lba0_0_16 = v_add_u32 %lds_base, %rtp4_bad_0_14
+  ds_write_b32 %rtp4_lba0_0_16, %rtp4_bv_0_15
+  s_mov_b64_exec %rtp4_ex0_0_12
+  %rtp4_bof_1_18 = v_mov_b32 128
+  %rtp4_bidx_1_17 = v_add_u32 %tid, %rtp4_bof_1_18
+  %rtp4_bok_1_19 = v_cmp_lt_i32 %rtp4_bidx_1_17, %rtp4_ev_10
+  %rtp4_ex0_1_20, %rtp4_exc0_1_21 = s_and_saveexec_b64 %rtp4_bok_1_19
+  %rtp4_bad_1_22 = v_lshlrev_b32_src0_inline %rtp4_bidx_1_17, 2
+  %rtp4_bv_1_23 = global_load_b32_saddr %rtp4_bad_1_22, %bias
+  %rtp4_lba0_1_24 = v_add_u32 %lds_base, %rtp4_bad_1_22
+  ds_write_b32 %rtp4_lba0_1_24, %rtp4_bv_1_23
+  s_mov_b64_exec %rtp4_ex0_1_20
+  %rtp4_bof_2_26 = v_mov_b32 256
+  %rtp4_bidx_2_25 = v_add_u32 %tid, %rtp4_bof_2_26
+  %rtp4_bok_2_27 = v_cmp_lt_i32 %rtp4_bidx_2_25, %rtp4_ev_10
+  %rtp4_ex0_2_28, %rtp4_exc0_2_29 = s_and_saveexec_b64 %rtp4_bok_2_27
+  %rtp4_bad_2_30 = v_lshlrev_b32_src0_inline %rtp4_bidx_2_25, 2
+  %rtp4_bv_2_31 = global_load_b32_saddr %rtp4_bad_2_30, %bias
+  %rtp4_lba0_2_32 = v_add_u32 %lds_base, %rtp4_bad_2_30
+  ds_write_b32 %rtp4_lba0_2_32, %rtp4_bv_2_31
+  s_mov_b64_exec %rtp4_ex0_2_28
+  %rtp4_bof_3_34 = v_mov_b32 384
+  %rtp4_bidx_3_33 = v_add_u32 %tid, %rtp4_bof_3_34
+  %rtp4_bok_3_35 = v_cmp_lt_i32 %rtp4_bidx_3_33, %rtp4_ev_10
+  %rtp4_ex0_3_36, %rtp4_exc0_3_37 = s_and_saveexec_b64 %rtp4_bok_3_35
+  %rtp4_bad_3_38 = v_lshlrev_b32_src0_inline %rtp4_bidx_3_33, 2
+  %rtp4_bv_3_39 = global_load_b32_saddr %rtp4_bad_3_38, %bias
+  %rtp4_lba0_3_40 = v_add_u32 %lds_base, %rtp4_bad_3_38
+  ds_write_b32 %rtp4_lba0_3_40, %rtp4_bv_3_39
+  s_mov_b64_exec %rtp4_ex0_3_36
+  s_barrier
+  %rtp4_tb0_41 = s_mul_i32 %bx, %rtp4_stpw_6
+  %rtp4_tok_42 = s_add_u32 %rtp4_tb0_41, %rtp4_ws_8
+  %rtp4_tokok_43 = s_cmp_lt_u32 %rtp4_tok_42, %T
+  low.cond_br %rtp4_tokok_43, ^rtp4_go, ^rtp4_ex : reg<amdgpu.scc>
+^rtp4_go:
+  %rtp4_eb4_44 = s_lshl_b32 %E, %rtp4_s2_3
+  %rtp4_rlo_45 = s_mul_i32 %rtp4_tok_42, %rtp4_eb4_44
+  %rtp4_rhi_46 = s_mul_hi_u32 %rtp4_tok_42, %rtp4_eb4_44
+  %plo_47 = slice %logits[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_48 = slice %logits[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %nlo_49, %cy0_50 = s_add_co_u32 %plo_47, %rtp4_rlo_45
+  %nhi_51, %cy1_52 = s_addc_u32 %phi_48, %rtp4_rhi_46, %cy0_50
+  %ptr_53 = concat(%nlo_49, %nhi_51) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %rtp4_nl2e_54 = v_mov_b32 3216550459
+  %rtp4_one_55 = v_mov_b32 1065353216
+  %rtp4_ninf_56 = v_mov_b32 4286578688
+  %rtp4_zv_57 = v_mov_b32 0
+  %rtp4_c32_0_60 = v_mov_b32 0
+  %rtp4_ic_0_58 = v_add_u32 %rtp4_ln_9, %rtp4_c32_0_60
+  %rtp4_ine_0_59 = v_cmp_lt_i32 %rtp4_ic_0_58, %rtp4_ev_10
+  %rtp4_lad_0_64 = v_lshlrev_b32_src0_inline %rtp4_ic_0_58, 2
+  %rtp4_ex1_0_61, %rtp4_exc1_0_62 = s_and_saveexec_b64 %rtp4_ine_0_59
+  %rtp4_lv_0_65 = global_load_b32_saddr %rtp4_lad_0_64, %ptr_53
+  %rtp4_lba_0_67 = v_add_u32 %lds_base, %rtp4_lad_0_64
+  %rtp4_bval_0_66 = ds_read_b32 %rtp4_lba_0_67
+  s_mov_b64_exec %rtp4_ex1_0_61
+  %rtp4_lvm_0_68 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_0_65, %rtp4_ine_0_59
+  %rtp4_t1_0_69 = v_mul_f32 %rtp4_lvm_0_68, %rtp4_nl2e_54
+  %rtp4_t2_0_70 = v_exp_f32 %rtp4_t1_0_69
+  %rtp4_t3_0_71 = v_add_f32 %rtp4_t2_0_70, %rtp4_one_55
+  %rtp4_sg_0_72 = v_rcp_f32 %rtp4_t3_0_71
+  %rtp4_bs_0_73 = v_add_f32 %rtp4_sg_0_72, %rtp4_bval_0_66
+  %rtp4_bsm_0_74 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_0_73, %rtp4_ine_0_59
+  %rtp4_c32_1_77 = v_mov_b32 32
+  %rtp4_ic_1_75 = v_add_u32 %rtp4_ln_9, %rtp4_c32_1_77
+  %rtp4_ine_1_76 = v_cmp_lt_i32 %rtp4_ic_1_75, %rtp4_ev_10
+  %rtp4_lad_1_81 = v_lshlrev_b32_src0_inline %rtp4_ic_1_75, 2
+  %rtp4_ex1_1_78, %rtp4_exc1_1_79 = s_and_saveexec_b64 %rtp4_ine_1_76
+  %rtp4_lv_1_82 = global_load_b32_saddr %rtp4_lad_1_81, %ptr_53
+  %rtp4_lba_1_84 = v_add_u32 %lds_base, %rtp4_lad_1_81
+  %rtp4_bval_1_83 = ds_read_b32 %rtp4_lba_1_84
+  s_mov_b64_exec %rtp4_ex1_1_78
+  %rtp4_lvm_1_85 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_1_82, %rtp4_ine_1_76
+  %rtp4_t1_1_86 = v_mul_f32 %rtp4_lvm_1_85, %rtp4_nl2e_54
+  %rtp4_t2_1_87 = v_exp_f32 %rtp4_t1_1_86
+  %rtp4_t3_1_88 = v_add_f32 %rtp4_t2_1_87, %rtp4_one_55
+  %rtp4_sg_1_89 = v_rcp_f32 %rtp4_t3_1_88
+  %rtp4_bs_1_90 = v_add_f32 %rtp4_sg_1_89, %rtp4_bval_1_83
+  %rtp4_bsm_1_91 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_1_90, %rtp4_ine_1_76
+  %rtp4_c32_2_94 = v_mov_b32 64
+  %rtp4_ic_2_92 = v_add_u32 %rtp4_ln_9, %rtp4_c32_2_94
+  %rtp4_ine_2_93 = v_cmp_lt_i32 %rtp4_ic_2_92, %rtp4_ev_10
+  %rtp4_lad_2_98 = v_lshlrev_b32_src0_inline %rtp4_ic_2_92, 2
+  %rtp4_ex1_2_95, %rtp4_exc1_2_96 = s_and_saveexec_b64 %rtp4_ine_2_93
+  %rtp4_lv_2_99 = global_load_b32_saddr %rtp4_lad_2_98, %ptr_53
+  %rtp4_lba_2_101 = v_add_u32 %lds_base, %rtp4_lad_2_98
+  %rtp4_bval_2_100 = ds_read_b32 %rtp4_lba_2_101
+  s_mov_b64_exec %rtp4_ex1_2_95
+  %rtp4_lvm_2_102 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_2_99, %rtp4_ine_2_93
+  %rtp4_t1_2_103 = v_mul_f32 %rtp4_lvm_2_102, %rtp4_nl2e_54
+  %rtp4_t2_2_104 = v_exp_f32 %rtp4_t1_2_103
+  %rtp4_t3_2_105 = v_add_f32 %rtp4_t2_2_104, %rtp4_one_55
+  %rtp4_sg_2_106 = v_rcp_f32 %rtp4_t3_2_105
+  %rtp4_bs_2_107 = v_add_f32 %rtp4_sg_2_106, %rtp4_bval_2_100
+  %rtp4_bsm_2_108 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_2_107, %rtp4_ine_2_93
+  %rtp4_c32_3_111 = v_mov_b32 96
+  %rtp4_ic_3_109 = v_add_u32 %rtp4_ln_9, %rtp4_c32_3_111
+  %rtp4_ine_3_110 = v_cmp_lt_i32 %rtp4_ic_3_109, %rtp4_ev_10
+  %rtp4_lad_3_115 = v_lshlrev_b32_src0_inline %rtp4_ic_3_109, 2
+  %rtp4_ex1_3_112, %rtp4_exc1_3_113 = s_and_saveexec_b64 %rtp4_ine_3_110
+  %rtp4_lv_3_116 = global_load_b32_saddr %rtp4_lad_3_115, %ptr_53
+  %rtp4_lba_3_118 = v_add_u32 %lds_base, %rtp4_lad_3_115
+  %rtp4_bval_3_117 = ds_read_b32 %rtp4_lba_3_118
+  s_mov_b64_exec %rtp4_ex1_3_112
+  %rtp4_lvm_3_119 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_3_116, %rtp4_ine_3_110
+  %rtp4_t1_3_120 = v_mul_f32 %rtp4_lvm_3_119, %rtp4_nl2e_54
+  %rtp4_t2_3_121 = v_exp_f32 %rtp4_t1_3_120
+  %rtp4_t3_3_122 = v_add_f32 %rtp4_t2_3_121, %rtp4_one_55
+  %rtp4_sg_3_123 = v_rcp_f32 %rtp4_t3_3_122
+  %rtp4_bs_3_124 = v_add_f32 %rtp4_sg_3_123, %rtp4_bval_3_117
+  %rtp4_bsm_3_125 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_3_124, %rtp4_ine_3_110
+  %rtp4_c32_4_128 = v_mov_b32 128
+  %rtp4_ic_4_126 = v_add_u32 %rtp4_ln_9, %rtp4_c32_4_128
+  %rtp4_ine_4_127 = v_cmp_lt_i32 %rtp4_ic_4_126, %rtp4_ev_10
+  %rtp4_lad_4_132 = v_lshlrev_b32_src0_inline %rtp4_ic_4_126, 2
+  %rtp4_ex1_4_129, %rtp4_exc1_4_130 = s_and_saveexec_b64 %rtp4_ine_4_127
+  %rtp4_lv_4_133 = global_load_b32_saddr %rtp4_lad_4_132, %ptr_53
+  %rtp4_lba_4_135 = v_add_u32 %lds_base, %rtp4_lad_4_132
+  %rtp4_bval_4_134 = ds_read_b32 %rtp4_lba_4_135
+  s_mov_b64_exec %rtp4_ex1_4_129
+  %rtp4_lvm_4_136 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_4_133, %rtp4_ine_4_127
+  %rtp4_t1_4_137 = v_mul_f32 %rtp4_lvm_4_136, %rtp4_nl2e_54
+  %rtp4_t2_4_138 = v_exp_f32 %rtp4_t1_4_137
+  %rtp4_t3_4_139 = v_add_f32 %rtp4_t2_4_138, %rtp4_one_55
+  %rtp4_sg_4_140 = v_rcp_f32 %rtp4_t3_4_139
+  %rtp4_bs_4_141 = v_add_f32 %rtp4_sg_4_140, %rtp4_bval_4_134
+  %rtp4_bsm_4_142 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_4_141, %rtp4_ine_4_127
+  %rtp4_c32_5_145 = v_mov_b32 160
+  %rtp4_ic_5_143 = v_add_u32 %rtp4_ln_9, %rtp4_c32_5_145
+  %rtp4_ine_5_144 = v_cmp_lt_i32 %rtp4_ic_5_143, %rtp4_ev_10
+  %rtp4_lad_5_149 = v_lshlrev_b32_src0_inline %rtp4_ic_5_143, 2
+  %rtp4_ex1_5_146, %rtp4_exc1_5_147 = s_and_saveexec_b64 %rtp4_ine_5_144
+  %rtp4_lv_5_150 = global_load_b32_saddr %rtp4_lad_5_149, %ptr_53
+  %rtp4_lba_5_152 = v_add_u32 %lds_base, %rtp4_lad_5_149
+  %rtp4_bval_5_151 = ds_read_b32 %rtp4_lba_5_152
+  s_mov_b64_exec %rtp4_ex1_5_146
+  %rtp4_lvm_5_153 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_5_150, %rtp4_ine_5_144
+  %rtp4_t1_5_154 = v_mul_f32 %rtp4_lvm_5_153, %rtp4_nl2e_54
+  %rtp4_t2_5_155 = v_exp_f32 %rtp4_t1_5_154
+  %rtp4_t3_5_156 = v_add_f32 %rtp4_t2_5_155, %rtp4_one_55
+  %rtp4_sg_5_157 = v_rcp_f32 %rtp4_t3_5_156
+  %rtp4_bs_5_158 = v_add_f32 %rtp4_sg_5_157, %rtp4_bval_5_151
+  %rtp4_bsm_5_159 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_5_158, %rtp4_ine_5_144
+  %rtp4_c32_6_162 = v_mov_b32 192
+  %rtp4_ic_6_160 = v_add_u32 %rtp4_ln_9, %rtp4_c32_6_162
+  %rtp4_ine_6_161 = v_cmp_lt_i32 %rtp4_ic_6_160, %rtp4_ev_10
+  %rtp4_lad_6_166 = v_lshlrev_b32_src0_inline %rtp4_ic_6_160, 2
+  %rtp4_ex1_6_163, %rtp4_exc1_6_164 = s_and_saveexec_b64 %rtp4_ine_6_161
+  %rtp4_lv_6_167 = global_load_b32_saddr %rtp4_lad_6_166, %ptr_53
+  %rtp4_lba_6_169 = v_add_u32 %lds_base, %rtp4_lad_6_166
+  %rtp4_bval_6_168 = ds_read_b32 %rtp4_lba_6_169
+  s_mov_b64_exec %rtp4_ex1_6_163
+  %rtp4_lvm_6_170 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_6_167, %rtp4_ine_6_161
+  %rtp4_t1_6_171 = v_mul_f32 %rtp4_lvm_6_170, %rtp4_nl2e_54
+  %rtp4_t2_6_172 = v_exp_f32 %rtp4_t1_6_171
+  %rtp4_t3_6_173 = v_add_f32 %rtp4_t2_6_172, %rtp4_one_55
+  %rtp4_sg_6_174 = v_rcp_f32 %rtp4_t3_6_173
+  %rtp4_bs_6_175 = v_add_f32 %rtp4_sg_6_174, %rtp4_bval_6_168
+  %rtp4_bsm_6_176 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_6_175, %rtp4_ine_6_161
+  %rtp4_c32_7_179 = v_mov_b32 224
+  %rtp4_ic_7_177 = v_add_u32 %rtp4_ln_9, %rtp4_c32_7_179
+  %rtp4_ine_7_178 = v_cmp_lt_i32 %rtp4_ic_7_177, %rtp4_ev_10
+  %rtp4_lad_7_183 = v_lshlrev_b32_src0_inline %rtp4_ic_7_177, 2
+  %rtp4_ex1_7_180, %rtp4_exc1_7_181 = s_and_saveexec_b64 %rtp4_ine_7_178
+  %rtp4_lv_7_184 = global_load_b32_saddr %rtp4_lad_7_183, %ptr_53
+  %rtp4_lba_7_186 = v_add_u32 %lds_base, %rtp4_lad_7_183
+  %rtp4_bval_7_185 = ds_read_b32 %rtp4_lba_7_186
+  s_mov_b64_exec %rtp4_ex1_7_180
+  %rtp4_lvm_7_187 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_7_184, %rtp4_ine_7_178
+  %rtp4_t1_7_188 = v_mul_f32 %rtp4_lvm_7_187, %rtp4_nl2e_54
+  %rtp4_t2_7_189 = v_exp_f32 %rtp4_t1_7_188
+  %rtp4_t3_7_190 = v_add_f32 %rtp4_t2_7_189, %rtp4_one_55
+  %rtp4_sg_7_191 = v_rcp_f32 %rtp4_t3_7_190
+  %rtp4_bs_7_192 = v_add_f32 %rtp4_sg_7_191, %rtp4_bval_7_185
+  %rtp4_bsm_7_193 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_7_192, %rtp4_ine_7_178
+  %rtp4_c32_8_196 = v_mov_b32 256
+  %rtp4_ic_8_194 = v_add_u32 %rtp4_ln_9, %rtp4_c32_8_196
+  %rtp4_ine_8_195 = v_cmp_lt_i32 %rtp4_ic_8_194, %rtp4_ev_10
+  %rtp4_lad_8_200 = v_lshlrev_b32_src0_inline %rtp4_ic_8_194, 2
+  %rtp4_ex1_8_197, %rtp4_exc1_8_198 = s_and_saveexec_b64 %rtp4_ine_8_195
+  %rtp4_lv_8_201 = global_load_b32_saddr %rtp4_lad_8_200, %ptr_53
+  %rtp4_lba_8_203 = v_add_u32 %lds_base, %rtp4_lad_8_200
+  %rtp4_bval_8_202 = ds_read_b32 %rtp4_lba_8_203
+  s_mov_b64_exec %rtp4_ex1_8_197
+  %rtp4_lvm_8_204 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_8_201, %rtp4_ine_8_195
+  %rtp4_t1_8_205 = v_mul_f32 %rtp4_lvm_8_204, %rtp4_nl2e_54
+  %rtp4_t2_8_206 = v_exp_f32 %rtp4_t1_8_205
+  %rtp4_t3_8_207 = v_add_f32 %rtp4_t2_8_206, %rtp4_one_55
+  %rtp4_sg_8_208 = v_rcp_f32 %rtp4_t3_8_207
+  %rtp4_bs_8_209 = v_add_f32 %rtp4_sg_8_208, %rtp4_bval_8_202
+  %rtp4_bsm_8_210 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_8_209, %rtp4_ine_8_195
+  %rtp4_c32_9_213 = v_mov_b32 288
+  %rtp4_ic_9_211 = v_add_u32 %rtp4_ln_9, %rtp4_c32_9_213
+  %rtp4_ine_9_212 = v_cmp_lt_i32 %rtp4_ic_9_211, %rtp4_ev_10
+  %rtp4_lad_9_217 = v_lshlrev_b32_src0_inline %rtp4_ic_9_211, 2
+  %rtp4_ex1_9_214, %rtp4_exc1_9_215 = s_and_saveexec_b64 %rtp4_ine_9_212
+  %rtp4_lv_9_218 = global_load_b32_saddr %rtp4_lad_9_217, %ptr_53
+  %rtp4_lba_9_220 = v_add_u32 %lds_base, %rtp4_lad_9_217
+  %rtp4_bval_9_219 = ds_read_b32 %rtp4_lba_9_220
+  s_mov_b64_exec %rtp4_ex1_9_214
+  %rtp4_lvm_9_221 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_9_218, %rtp4_ine_9_212
+  %rtp4_t1_9_222 = v_mul_f32 %rtp4_lvm_9_221, %rtp4_nl2e_54
+  %rtp4_t2_9_223 = v_exp_f32 %rtp4_t1_9_222
+  %rtp4_t3_9_224 = v_add_f32 %rtp4_t2_9_223, %rtp4_one_55
+  %rtp4_sg_9_225 = v_rcp_f32 %rtp4_t3_9_224
+  %rtp4_bs_9_226 = v_add_f32 %rtp4_sg_9_225, %rtp4_bval_9_219
+  %rtp4_bsm_9_227 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_9_226, %rtp4_ine_9_212
+  %rtp4_c32_10_230 = v_mov_b32 320
+  %rtp4_ic_10_228 = v_add_u32 %rtp4_ln_9, %rtp4_c32_10_230
+  %rtp4_ine_10_229 = v_cmp_lt_i32 %rtp4_ic_10_228, %rtp4_ev_10
+  %rtp4_lad_10_234 = v_lshlrev_b32_src0_inline %rtp4_ic_10_228, 2
+  %rtp4_ex1_10_231, %rtp4_exc1_10_232 = s_and_saveexec_b64 %rtp4_ine_10_229
+  %rtp4_lv_10_235 = global_load_b32_saddr %rtp4_lad_10_234, %ptr_53
+  %rtp4_lba_10_237 = v_add_u32 %lds_base, %rtp4_lad_10_234
+  %rtp4_bval_10_236 = ds_read_b32 %rtp4_lba_10_237
+  s_mov_b64_exec %rtp4_ex1_10_231
+  %rtp4_lvm_10_238 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_10_235, %rtp4_ine_10_229
+  %rtp4_t1_10_239 = v_mul_f32 %rtp4_lvm_10_238, %rtp4_nl2e_54
+  %rtp4_t2_10_240 = v_exp_f32 %rtp4_t1_10_239
+  %rtp4_t3_10_241 = v_add_f32 %rtp4_t2_10_240, %rtp4_one_55
+  %rtp4_sg_10_242 = v_rcp_f32 %rtp4_t3_10_241
+  %rtp4_bs_10_243 = v_add_f32 %rtp4_sg_10_242, %rtp4_bval_10_236
+  %rtp4_bsm_10_244 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_10_243, %rtp4_ine_10_229
+  %rtp4_c32_11_247 = v_mov_b32 352
+  %rtp4_ic_11_245 = v_add_u32 %rtp4_ln_9, %rtp4_c32_11_247
+  %rtp4_ine_11_246 = v_cmp_lt_i32 %rtp4_ic_11_245, %rtp4_ev_10
+  %rtp4_lad_11_251 = v_lshlrev_b32_src0_inline %rtp4_ic_11_245, 2
+  %rtp4_ex1_11_248, %rtp4_exc1_11_249 = s_and_saveexec_b64 %rtp4_ine_11_246
+  %rtp4_lv_11_252 = global_load_b32_saddr %rtp4_lad_11_251, %ptr_53
+  %rtp4_lba_11_254 = v_add_u32 %lds_base, %rtp4_lad_11_251
+  %rtp4_bval_11_253 = ds_read_b32 %rtp4_lba_11_254
+  s_mov_b64_exec %rtp4_ex1_11_248
+  %rtp4_lvm_11_255 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_lv_11_252, %rtp4_ine_11_246
+  %rtp4_t1_11_256 = v_mul_f32 %rtp4_lvm_11_255, %rtp4_nl2e_54
+  %rtp4_t2_11_257 = v_exp_f32 %rtp4_t1_11_256
+  %rtp4_t3_11_258 = v_add_f32 %rtp4_t2_11_257, %rtp4_one_55
+  %rtp4_sg_11_259 = v_rcp_f32 %rtp4_t3_11_258
+  %rtp4_bs_11_260 = v_add_f32 %rtp4_sg_11_259, %rtp4_bval_11_253
+  %rtp4_bsm_11_261 = v_cndmask_b32 %rtp4_ninf_56, %rtp4_bs_11_260, %rtp4_ine_11_246
+  %rtp4_wsum0_262 = v_mov_b32 0
+  %rtp4_gt_0_1_263 = v_cmp_gt_f32 %rtp4_bsm_1_91, %rtp4_bsm_0_74
+  %rtp4_nbm_0_1_264 = v_cndmask_b32 %rtp4_bsm_0_74, %rtp4_bsm_1_91, %rtp4_gt_0_1_263
+  %rtp4_nbi_0_1_265 = v_cndmask_b32 %rtp4_ic_0_58, %rtp4_ic_1_75, %rtp4_gt_0_1_263
+  %rtp4_nbw_0_1_266 = v_cndmask_b32 %rtp4_sg_0_72, %rtp4_sg_1_89, %rtp4_gt_0_1_263
+  %rtp4_gt_0_2_267 = v_cmp_gt_f32 %rtp4_bsm_2_108, %rtp4_nbm_0_1_264
+  %rtp4_nbm_0_2_268 = v_cndmask_b32 %rtp4_nbm_0_1_264, %rtp4_bsm_2_108, %rtp4_gt_0_2_267
+  %rtp4_nbi_0_2_269 = v_cndmask_b32 %rtp4_nbi_0_1_265, %rtp4_ic_2_92, %rtp4_gt_0_2_267
+  %rtp4_nbw_0_2_270 = v_cndmask_b32 %rtp4_nbw_0_1_266, %rtp4_sg_2_106, %rtp4_gt_0_2_267
+  %rtp4_gt_0_3_271 = v_cmp_gt_f32 %rtp4_bsm_3_125, %rtp4_nbm_0_2_268
+  %rtp4_nbm_0_3_272 = v_cndmask_b32 %rtp4_nbm_0_2_268, %rtp4_bsm_3_125, %rtp4_gt_0_3_271
+  %rtp4_nbi_0_3_273 = v_cndmask_b32 %rtp4_nbi_0_2_269, %rtp4_ic_3_109, %rtp4_gt_0_3_271
+  %rtp4_nbw_0_3_274 = v_cndmask_b32 %rtp4_nbw_0_2_270, %rtp4_sg_3_123, %rtp4_gt_0_3_271
+  %rtp4_gt_0_4_275 = v_cmp_gt_f32 %rtp4_bsm_4_142, %rtp4_nbm_0_3_272
+  %rtp4_nbm_0_4_276 = v_cndmask_b32 %rtp4_nbm_0_3_272, %rtp4_bsm_4_142, %rtp4_gt_0_4_275
+  %rtp4_nbi_0_4_277 = v_cndmask_b32 %rtp4_nbi_0_3_273, %rtp4_ic_4_126, %rtp4_gt_0_4_275
+  %rtp4_nbw_0_4_278 = v_cndmask_b32 %rtp4_nbw_0_3_274, %rtp4_sg_4_140, %rtp4_gt_0_4_275
+  %rtp4_gt_0_5_279 = v_cmp_gt_f32 %rtp4_bsm_5_159, %rtp4_nbm_0_4_276
+  %rtp4_nbm_0_5_280 = v_cndmask_b32 %rtp4_nbm_0_4_276, %rtp4_bsm_5_159, %rtp4_gt_0_5_279
+  %rtp4_nbi_0_5_281 = v_cndmask_b32 %rtp4_nbi_0_4_277, %rtp4_ic_5_143, %rtp4_gt_0_5_279
+  %rtp4_nbw_0_5_282 = v_cndmask_b32 %rtp4_nbw_0_4_278, %rtp4_sg_5_157, %rtp4_gt_0_5_279
+  %rtp4_gt_0_6_283 = v_cmp_gt_f32 %rtp4_bsm_6_176, %rtp4_nbm_0_5_280
+  %rtp4_nbm_0_6_284 = v_cndmask_b32 %rtp4_nbm_0_5_280, %rtp4_bsm_6_176, %rtp4_gt_0_6_283
+  %rtp4_nbi_0_6_285 = v_cndmask_b32 %rtp4_nbi_0_5_281, %rtp4_ic_6_160, %rtp4_gt_0_6_283
+  %rtp4_nbw_0_6_286 = v_cndmask_b32 %rtp4_nbw_0_5_282, %rtp4_sg_6_174, %rtp4_gt_0_6_283
+  %rtp4_gt_0_7_287 = v_cmp_gt_f32 %rtp4_bsm_7_193, %rtp4_nbm_0_6_284
+  %rtp4_nbm_0_7_288 = v_cndmask_b32 %rtp4_nbm_0_6_284, %rtp4_bsm_7_193, %rtp4_gt_0_7_287
+  %rtp4_nbi_0_7_289 = v_cndmask_b32 %rtp4_nbi_0_6_285, %rtp4_ic_7_177, %rtp4_gt_0_7_287
+  %rtp4_nbw_0_7_290 = v_cndmask_b32 %rtp4_nbw_0_6_286, %rtp4_sg_7_191, %rtp4_gt_0_7_287
+  %rtp4_gt_0_8_291 = v_cmp_gt_f32 %rtp4_bsm_8_210, %rtp4_nbm_0_7_288
+  %rtp4_nbm_0_8_292 = v_cndmask_b32 %rtp4_nbm_0_7_288, %rtp4_bsm_8_210, %rtp4_gt_0_8_291
+  %rtp4_nbi_0_8_293 = v_cndmask_b32 %rtp4_nbi_0_7_289, %rtp4_ic_8_194, %rtp4_gt_0_8_291
+  %rtp4_nbw_0_8_294 = v_cndmask_b32 %rtp4_nbw_0_7_290, %rtp4_sg_8_208, %rtp4_gt_0_8_291
+  %rtp4_gt_0_9_295 = v_cmp_gt_f32 %rtp4_bsm_9_227, %rtp4_nbm_0_8_292
+  %rtp4_nbm_0_9_296 = v_cndmask_b32 %rtp4_nbm_0_8_292, %rtp4_bsm_9_227, %rtp4_gt_0_9_295
+  %rtp4_nbi_0_9_297 = v_cndmask_b32 %rtp4_nbi_0_8_293, %rtp4_ic_9_211, %rtp4_gt_0_9_295
+  %rtp4_nbw_0_9_298 = v_cndmask_b32 %rtp4_nbw_0_8_294, %rtp4_sg_9_225, %rtp4_gt_0_9_295
+  %rtp4_gt_0_10_299 = v_cmp_gt_f32 %rtp4_bsm_10_244, %rtp4_nbm_0_9_296
+  %rtp4_nbm_0_10_300 = v_cndmask_b32 %rtp4_nbm_0_9_296, %rtp4_bsm_10_244, %rtp4_gt_0_10_299
+  %rtp4_nbi_0_10_301 = v_cndmask_b32 %rtp4_nbi_0_9_297, %rtp4_ic_10_228, %rtp4_gt_0_10_299
+  %rtp4_nbw_0_10_302 = v_cndmask_b32 %rtp4_nbw_0_9_298, %rtp4_sg_10_242, %rtp4_gt_0_10_299
+  %rtp4_gt_0_11_303 = v_cmp_gt_f32 %rtp4_bsm_11_261, %rtp4_nbm_0_10_300
+  %rtp4_nbm_0_11_304 = v_cndmask_b32 %rtp4_nbm_0_10_300, %rtp4_bsm_11_261, %rtp4_gt_0_11_303
+  %rtp4_nbi_0_11_305 = v_cndmask_b32 %rtp4_nbi_0_10_301, %rtp4_ic_11_245, %rtp4_gt_0_11_303
+  %rtp4_nbw_0_11_306 = v_cndmask_b32 %rtp4_nbw_0_10_302, %rtp4_sg_11_259, %rtp4_gt_0_11_303
+  %rtp4_om_0_353_307 = v_mov_b32_dpp16 %rtp4_nbm_0_11_304 {dpp_ctrl = 353}
+  %rtp4_oi_0_353_308 = v_mov_b32_dpp16 %rtp4_nbi_0_11_305 {dpp_ctrl = 353}
+  %rtp4_ow_0_353_309 = v_mov_b32_dpp16 %rtp4_nbw_0_11_306 {dpp_ctrl = 353}
+  %rtp4_wg_0_353_310 = v_cmp_gt_f32 %rtp4_om_0_353_307, %rtp4_nbm_0_11_304
+  %rtp4_we_0_353_311 = v_cmp_eq_f32 %rtp4_om_0_353_307, %rtp4_nbm_0_11_304
+  %rtp4_wl_0_353_312 = v_cmp_lt_i32 %rtp4_oi_0_353_308, %rtp4_nbi_0_11_305
+  %rtp4_wtl_0_353_313 = s_and_b64 %rtp4_we_0_353_311, %rtp4_wl_0_353_312
+  %rtp4_wtk_0_353_314 = s_or_b64 %rtp4_wg_0_353_310, %rtp4_wtl_0_353_313
+  %rtp4_wbm_0_353_315 = v_cndmask_b32 %rtp4_nbm_0_11_304, %rtp4_om_0_353_307, %rtp4_wtk_0_353_314
+  %rtp4_wbi_0_353_316 = v_cndmask_b32 %rtp4_nbi_0_11_305, %rtp4_oi_0_353_308, %rtp4_wtk_0_353_314
+  %rtp4_wbw_0_353_317 = v_cndmask_b32 %rtp4_nbw_0_11_306, %rtp4_ow_0_353_309, %rtp4_wtk_0_353_314
+  %rtp4_om_0_354_318 = v_mov_b32_dpp16 %rtp4_wbm_0_353_315 {dpp_ctrl = 354}
+  %rtp4_oi_0_354_319 = v_mov_b32_dpp16 %rtp4_wbi_0_353_316 {dpp_ctrl = 354}
+  %rtp4_ow_0_354_320 = v_mov_b32_dpp16 %rtp4_wbw_0_353_317 {dpp_ctrl = 354}
+  %rtp4_wg_0_354_321 = v_cmp_gt_f32 %rtp4_om_0_354_318, %rtp4_wbm_0_353_315
+  %rtp4_we_0_354_322 = v_cmp_eq_f32 %rtp4_om_0_354_318, %rtp4_wbm_0_353_315
+  %rtp4_wl_0_354_323 = v_cmp_lt_i32 %rtp4_oi_0_354_319, %rtp4_wbi_0_353_316
+  %rtp4_wtl_0_354_324 = s_and_b64 %rtp4_we_0_354_322, %rtp4_wl_0_354_323
+  %rtp4_wtk_0_354_325 = s_or_b64 %rtp4_wg_0_354_321, %rtp4_wtl_0_354_324
+  %rtp4_wbm_0_354_326 = v_cndmask_b32 %rtp4_wbm_0_353_315, %rtp4_om_0_354_318, %rtp4_wtk_0_354_325
+  %rtp4_wbi_0_354_327 = v_cndmask_b32 %rtp4_wbi_0_353_316, %rtp4_oi_0_354_319, %rtp4_wtk_0_354_325
+  %rtp4_wbw_0_354_328 = v_cndmask_b32 %rtp4_wbw_0_353_317, %rtp4_ow_0_354_320, %rtp4_wtk_0_354_325
+  %rtp4_om_0_356_329 = v_mov_b32_dpp16 %rtp4_wbm_0_354_326 {dpp_ctrl = 356}
+  %rtp4_oi_0_356_330 = v_mov_b32_dpp16 %rtp4_wbi_0_354_327 {dpp_ctrl = 356}
+  %rtp4_ow_0_356_331 = v_mov_b32_dpp16 %rtp4_wbw_0_354_328 {dpp_ctrl = 356}
+  %rtp4_wg_0_356_332 = v_cmp_gt_f32 %rtp4_om_0_356_329, %rtp4_wbm_0_354_326
+  %rtp4_we_0_356_333 = v_cmp_eq_f32 %rtp4_om_0_356_329, %rtp4_wbm_0_354_326
+  %rtp4_wl_0_356_334 = v_cmp_lt_i32 %rtp4_oi_0_356_330, %rtp4_wbi_0_354_327
+  %rtp4_wtl_0_356_335 = s_and_b64 %rtp4_we_0_356_333, %rtp4_wl_0_356_334
+  %rtp4_wtk_0_356_336 = s_or_b64 %rtp4_wg_0_356_332, %rtp4_wtl_0_356_335
+  %rtp4_wbm_0_356_337 = v_cndmask_b32 %rtp4_wbm_0_354_326, %rtp4_om_0_356_329, %rtp4_wtk_0_356_336
+  %rtp4_wbi_0_356_338 = v_cndmask_b32 %rtp4_wbi_0_354_327, %rtp4_oi_0_356_330, %rtp4_wtk_0_356_336
+  %rtp4_wbw_0_356_339 = v_cndmask_b32 %rtp4_wbw_0_354_328, %rtp4_ow_0_356_331, %rtp4_wtk_0_356_336
+  %rtp4_om_0_360_340 = v_mov_b32_dpp16 %rtp4_wbm_0_356_337 {dpp_ctrl = 360}
+  %rtp4_oi_0_360_341 = v_mov_b32_dpp16 %rtp4_wbi_0_356_338 {dpp_ctrl = 360}
+  %rtp4_ow_0_360_342 = v_mov_b32_dpp16 %rtp4_wbw_0_356_339 {dpp_ctrl = 360}
+  %rtp4_wg_0_360_343 = v_cmp_gt_f32 %rtp4_om_0_360_340, %rtp4_wbm_0_356_337
+  %rtp4_we_0_360_344 = v_cmp_eq_f32 %rtp4_om_0_360_340, %rtp4_wbm_0_356_337
+  %rtp4_wl_0_360_345 = v_cmp_lt_i32 %rtp4_oi_0_360_341, %rtp4_wbi_0_356_338
+  %rtp4_wtl_0_360_346 = s_and_b64 %rtp4_we_0_360_344, %rtp4_wl_0_360_345
+  %rtp4_wtk_0_360_347 = s_or_b64 %rtp4_wg_0_360_343, %rtp4_wtl_0_360_346
+  %rtp4_wbm_0_360_348 = v_cndmask_b32 %rtp4_wbm_0_356_337, %rtp4_om_0_360_340, %rtp4_wtk_0_360_347
+  %rtp4_wbi_0_360_349 = v_cndmask_b32 %rtp4_wbi_0_356_338, %rtp4_oi_0_360_341, %rtp4_wtk_0_360_347
+  %rtp4_wbw_0_360_350 = v_cndmask_b32 %rtp4_wbw_0_356_339, %rtp4_ow_0_360_342, %rtp4_wtk_0_360_347
+  %rtp4_pxm_0_351 = v_permlanex16_b32_src12_inline %rtp4_wbm_0_360_348, 0, 0
+  %rtp4_pxi_0_352 = v_permlanex16_b32_src12_inline %rtp4_wbi_0_360_349, 0, 0
+  %rtp4_pxw_0_353 = v_permlanex16_b32_src12_inline %rtp4_wbw_0_360_350, 0, 0
+  %rtp4_pg_0_354 = v_cmp_gt_f32 %rtp4_pxm_0_351, %rtp4_wbm_0_360_348
+  %rtp4_pe_0_355 = v_cmp_eq_f32 %rtp4_pxm_0_351, %rtp4_wbm_0_360_348
+  %rtp4_pl_0_356 = v_cmp_lt_i32 %rtp4_pxi_0_352, %rtp4_wbi_0_360_349
+  %rtp4_ptl_0_357 = s_and_b64 %rtp4_pe_0_355, %rtp4_pl_0_356
+  %rtp4_ptk_0_358 = s_or_b64 %rtp4_pg_0_354, %rtp4_ptl_0_357
+  %rtp4_wi_0_359 = v_cndmask_b32 %rtp4_wbi_0_360_349, %rtp4_pxi_0_352, %rtp4_ptk_0_358
+  %rtp4_ww_0_360 = v_cndmask_b32 %rtp4_wbw_0_360_350, %rtp4_pxw_0_353, %rtp4_ptk_0_358
+  %rtp4_nws_0_361 = v_add_f32 %rtp4_wsum0_262, %rtp4_ww_0_360
+  %rtp4_isw_0_0_362 = v_cmp_eq_i32 %rtp4_ic_0_58, %rtp4_wi_0_359
+  %rtp4_nbb_0_0_363 = v_cndmask_b32 %rtp4_bsm_0_74, %rtp4_ninf_56, %rtp4_isw_0_0_362
+  %rtp4_isw_0_1_364 = v_cmp_eq_i32 %rtp4_ic_1_75, %rtp4_wi_0_359
+  %rtp4_nbb_0_1_365 = v_cndmask_b32 %rtp4_bsm_1_91, %rtp4_ninf_56, %rtp4_isw_0_1_364
+  %rtp4_isw_0_2_366 = v_cmp_eq_i32 %rtp4_ic_2_92, %rtp4_wi_0_359
+  %rtp4_nbb_0_2_367 = v_cndmask_b32 %rtp4_bsm_2_108, %rtp4_ninf_56, %rtp4_isw_0_2_366
+  %rtp4_isw_0_3_368 = v_cmp_eq_i32 %rtp4_ic_3_109, %rtp4_wi_0_359
+  %rtp4_nbb_0_3_369 = v_cndmask_b32 %rtp4_bsm_3_125, %rtp4_ninf_56, %rtp4_isw_0_3_368
+  %rtp4_isw_0_4_370 = v_cmp_eq_i32 %rtp4_ic_4_126, %rtp4_wi_0_359
+  %rtp4_nbb_0_4_371 = v_cndmask_b32 %rtp4_bsm_4_142, %rtp4_ninf_56, %rtp4_isw_0_4_370
+  %rtp4_isw_0_5_372 = v_cmp_eq_i32 %rtp4_ic_5_143, %rtp4_wi_0_359
+  %rtp4_nbb_0_5_373 = v_cndmask_b32 %rtp4_bsm_5_159, %rtp4_ninf_56, %rtp4_isw_0_5_372
+  %rtp4_isw_0_6_374 = v_cmp_eq_i32 %rtp4_ic_6_160, %rtp4_wi_0_359
+  %rtp4_nbb_0_6_375 = v_cndmask_b32 %rtp4_bsm_6_176, %rtp4_ninf_56, %rtp4_isw_0_6_374
+  %rtp4_isw_0_7_376 = v_cmp_eq_i32 %rtp4_ic_7_177, %rtp4_wi_0_359
+  %rtp4_nbb_0_7_377 = v_cndmask_b32 %rtp4_bsm_7_193, %rtp4_ninf_56, %rtp4_isw_0_7_376
+  %rtp4_isw_0_8_378 = v_cmp_eq_i32 %rtp4_ic_8_194, %rtp4_wi_0_359
+  %rtp4_nbb_0_8_379 = v_cndmask_b32 %rtp4_bsm_8_210, %rtp4_ninf_56, %rtp4_isw_0_8_378
+  %rtp4_isw_0_9_380 = v_cmp_eq_i32 %rtp4_ic_9_211, %rtp4_wi_0_359
+  %rtp4_nbb_0_9_381 = v_cndmask_b32 %rtp4_bsm_9_227, %rtp4_ninf_56, %rtp4_isw_0_9_380
+  %rtp4_isw_0_10_382 = v_cmp_eq_i32 %rtp4_ic_10_228, %rtp4_wi_0_359
+  %rtp4_nbb_0_10_383 = v_cndmask_b32 %rtp4_bsm_10_244, %rtp4_ninf_56, %rtp4_isw_0_10_382
+  %rtp4_isw_0_11_384 = v_cmp_eq_i32 %rtp4_ic_11_245, %rtp4_wi_0_359
+  %rtp4_nbb_0_11_385 = v_cndmask_b32 %rtp4_bsm_11_261, %rtp4_ninf_56, %rtp4_isw_0_11_384
+  %rtp4_gt_1_1_386 = v_cmp_gt_f32 %rtp4_nbb_0_1_365, %rtp4_nbb_0_0_363
+  %rtp4_nbm_1_1_387 = v_cndmask_b32 %rtp4_nbb_0_0_363, %rtp4_nbb_0_1_365, %rtp4_gt_1_1_386
+  %rtp4_nbi_1_1_388 = v_cndmask_b32 %rtp4_ic_0_58, %rtp4_ic_1_75, %rtp4_gt_1_1_386
+  %rtp4_nbw_1_1_389 = v_cndmask_b32 %rtp4_sg_0_72, %rtp4_sg_1_89, %rtp4_gt_1_1_386
+  %rtp4_gt_1_2_390 = v_cmp_gt_f32 %rtp4_nbb_0_2_367, %rtp4_nbm_1_1_387
+  %rtp4_nbm_1_2_391 = v_cndmask_b32 %rtp4_nbm_1_1_387, %rtp4_nbb_0_2_367, %rtp4_gt_1_2_390
+  %rtp4_nbi_1_2_392 = v_cndmask_b32 %rtp4_nbi_1_1_388, %rtp4_ic_2_92, %rtp4_gt_1_2_390
+  %rtp4_nbw_1_2_393 = v_cndmask_b32 %rtp4_nbw_1_1_389, %rtp4_sg_2_106, %rtp4_gt_1_2_390
+  %rtp4_gt_1_3_394 = v_cmp_gt_f32 %rtp4_nbb_0_3_369, %rtp4_nbm_1_2_391
+  %rtp4_nbm_1_3_395 = v_cndmask_b32 %rtp4_nbm_1_2_391, %rtp4_nbb_0_3_369, %rtp4_gt_1_3_394
+  %rtp4_nbi_1_3_396 = v_cndmask_b32 %rtp4_nbi_1_2_392, %rtp4_ic_3_109, %rtp4_gt_1_3_394
+  %rtp4_nbw_1_3_397 = v_cndmask_b32 %rtp4_nbw_1_2_393, %rtp4_sg_3_123, %rtp4_gt_1_3_394
+  %rtp4_gt_1_4_398 = v_cmp_gt_f32 %rtp4_nbb_0_4_371, %rtp4_nbm_1_3_395
+  %rtp4_nbm_1_4_399 = v_cndmask_b32 %rtp4_nbm_1_3_395, %rtp4_nbb_0_4_371, %rtp4_gt_1_4_398
+  %rtp4_nbi_1_4_400 = v_cndmask_b32 %rtp4_nbi_1_3_396, %rtp4_ic_4_126, %rtp4_gt_1_4_398
+  %rtp4_nbw_1_4_401 = v_cndmask_b32 %rtp4_nbw_1_3_397, %rtp4_sg_4_140, %rtp4_gt_1_4_398
+  %rtp4_gt_1_5_402 = v_cmp_gt_f32 %rtp4_nbb_0_5_373, %rtp4_nbm_1_4_399
+  %rtp4_nbm_1_5_403 = v_cndmask_b32 %rtp4_nbm_1_4_399, %rtp4_nbb_0_5_373, %rtp4_gt_1_5_402
+  %rtp4_nbi_1_5_404 = v_cndmask_b32 %rtp4_nbi_1_4_400, %rtp4_ic_5_143, %rtp4_gt_1_5_402
+  %rtp4_nbw_1_5_405 = v_cndmask_b32 %rtp4_nbw_1_4_401, %rtp4_sg_5_157, %rtp4_gt_1_5_402
+  %rtp4_gt_1_6_406 = v_cmp_gt_f32 %rtp4_nbb_0_6_375, %rtp4_nbm_1_5_403
+  %rtp4_nbm_1_6_407 = v_cndmask_b32 %rtp4_nbm_1_5_403, %rtp4_nbb_0_6_375, %rtp4_gt_1_6_406
+  %rtp4_nbi_1_6_408 = v_cndmask_b32 %rtp4_nbi_1_5_404, %rtp4_ic_6_160, %rtp4_gt_1_6_406
+  %rtp4_nbw_1_6_409 = v_cndmask_b32 %rtp4_nbw_1_5_405, %rtp4_sg_6_174, %rtp4_gt_1_6_406
+  %rtp4_gt_1_7_410 = v_cmp_gt_f32 %rtp4_nbb_0_7_377, %rtp4_nbm_1_6_407
+  %rtp4_nbm_1_7_411 = v_cndmask_b32 %rtp4_nbm_1_6_407, %rtp4_nbb_0_7_377, %rtp4_gt_1_7_410
+  %rtp4_nbi_1_7_412 = v_cndmask_b32 %rtp4_nbi_1_6_408, %rtp4_ic_7_177, %rtp4_gt_1_7_410
+  %rtp4_nbw_1_7_413 = v_cndmask_b32 %rtp4_nbw_1_6_409, %rtp4_sg_7_191, %rtp4_gt_1_7_410
+  %rtp4_gt_1_8_414 = v_cmp_gt_f32 %rtp4_nbb_0_8_379, %rtp4_nbm_1_7_411
+  %rtp4_nbm_1_8_415 = v_cndmask_b32 %rtp4_nbm_1_7_411, %rtp4_nbb_0_8_379, %rtp4_gt_1_8_414
+  %rtp4_nbi_1_8_416 = v_cndmask_b32 %rtp4_nbi_1_7_412, %rtp4_ic_8_194, %rtp4_gt_1_8_414
+  %rtp4_nbw_1_8_417 = v_cndmask_b32 %rtp4_nbw_1_7_413, %rtp4_sg_8_208, %rtp4_gt_1_8_414
+  %rtp4_gt_1_9_418 = v_cmp_gt_f32 %rtp4_nbb_0_9_381, %rtp4_nbm_1_8_415
+  %rtp4_nbm_1_9_419 = v_cndmask_b32 %rtp4_nbm_1_8_415, %rtp4_nbb_0_9_381, %rtp4_gt_1_9_418
+  %rtp4_nbi_1_9_420 = v_cndmask_b32 %rtp4_nbi_1_8_416, %rtp4_ic_9_211, %rtp4_gt_1_9_418
+  %rtp4_nbw_1_9_421 = v_cndmask_b32 %rtp4_nbw_1_8_417, %rtp4_sg_9_225, %rtp4_gt_1_9_418
+  %rtp4_gt_1_10_422 = v_cmp_gt_f32 %rtp4_nbb_0_10_383, %rtp4_nbm_1_9_419
+  %rtp4_nbm_1_10_423 = v_cndmask_b32 %rtp4_nbm_1_9_419, %rtp4_nbb_0_10_383, %rtp4_gt_1_10_422
+  %rtp4_nbi_1_10_424 = v_cndmask_b32 %rtp4_nbi_1_9_420, %rtp4_ic_10_228, %rtp4_gt_1_10_422
+  %rtp4_nbw_1_10_425 = v_cndmask_b32 %rtp4_nbw_1_9_421, %rtp4_sg_10_242, %rtp4_gt_1_10_422
+  %rtp4_gt_1_11_426 = v_cmp_gt_f32 %rtp4_nbb_0_11_385, %rtp4_nbm_1_10_423
+  %rtp4_nbm_1_11_427 = v_cndmask_b32 %rtp4_nbm_1_10_423, %rtp4_nbb_0_11_385, %rtp4_gt_1_11_426
+  %rtp4_nbi_1_11_428 = v_cndmask_b32 %rtp4_nbi_1_10_424, %rtp4_ic_11_245, %rtp4_gt_1_11_426
+  %rtp4_nbw_1_11_429 = v_cndmask_b32 %rtp4_nbw_1_10_425, %rtp4_sg_11_259, %rtp4_gt_1_11_426
+  %rtp4_om_1_353_430 = v_mov_b32_dpp16 %rtp4_nbm_1_11_427 {dpp_ctrl = 353}
+  %rtp4_oi_1_353_431 = v_mov_b32_dpp16 %rtp4_nbi_1_11_428 {dpp_ctrl = 353}
+  %rtp4_ow_1_353_432 = v_mov_b32_dpp16 %rtp4_nbw_1_11_429 {dpp_ctrl = 353}
+  %rtp4_wg_1_353_433 = v_cmp_gt_f32 %rtp4_om_1_353_430, %rtp4_nbm_1_11_427
+  %rtp4_we_1_353_434 = v_cmp_eq_f32 %rtp4_om_1_353_430, %rtp4_nbm_1_11_427
+  %rtp4_wl_1_353_435 = v_cmp_lt_i32 %rtp4_oi_1_353_431, %rtp4_nbi_1_11_428
+  %rtp4_wtl_1_353_436 = s_and_b64 %rtp4_we_1_353_434, %rtp4_wl_1_353_435
+  %rtp4_wtk_1_353_437 = s_or_b64 %rtp4_wg_1_353_433, %rtp4_wtl_1_353_436
+  %rtp4_wbm_1_353_438 = v_cndmask_b32 %rtp4_nbm_1_11_427, %rtp4_om_1_353_430, %rtp4_wtk_1_353_437
+  %rtp4_wbi_1_353_439 = v_cndmask_b32 %rtp4_nbi_1_11_428, %rtp4_oi_1_353_431, %rtp4_wtk_1_353_437
+  %rtp4_wbw_1_353_440 = v_cndmask_b32 %rtp4_nbw_1_11_429, %rtp4_ow_1_353_432, %rtp4_wtk_1_353_437
+  %rtp4_om_1_354_441 = v_mov_b32_dpp16 %rtp4_wbm_1_353_438 {dpp_ctrl = 354}
+  %rtp4_oi_1_354_442 = v_mov_b32_dpp16 %rtp4_wbi_1_353_439 {dpp_ctrl = 354}
+  %rtp4_ow_1_354_443 = v_mov_b32_dpp16 %rtp4_wbw_1_353_440 {dpp_ctrl = 354}
+  %rtp4_wg_1_354_444 = v_cmp_gt_f32 %rtp4_om_1_354_441, %rtp4_wbm_1_353_438
+  %rtp4_we_1_354_445 = v_cmp_eq_f32 %rtp4_om_1_354_441, %rtp4_wbm_1_353_438
+  %rtp4_wl_1_354_446 = v_cmp_lt_i32 %rtp4_oi_1_354_442, %rtp4_wbi_1_353_439
+  %rtp4_wtl_1_354_447 = s_and_b64 %rtp4_we_1_354_445, %rtp4_wl_1_354_446
+  %rtp4_wtk_1_354_448 = s_or_b64 %rtp4_wg_1_354_444, %rtp4_wtl_1_354_447
+  %rtp4_wbm_1_354_449 = v_cndmask_b32 %rtp4_wbm_1_353_438, %rtp4_om_1_354_441, %rtp4_wtk_1_354_448
+  %rtp4_wbi_1_354_450 = v_cndmask_b32 %rtp4_wbi_1_353_439, %rtp4_oi_1_354_442, %rtp4_wtk_1_354_448
+  %rtp4_wbw_1_354_451 = v_cndmask_b32 %rtp4_wbw_1_353_440, %rtp4_ow_1_354_443, %rtp4_wtk_1_354_448
+  %rtp4_om_1_356_452 = v_mov_b32_dpp16 %rtp4_wbm_1_354_449 {dpp_ctrl = 356}
+  %rtp4_oi_1_356_453 = v_mov_b32_dpp16 %rtp4_wbi_1_354_450 {dpp_ctrl = 356}
+  %rtp4_ow_1_356_454 = v_mov_b32_dpp16 %rtp4_wbw_1_354_451 {dpp_ctrl = 356}
+  %rtp4_wg_1_356_455 = v_cmp_gt_f32 %rtp4_om_1_356_452, %rtp4_wbm_1_354_449
+  %rtp4_we_1_356_456 = v_cmp_eq_f32 %rtp4_om_1_356_452, %rtp4_wbm_1_354_449
+  %rtp4_wl_1_356_457 = v_cmp_lt_i32 %rtp4_oi_1_356_453, %rtp4_wbi_1_354_450
+  %rtp4_wtl_1_356_458 = s_and_b64 %rtp4_we_1_356_456, %rtp4_wl_1_356_457
+  %rtp4_wtk_1_356_459 = s_or_b64 %rtp4_wg_1_356_455, %rtp4_wtl_1_356_458
+  %rtp4_wbm_1_356_460 = v_cndmask_b32 %rtp4_wbm_1_354_449, %rtp4_om_1_356_452, %rtp4_wtk_1_356_459
+  %rtp4_wbi_1_356_461 = v_cndmask_b32 %rtp4_wbi_1_354_450, %rtp4_oi_1_356_453, %rtp4_wtk_1_356_459
+  %rtp4_wbw_1_356_462 = v_cndmask_b32 %rtp4_wbw_1_354_451, %rtp4_ow_1_356_454, %rtp4_wtk_1_356_459
+  %rtp4_om_1_360_463 = v_mov_b32_dpp16 %rtp4_wbm_1_356_460 {dpp_ctrl = 360}
+  %rtp4_oi_1_360_464 = v_mov_b32_dpp16 %rtp4_wbi_1_356_461 {dpp_ctrl = 360}
+  %rtp4_ow_1_360_465 = v_mov_b32_dpp16 %rtp4_wbw_1_356_462 {dpp_ctrl = 360}
+  %rtp4_wg_1_360_466 = v_cmp_gt_f32 %rtp4_om_1_360_463, %rtp4_wbm_1_356_460
+  %rtp4_we_1_360_467 = v_cmp_eq_f32 %rtp4_om_1_360_463, %rtp4_wbm_1_356_460
+  %rtp4_wl_1_360_468 = v_cmp_lt_i32 %rtp4_oi_1_360_464, %rtp4_wbi_1_356_461
+  %rtp4_wtl_1_360_469 = s_and_b64 %rtp4_we_1_360_467, %rtp4_wl_1_360_468
+  %rtp4_wtk_1_360_470 = s_or_b64 %rtp4_wg_1_360_466, %rtp4_wtl_1_360_469
+  %rtp4_wbm_1_360_471 = v_cndmask_b32 %rtp4_wbm_1_356_460, %rtp4_om_1_360_463, %rtp4_wtk_1_360_470
+  %rtp4_wbi_1_360_472 = v_cndmask_b32 %rtp4_wbi_1_356_461, %rtp4_oi_1_360_464, %rtp4_wtk_1_360_470
+  %rtp4_wbw_1_360_473 = v_cndmask_b32 %rtp4_wbw_1_356_462, %rtp4_ow_1_360_465, %rtp4_wtk_1_360_470
+  %rtp4_pxm_1_474 = v_permlanex16_b32_src12_inline %rtp4_wbm_1_360_471, 0, 0
+  %rtp4_pxi_1_475 = v_permlanex16_b32_src12_inline %rtp4_wbi_1_360_472, 0, 0
+  %rtp4_pxw_1_476 = v_permlanex16_b32_src12_inline %rtp4_wbw_1_360_473, 0, 0
+  %rtp4_pg_1_477 = v_cmp_gt_f32 %rtp4_pxm_1_474, %rtp4_wbm_1_360_471
+  %rtp4_pe_1_478 = v_cmp_eq_f32 %rtp4_pxm_1_474, %rtp4_wbm_1_360_471
+  %rtp4_pl_1_479 = v_cmp_lt_i32 %rtp4_pxi_1_475, %rtp4_wbi_1_360_472
+  %rtp4_ptl_1_480 = s_and_b64 %rtp4_pe_1_478, %rtp4_pl_1_479
+  %rtp4_ptk_1_481 = s_or_b64 %rtp4_pg_1_477, %rtp4_ptl_1_480
+  %rtp4_wi_1_482 = v_cndmask_b32 %rtp4_wbi_1_360_472, %rtp4_pxi_1_475, %rtp4_ptk_1_481
+  %rtp4_ww_1_483 = v_cndmask_b32 %rtp4_wbw_1_360_473, %rtp4_pxw_1_476, %rtp4_ptk_1_481
+  %rtp4_nws_1_484 = v_add_f32 %rtp4_nws_0_361, %rtp4_ww_1_483
+  %rtp4_isw_1_0_485 = v_cmp_eq_i32 %rtp4_ic_0_58, %rtp4_wi_1_482
+  %rtp4_nbb_1_0_486 = v_cndmask_b32 %rtp4_nbb_0_0_363, %rtp4_ninf_56, %rtp4_isw_1_0_485
+  %rtp4_isw_1_1_487 = v_cmp_eq_i32 %rtp4_ic_1_75, %rtp4_wi_1_482
+  %rtp4_nbb_1_1_488 = v_cndmask_b32 %rtp4_nbb_0_1_365, %rtp4_ninf_56, %rtp4_isw_1_1_487
+  %rtp4_isw_1_2_489 = v_cmp_eq_i32 %rtp4_ic_2_92, %rtp4_wi_1_482
+  %rtp4_nbb_1_2_490 = v_cndmask_b32 %rtp4_nbb_0_2_367, %rtp4_ninf_56, %rtp4_isw_1_2_489
+  %rtp4_isw_1_3_491 = v_cmp_eq_i32 %rtp4_ic_3_109, %rtp4_wi_1_482
+  %rtp4_nbb_1_3_492 = v_cndmask_b32 %rtp4_nbb_0_3_369, %rtp4_ninf_56, %rtp4_isw_1_3_491
+  %rtp4_isw_1_4_493 = v_cmp_eq_i32 %rtp4_ic_4_126, %rtp4_wi_1_482
+  %rtp4_nbb_1_4_494 = v_cndmask_b32 %rtp4_nbb_0_4_371, %rtp4_ninf_56, %rtp4_isw_1_4_493
+  %rtp4_isw_1_5_495 = v_cmp_eq_i32 %rtp4_ic_5_143, %rtp4_wi_1_482
+  %rtp4_nbb_1_5_496 = v_cndmask_b32 %rtp4_nbb_0_5_373, %rtp4_ninf_56, %rtp4_isw_1_5_495
+  %rtp4_isw_1_6_497 = v_cmp_eq_i32 %rtp4_ic_6_160, %rtp4_wi_1_482
+  %rtp4_nbb_1_6_498 = v_cndmask_b32 %rtp4_nbb_0_6_375, %rtp4_ninf_56, %rtp4_isw_1_6_497
+  %rtp4_isw_1_7_499 = v_cmp_eq_i32 %rtp4_ic_7_177, %rtp4_wi_1_482
+  %rtp4_nbb_1_7_500 = v_cndmask_b32 %rtp4_nbb_0_7_377, %rtp4_ninf_56, %rtp4_isw_1_7_499
+  %rtp4_isw_1_8_501 = v_cmp_eq_i32 %rtp4_ic_8_194, %rtp4_wi_1_482
+  %rtp4_nbb_1_8_502 = v_cndmask_b32 %rtp4_nbb_0_8_379, %rtp4_ninf_56, %rtp4_isw_1_8_501
+  %rtp4_isw_1_9_503 = v_cmp_eq_i32 %rtp4_ic_9_211, %rtp4_wi_1_482
+  %rtp4_nbb_1_9_504 = v_cndmask_b32 %rtp4_nbb_0_9_381, %rtp4_ninf_56, %rtp4_isw_1_9_503
+  %rtp4_isw_1_10_505 = v_cmp_eq_i32 %rtp4_ic_10_228, %rtp4_wi_1_482
+  %rtp4_nbb_1_10_506 = v_cndmask_b32 %rtp4_nbb_0_10_383, %rtp4_ninf_56, %rtp4_isw_1_10_505
+  %rtp4_isw_1_11_507 = v_cmp_eq_i32 %rtp4_ic_11_245, %rtp4_wi_1_482
+  %rtp4_nbb_1_11_508 = v_cndmask_b32 %rtp4_nbb_0_11_385, %rtp4_ninf_56, %rtp4_isw_1_11_507
+  %rtp4_gt_2_1_509 = v_cmp_gt_f32 %rtp4_nbb_1_1_488, %rtp4_nbb_1_0_486
+  %rtp4_nbm_2_1_510 = v_cndmask_b32 %rtp4_nbb_1_0_486, %rtp4_nbb_1_1_488, %rtp4_gt_2_1_509
+  %rtp4_nbi_2_1_511 = v_cndmask_b32 %rtp4_ic_0_58, %rtp4_ic_1_75, %rtp4_gt_2_1_509
+  %rtp4_nbw_2_1_512 = v_cndmask_b32 %rtp4_sg_0_72, %rtp4_sg_1_89, %rtp4_gt_2_1_509
+  %rtp4_gt_2_2_513 = v_cmp_gt_f32 %rtp4_nbb_1_2_490, %rtp4_nbm_2_1_510
+  %rtp4_nbm_2_2_514 = v_cndmask_b32 %rtp4_nbm_2_1_510, %rtp4_nbb_1_2_490, %rtp4_gt_2_2_513
+  %rtp4_nbi_2_2_515 = v_cndmask_b32 %rtp4_nbi_2_1_511, %rtp4_ic_2_92, %rtp4_gt_2_2_513
+  %rtp4_nbw_2_2_516 = v_cndmask_b32 %rtp4_nbw_2_1_512, %rtp4_sg_2_106, %rtp4_gt_2_2_513
+  %rtp4_gt_2_3_517 = v_cmp_gt_f32 %rtp4_nbb_1_3_492, %rtp4_nbm_2_2_514
+  %rtp4_nbm_2_3_518 = v_cndmask_b32 %rtp4_nbm_2_2_514, %rtp4_nbb_1_3_492, %rtp4_gt_2_3_517
+  %rtp4_nbi_2_3_519 = v_cndmask_b32 %rtp4_nbi_2_2_515, %rtp4_ic_3_109, %rtp4_gt_2_3_517
+  %rtp4_nbw_2_3_520 = v_cndmask_b32 %rtp4_nbw_2_2_516, %rtp4_sg_3_123, %rtp4_gt_2_3_517
+  %rtp4_gt_2_4_521 = v_cmp_gt_f32 %rtp4_nbb_1_4_494, %rtp4_nbm_2_3_518
+  %rtp4_nbm_2_4_522 = v_cndmask_b32 %rtp4_nbm_2_3_518, %rtp4_nbb_1_4_494, %rtp4_gt_2_4_521
+  %rtp4_nbi_2_4_523 = v_cndmask_b32 %rtp4_nbi_2_3_519, %rtp4_ic_4_126, %rtp4_gt_2_4_521
+  %rtp4_nbw_2_4_524 = v_cndmask_b32 %rtp4_nbw_2_3_520, %rtp4_sg_4_140, %rtp4_gt_2_4_521
+  %rtp4_gt_2_5_525 = v_cmp_gt_f32 %rtp4_nbb_1_5_496, %rtp4_nbm_2_4_522
+  %rtp4_nbm_2_5_526 = v_cndmask_b32 %rtp4_nbm_2_4_522, %rtp4_nbb_1_5_496, %rtp4_gt_2_5_525
+  %rtp4_nbi_2_5_527 = v_cndmask_b32 %rtp4_nbi_2_4_523, %rtp4_ic_5_143, %rtp4_gt_2_5_525
+  %rtp4_nbw_2_5_528 = v_cndmask_b32 %rtp4_nbw_2_4_524, %rtp4_sg_5_157, %rtp4_gt_2_5_525
+  %rtp4_gt_2_6_529 = v_cmp_gt_f32 %rtp4_nbb_1_6_498, %rtp4_nbm_2_5_526
+  %rtp4_nbm_2_6_530 = v_cndmask_b32 %rtp4_nbm_2_5_526, %rtp4_nbb_1_6_498, %rtp4_gt_2_6_529
+  %rtp4_nbi_2_6_531 = v_cndmask_b32 %rtp4_nbi_2_5_527, %rtp4_ic_6_160, %rtp4_gt_2_6_529
+  %rtp4_nbw_2_6_532 = v_cndmask_b32 %rtp4_nbw_2_5_528, %rtp4_sg_6_174, %rtp4_gt_2_6_529
+  %rtp4_gt_2_7_533 = v_cmp_gt_f32 %rtp4_nbb_1_7_500, %rtp4_nbm_2_6_530
+  %rtp4_nbm_2_7_534 = v_cndmask_b32 %rtp4_nbm_2_6_530, %rtp4_nbb_1_7_500, %rtp4_gt_2_7_533
+  %rtp4_nbi_2_7_535 = v_cndmask_b32 %rtp4_nbi_2_6_531, %rtp4_ic_7_177, %rtp4_gt_2_7_533
+  %rtp4_nbw_2_7_536 = v_cndmask_b32 %rtp4_nbw_2_6_532, %rtp4_sg_7_191, %rtp4_gt_2_7_533
+  %rtp4_gt_2_8_537 = v_cmp_gt_f32 %rtp4_nbb_1_8_502, %rtp4_nbm_2_7_534
+  %rtp4_nbm_2_8_538 = v_cndmask_b32 %rtp4_nbm_2_7_534, %rtp4_nbb_1_8_502, %rtp4_gt_2_8_537
+  %rtp4_nbi_2_8_539 = v_cndmask_b32 %rtp4_nbi_2_7_535, %rtp4_ic_8_194, %rtp4_gt_2_8_537
+  %rtp4_nbw_2_8_540 = v_cndmask_b32 %rtp4_nbw_2_7_536, %rtp4_sg_8_208, %rtp4_gt_2_8_537
+  %rtp4_gt_2_9_541 = v_cmp_gt_f32 %rtp4_nbb_1_9_504, %rtp4_nbm_2_8_538
+  %rtp4_nbm_2_9_542 = v_cndmask_b32 %rtp4_nbm_2_8_538, %rtp4_nbb_1_9_504, %rtp4_gt_2_9_541
+  %rtp4_nbi_2_9_543 = v_cndmask_b32 %rtp4_nbi_2_8_539, %rtp4_ic_9_211, %rtp4_gt_2_9_541
+  %rtp4_nbw_2_9_544 = v_cndmask_b32 %rtp4_nbw_2_8_540, %rtp4_sg_9_225, %rtp4_gt_2_9_541
+  %rtp4_gt_2_10_545 = v_cmp_gt_f32 %rtp4_nbb_1_10_506, %rtp4_nbm_2_9_542
+  %rtp4_nbm_2_10_546 = v_cndmask_b32 %rtp4_nbm_2_9_542, %rtp4_nbb_1_10_506, %rtp4_gt_2_10_545
+  %rtp4_nbi_2_10_547 = v_cndmask_b32 %rtp4_nbi_2_9_543, %rtp4_ic_10_228, %rtp4_gt_2_10_545
+  %rtp4_nbw_2_10_548 = v_cndmask_b32 %rtp4_nbw_2_9_544, %rtp4_sg_10_242, %rtp4_gt_2_10_545
+  %rtp4_gt_2_11_549 = v_cmp_gt_f32 %rtp4_nbb_1_11_508, %rtp4_nbm_2_10_546
+  %rtp4_nbm_2_11_550 = v_cndmask_b32 %rtp4_nbm_2_10_546, %rtp4_nbb_1_11_508, %rtp4_gt_2_11_549
+  %rtp4_nbi_2_11_551 = v_cndmask_b32 %rtp4_nbi_2_10_547, %rtp4_ic_11_245, %rtp4_gt_2_11_549
+  %rtp4_nbw_2_11_552 = v_cndmask_b32 %rtp4_nbw_2_10_548, %rtp4_sg_11_259, %rtp4_gt_2_11_549
+  %rtp4_om_2_353_553 = v_mov_b32_dpp16 %rtp4_nbm_2_11_550 {dpp_ctrl = 353}
+  %rtp4_oi_2_353_554 = v_mov_b32_dpp16 %rtp4_nbi_2_11_551 {dpp_ctrl = 353}
+  %rtp4_ow_2_353_555 = v_mov_b32_dpp16 %rtp4_nbw_2_11_552 {dpp_ctrl = 353}
+  %rtp4_wg_2_353_556 = v_cmp_gt_f32 %rtp4_om_2_353_553, %rtp4_nbm_2_11_550
+  %rtp4_we_2_353_557 = v_cmp_eq_f32 %rtp4_om_2_353_553, %rtp4_nbm_2_11_550
+  %rtp4_wl_2_353_558 = v_cmp_lt_i32 %rtp4_oi_2_353_554, %rtp4_nbi_2_11_551
+  %rtp4_wtl_2_353_559 = s_and_b64 %rtp4_we_2_353_557, %rtp4_wl_2_353_558
+  %rtp4_wtk_2_353_560 = s_or_b64 %rtp4_wg_2_353_556, %rtp4_wtl_2_353_559
+  %rtp4_wbm_2_353_561 = v_cndmask_b32 %rtp4_nbm_2_11_550, %rtp4_om_2_353_553, %rtp4_wtk_2_353_560
+  %rtp4_wbi_2_353_562 = v_cndmask_b32 %rtp4_nbi_2_11_551, %rtp4_oi_2_353_554, %rtp4_wtk_2_353_560
+  %rtp4_wbw_2_353_563 = v_cndmask_b32 %rtp4_nbw_2_11_552, %rtp4_ow_2_353_555, %rtp4_wtk_2_353_560
+  %rtp4_om_2_354_564 = v_mov_b32_dpp16 %rtp4_wbm_2_353_561 {dpp_ctrl = 354}
+  %rtp4_oi_2_354_565 = v_mov_b32_dpp16 %rtp4_wbi_2_353_562 {dpp_ctrl = 354}
+  %rtp4_ow_2_354_566 = v_mov_b32_dpp16 %rtp4_wbw_2_353_563 {dpp_ctrl = 354}
+  %rtp4_wg_2_354_567 = v_cmp_gt_f32 %rtp4_om_2_354_564, %rtp4_wbm_2_353_561
+  %rtp4_we_2_354_568 = v_cmp_eq_f32 %rtp4_om_2_354_564, %rtp4_wbm_2_353_561
+  %rtp4_wl_2_354_569 = v_cmp_lt_i32 %rtp4_oi_2_354_565, %rtp4_wbi_2_353_562
+  %rtp4_wtl_2_354_570 = s_and_b64 %rtp4_we_2_354_568, %rtp4_wl_2_354_569
+  %rtp4_wtk_2_354_571 = s_or_b64 %rtp4_wg_2_354_567, %rtp4_wtl_2_354_570
+  %rtp4_wbm_2_354_572 = v_cndmask_b32 %rtp4_wbm_2_353_561, %rtp4_om_2_354_564, %rtp4_wtk_2_354_571
+  %rtp4_wbi_2_354_573 = v_cndmask_b32 %rtp4_wbi_2_353_562, %rtp4_oi_2_354_565, %rtp4_wtk_2_354_571
+  %rtp4_wbw_2_354_574 = v_cndmask_b32 %rtp4_wbw_2_353_563, %rtp4_ow_2_354_566, %rtp4_wtk_2_354_571
+  %rtp4_om_2_356_575 = v_mov_b32_dpp16 %rtp4_wbm_2_354_572 {dpp_ctrl = 356}
+  %rtp4_oi_2_356_576 = v_mov_b32_dpp16 %rtp4_wbi_2_354_573 {dpp_ctrl = 356}
+  %rtp4_ow_2_356_577 = v_mov_b32_dpp16 %rtp4_wbw_2_354_574 {dpp_ctrl = 356}
+  %rtp4_wg_2_356_578 = v_cmp_gt_f32 %rtp4_om_2_356_575, %rtp4_wbm_2_354_572
+  %rtp4_we_2_356_579 = v_cmp_eq_f32 %rtp4_om_2_356_575, %rtp4_wbm_2_354_572
+  %rtp4_wl_2_356_580 = v_cmp_lt_i32 %rtp4_oi_2_356_576, %rtp4_wbi_2_354_573
+  %rtp4_wtl_2_356_581 = s_and_b64 %rtp4_we_2_356_579, %rtp4_wl_2_356_580
+  %rtp4_wtk_2_356_582 = s_or_b64 %rtp4_wg_2_356_578, %rtp4_wtl_2_356_581
+  %rtp4_wbm_2_356_583 = v_cndmask_b32 %rtp4_wbm_2_354_572, %rtp4_om_2_356_575, %rtp4_wtk_2_356_582
+  %rtp4_wbi_2_356_584 = v_cndmask_b32 %rtp4_wbi_2_354_573, %rtp4_oi_2_356_576, %rtp4_wtk_2_356_582
+  %rtp4_wbw_2_356_585 = v_cndmask_b32 %rtp4_wbw_2_354_574, %rtp4_ow_2_356_577, %rtp4_wtk_2_356_582
+  %rtp4_om_2_360_586 = v_mov_b32_dpp16 %rtp4_wbm_2_356_583 {dpp_ctrl = 360}
+  %rtp4_oi_2_360_587 = v_mov_b32_dpp16 %rtp4_wbi_2_356_584 {dpp_ctrl = 360}
+  %rtp4_ow_2_360_588 = v_mov_b32_dpp16 %rtp4_wbw_2_356_585 {dpp_ctrl = 360}
+  %rtp4_wg_2_360_589 = v_cmp_gt_f32 %rtp4_om_2_360_586, %rtp4_wbm_2_356_583
+  %rtp4_we_2_360_590 = v_cmp_eq_f32 %rtp4_om_2_360_586, %rtp4_wbm_2_356_583
+  %rtp4_wl_2_360_591 = v_cmp_lt_i32 %rtp4_oi_2_360_587, %rtp4_wbi_2_356_584
+  %rtp4_wtl_2_360_592 = s_and_b64 %rtp4_we_2_360_590, %rtp4_wl_2_360_591
+  %rtp4_wtk_2_360_593 = s_or_b64 %rtp4_wg_2_360_589, %rtp4_wtl_2_360_592
+  %rtp4_wbm_2_360_594 = v_cndmask_b32 %rtp4_wbm_2_356_583, %rtp4_om_2_360_586, %rtp4_wtk_2_360_593
+  %rtp4_wbi_2_360_595 = v_cndmask_b32 %rtp4_wbi_2_356_584, %rtp4_oi_2_360_587, %rtp4_wtk_2_360_593
+  %rtp4_wbw_2_360_596 = v_cndmask_b32 %rtp4_wbw_2_356_585, %rtp4_ow_2_360_588, %rtp4_wtk_2_360_593
+  %rtp4_pxm_2_597 = v_permlanex16_b32_src12_inline %rtp4_wbm_2_360_594, 0, 0
+  %rtp4_pxi_2_598 = v_permlanex16_b32_src12_inline %rtp4_wbi_2_360_595, 0, 0
+  %rtp4_pxw_2_599 = v_permlanex16_b32_src12_inline %rtp4_wbw_2_360_596, 0, 0
+  %rtp4_pg_2_600 = v_cmp_gt_f32 %rtp4_pxm_2_597, %rtp4_wbm_2_360_594
+  %rtp4_pe_2_601 = v_cmp_eq_f32 %rtp4_pxm_2_597, %rtp4_wbm_2_360_594
+  %rtp4_pl_2_602 = v_cmp_lt_i32 %rtp4_pxi_2_598, %rtp4_wbi_2_360_595
+  %rtp4_ptl_2_603 = s_and_b64 %rtp4_pe_2_601, %rtp4_pl_2_602
+  %rtp4_ptk_2_604 = s_or_b64 %rtp4_pg_2_600, %rtp4_ptl_2_603
+  %rtp4_wi_2_605 = v_cndmask_b32 %rtp4_wbi_2_360_595, %rtp4_pxi_2_598, %rtp4_ptk_2_604
+  %rtp4_ww_2_606 = v_cndmask_b32 %rtp4_wbw_2_360_596, %rtp4_pxw_2_599, %rtp4_ptk_2_604
+  %rtp4_nws_2_607 = v_add_f32 %rtp4_nws_1_484, %rtp4_ww_2_606
+  %rtp4_isw_2_0_608 = v_cmp_eq_i32 %rtp4_ic_0_58, %rtp4_wi_2_605
+  %rtp4_nbb_2_0_609 = v_cndmask_b32 %rtp4_nbb_1_0_486, %rtp4_ninf_56, %rtp4_isw_2_0_608
+  %rtp4_isw_2_1_610 = v_cmp_eq_i32 %rtp4_ic_1_75, %rtp4_wi_2_605
+  %rtp4_nbb_2_1_611 = v_cndmask_b32 %rtp4_nbb_1_1_488, %rtp4_ninf_56, %rtp4_isw_2_1_610
+  %rtp4_isw_2_2_612 = v_cmp_eq_i32 %rtp4_ic_2_92, %rtp4_wi_2_605
+  %rtp4_nbb_2_2_613 = v_cndmask_b32 %rtp4_nbb_1_2_490, %rtp4_ninf_56, %rtp4_isw_2_2_612
+  %rtp4_isw_2_3_614 = v_cmp_eq_i32 %rtp4_ic_3_109, %rtp4_wi_2_605
+  %rtp4_nbb_2_3_615 = v_cndmask_b32 %rtp4_nbb_1_3_492, %rtp4_ninf_56, %rtp4_isw_2_3_614
+  %rtp4_isw_2_4_616 = v_cmp_eq_i32 %rtp4_ic_4_126, %rtp4_wi_2_605
+  %rtp4_nbb_2_4_617 = v_cndmask_b32 %rtp4_nbb_1_4_494, %rtp4_ninf_56, %rtp4_isw_2_4_616
+  %rtp4_isw_2_5_618 = v_cmp_eq_i32 %rtp4_ic_5_143, %rtp4_wi_2_605
+  %rtp4_nbb_2_5_619 = v_cndmask_b32 %rtp4_nbb_1_5_496, %rtp4_ninf_56, %rtp4_isw_2_5_618
+  %rtp4_isw_2_6_620 = v_cmp_eq_i32 %rtp4_ic_6_160, %rtp4_wi_2_605
+  %rtp4_nbb_2_6_621 = v_cndmask_b32 %rtp4_nbb_1_6_498, %rtp4_ninf_56, %rtp4_isw_2_6_620
+  %rtp4_isw_2_7_622 = v_cmp_eq_i32 %rtp4_ic_7_177, %rtp4_wi_2_605
+  %rtp4_nbb_2_7_623 = v_cndmask_b32 %rtp4_nbb_1_7_500, %rtp4_ninf_56, %rtp4_isw_2_7_622
+  %rtp4_isw_2_8_624 = v_cmp_eq_i32 %rtp4_ic_8_194, %rtp4_wi_2_605
+  %rtp4_nbb_2_8_625 = v_cndmask_b32 %rtp4_nbb_1_8_502, %rtp4_ninf_56, %rtp4_isw_2_8_624
+  %rtp4_isw_2_9_626 = v_cmp_eq_i32 %rtp4_ic_9_211, %rtp4_wi_2_605
+  %rtp4_nbb_2_9_627 = v_cndmask_b32 %rtp4_nbb_1_9_504, %rtp4_ninf_56, %rtp4_isw_2_9_626
+  %rtp4_isw_2_10_628 = v_cmp_eq_i32 %rtp4_ic_10_228, %rtp4_wi_2_605
+  %rtp4_nbb_2_10_629 = v_cndmask_b32 %rtp4_nbb_1_10_506, %rtp4_ninf_56, %rtp4_isw_2_10_628
+  %rtp4_isw_2_11_630 = v_cmp_eq_i32 %rtp4_ic_11_245, %rtp4_wi_2_605
+  %rtp4_nbb_2_11_631 = v_cndmask_b32 %rtp4_nbb_1_11_508, %rtp4_ninf_56, %rtp4_isw_2_11_630
+  %rtp4_gt_3_1_632 = v_cmp_gt_f32 %rtp4_nbb_2_1_611, %rtp4_nbb_2_0_609
+  %rtp4_nbm_3_1_633 = v_cndmask_b32 %rtp4_nbb_2_0_609, %rtp4_nbb_2_1_611, %rtp4_gt_3_1_632
+  %rtp4_nbi_3_1_634 = v_cndmask_b32 %rtp4_ic_0_58, %rtp4_ic_1_75, %rtp4_gt_3_1_632
+  %rtp4_nbw_3_1_635 = v_cndmask_b32 %rtp4_sg_0_72, %rtp4_sg_1_89, %rtp4_gt_3_1_632
+  %rtp4_gt_3_2_636 = v_cmp_gt_f32 %rtp4_nbb_2_2_613, %rtp4_nbm_3_1_633
+  %rtp4_nbm_3_2_637 = v_cndmask_b32 %rtp4_nbm_3_1_633, %rtp4_nbb_2_2_613, %rtp4_gt_3_2_636
+  %rtp4_nbi_3_2_638 = v_cndmask_b32 %rtp4_nbi_3_1_634, %rtp4_ic_2_92, %rtp4_gt_3_2_636
+  %rtp4_nbw_3_2_639 = v_cndmask_b32 %rtp4_nbw_3_1_635, %rtp4_sg_2_106, %rtp4_gt_3_2_636
+  %rtp4_gt_3_3_640 = v_cmp_gt_f32 %rtp4_nbb_2_3_615, %rtp4_nbm_3_2_637
+  %rtp4_nbm_3_3_641 = v_cndmask_b32 %rtp4_nbm_3_2_637, %rtp4_nbb_2_3_615, %rtp4_gt_3_3_640
+  %rtp4_nbi_3_3_642 = v_cndmask_b32 %rtp4_nbi_3_2_638, %rtp4_ic_3_109, %rtp4_gt_3_3_640
+  %rtp4_nbw_3_3_643 = v_cndmask_b32 %rtp4_nbw_3_2_639, %rtp4_sg_3_123, %rtp4_gt_3_3_640
+  %rtp4_gt_3_4_644 = v_cmp_gt_f32 %rtp4_nbb_2_4_617, %rtp4_nbm_3_3_641
+  %rtp4_nbm_3_4_645 = v_cndmask_b32 %rtp4_nbm_3_3_641, %rtp4_nbb_2_4_617, %rtp4_gt_3_4_644
+  %rtp4_nbi_3_4_646 = v_cndmask_b32 %rtp4_nbi_3_3_642, %rtp4_ic_4_126, %rtp4_gt_3_4_644
+  %rtp4_nbw_3_4_647 = v_cndmask_b32 %rtp4_nbw_3_3_643, %rtp4_sg_4_140, %rtp4_gt_3_4_644
+  %rtp4_gt_3_5_648 = v_cmp_gt_f32 %rtp4_nbb_2_5_619, %rtp4_nbm_3_4_645
+  %rtp4_nbm_3_5_649 = v_cndmask_b32 %rtp4_nbm_3_4_645, %rtp4_nbb_2_5_619, %rtp4_gt_3_5_648
+  %rtp4_nbi_3_5_650 = v_cndmask_b32 %rtp4_nbi_3_4_646, %rtp4_ic_5_143, %rtp4_gt_3_5_648
+  %rtp4_nbw_3_5_651 = v_cndmask_b32 %rtp4_nbw_3_4_647, %rtp4_sg_5_157, %rtp4_gt_3_5_648
+  %rtp4_gt_3_6_652 = v_cmp_gt_f32 %rtp4_nbb_2_6_621, %rtp4_nbm_3_5_649
+  %rtp4_nbm_3_6_653 = v_cndmask_b32 %rtp4_nbm_3_5_649, %rtp4_nbb_2_6_621, %rtp4_gt_3_6_652
+  %rtp4_nbi_3_6_654 = v_cndmask_b32 %rtp4_nbi_3_5_650, %rtp4_ic_6_160, %rtp4_gt_3_6_652
+  %rtp4_nbw_3_6_655 = v_cndmask_b32 %rtp4_nbw_3_5_651, %rtp4_sg_6_174, %rtp4_gt_3_6_652
+  %rtp4_gt_3_7_656 = v_cmp_gt_f32 %rtp4_nbb_2_7_623, %rtp4_nbm_3_6_653
+  %rtp4_nbm_3_7_657 = v_cndmask_b32 %rtp4_nbm_3_6_653, %rtp4_nbb_2_7_623, %rtp4_gt_3_7_656
+  %rtp4_nbi_3_7_658 = v_cndmask_b32 %rtp4_nbi_3_6_654, %rtp4_ic_7_177, %rtp4_gt_3_7_656
+  %rtp4_nbw_3_7_659 = v_cndmask_b32 %rtp4_nbw_3_6_655, %rtp4_sg_7_191, %rtp4_gt_3_7_656
+  %rtp4_gt_3_8_660 = v_cmp_gt_f32 %rtp4_nbb_2_8_625, %rtp4_nbm_3_7_657
+  %rtp4_nbm_3_8_661 = v_cndmask_b32 %rtp4_nbm_3_7_657, %rtp4_nbb_2_8_625, %rtp4_gt_3_8_660
+  %rtp4_nbi_3_8_662 = v_cndmask_b32 %rtp4_nbi_3_7_658, %rtp4_ic_8_194, %rtp4_gt_3_8_660
+  %rtp4_nbw_3_8_663 = v_cndmask_b32 %rtp4_nbw_3_7_659, %rtp4_sg_8_208, %rtp4_gt_3_8_660
+  %rtp4_gt_3_9_664 = v_cmp_gt_f32 %rtp4_nbb_2_9_627, %rtp4_nbm_3_8_661
+  %rtp4_nbm_3_9_665 = v_cndmask_b32 %rtp4_nbm_3_8_661, %rtp4_nbb_2_9_627, %rtp4_gt_3_9_664
+  %rtp4_nbi_3_9_666 = v_cndmask_b32 %rtp4_nbi_3_8_662, %rtp4_ic_9_211, %rtp4_gt_3_9_664
+  %rtp4_nbw_3_9_667 = v_cndmask_b32 %rtp4_nbw_3_8_663, %rtp4_sg_9_225, %rtp4_gt_3_9_664
+  %rtp4_gt_3_10_668 = v_cmp_gt_f32 %rtp4_nbb_2_10_629, %rtp4_nbm_3_9_665
+  %rtp4_nbm_3_10_669 = v_cndmask_b32 %rtp4_nbm_3_9_665, %rtp4_nbb_2_10_629, %rtp4_gt_3_10_668
+  %rtp4_nbi_3_10_670 = v_cndmask_b32 %rtp4_nbi_3_9_666, %rtp4_ic_10_228, %rtp4_gt_3_10_668
+  %rtp4_nbw_3_10_671 = v_cndmask_b32 %rtp4_nbw_3_9_667, %rtp4_sg_10_242, %rtp4_gt_3_10_668
+  %rtp4_gt_3_11_672 = v_cmp_gt_f32 %rtp4_nbb_2_11_631, %rtp4_nbm_3_10_669
+  %rtp4_nbm_3_11_673 = v_cndmask_b32 %rtp4_nbm_3_10_669, %rtp4_nbb_2_11_631, %rtp4_gt_3_11_672
+  %rtp4_nbi_3_11_674 = v_cndmask_b32 %rtp4_nbi_3_10_670, %rtp4_ic_11_245, %rtp4_gt_3_11_672
+  %rtp4_nbw_3_11_675 = v_cndmask_b32 %rtp4_nbw_3_10_671, %rtp4_sg_11_259, %rtp4_gt_3_11_672
+  %rtp4_om_3_353_676 = v_mov_b32_dpp16 %rtp4_nbm_3_11_673 {dpp_ctrl = 353}
+  %rtp4_oi_3_353_677 = v_mov_b32_dpp16 %rtp4_nbi_3_11_674 {dpp_ctrl = 353}
+  %rtp4_ow_3_353_678 = v_mov_b32_dpp16 %rtp4_nbw_3_11_675 {dpp_ctrl = 353}
+  %rtp4_wg_3_353_679 = v_cmp_gt_f32 %rtp4_om_3_353_676, %rtp4_nbm_3_11_673
+  %rtp4_we_3_353_680 = v_cmp_eq_f32 %rtp4_om_3_353_676, %rtp4_nbm_3_11_673
+  %rtp4_wl_3_353_681 = v_cmp_lt_i32 %rtp4_oi_3_353_677, %rtp4_nbi_3_11_674
+  %rtp4_wtl_3_353_682 = s_and_b64 %rtp4_we_3_353_680, %rtp4_wl_3_353_681
+  %rtp4_wtk_3_353_683 = s_or_b64 %rtp4_wg_3_353_679, %rtp4_wtl_3_353_682
+  %rtp4_wbm_3_353_684 = v_cndmask_b32 %rtp4_nbm_3_11_673, %rtp4_om_3_353_676, %rtp4_wtk_3_353_683
+  %rtp4_wbi_3_353_685 = v_cndmask_b32 %rtp4_nbi_3_11_674, %rtp4_oi_3_353_677, %rtp4_wtk_3_353_683
+  %rtp4_wbw_3_353_686 = v_cndmask_b32 %rtp4_nbw_3_11_675, %rtp4_ow_3_353_678, %rtp4_wtk_3_353_683
+  %rtp4_om_3_354_687 = v_mov_b32_dpp16 %rtp4_wbm_3_353_684 {dpp_ctrl = 354}
+  %rtp4_oi_3_354_688 = v_mov_b32_dpp16 %rtp4_wbi_3_353_685 {dpp_ctrl = 354}
+  %rtp4_ow_3_354_689 = v_mov_b32_dpp16 %rtp4_wbw_3_353_686 {dpp_ctrl = 354}
+  %rtp4_wg_3_354_690 = v_cmp_gt_f32 %rtp4_om_3_354_687, %rtp4_wbm_3_353_684
+  %rtp4_we_3_354_691 = v_cmp_eq_f32 %rtp4_om_3_354_687, %rtp4_wbm_3_353_684
+  %rtp4_wl_3_354_692 = v_cmp_lt_i32 %rtp4_oi_3_354_688, %rtp4_wbi_3_353_685
+  %rtp4_wtl_3_354_693 = s_and_b64 %rtp4_we_3_354_691, %rtp4_wl_3_354_692
+  %rtp4_wtk_3_354_694 = s_or_b64 %rtp4_wg_3_354_690, %rtp4_wtl_3_354_693
+  %rtp4_wbm_3_354_695 = v_cndmask_b32 %rtp4_wbm_3_353_684, %rtp4_om_3_354_687, %rtp4_wtk_3_354_694
+  %rtp4_wbi_3_354_696 = v_cndmask_b32 %rtp4_wbi_3_353_685, %rtp4_oi_3_354_688, %rtp4_wtk_3_354_694
+  %rtp4_wbw_3_354_697 = v_cndmask_b32 %rtp4_wbw_3_353_686, %rtp4_ow_3_354_689, %rtp4_wtk_3_354_694
+  %rtp4_om_3_356_698 = v_mov_b32_dpp16 %rtp4_wbm_3_354_695 {dpp_ctrl = 356}
+  %rtp4_oi_3_356_699 = v_mov_b32_dpp16 %rtp4_wbi_3_354_696 {dpp_ctrl = 356}
+  %rtp4_ow_3_356_700 = v_mov_b32_dpp16 %rtp4_wbw_3_354_697 {dpp_ctrl = 356}
+  %rtp4_wg_3_356_701 = v_cmp_gt_f32 %rtp4_om_3_356_698, %rtp4_wbm_3_354_695
+  %rtp4_we_3_356_702 = v_cmp_eq_f32 %rtp4_om_3_356_698, %rtp4_wbm_3_354_695
+  %rtp4_wl_3_356_703 = v_cmp_lt_i32 %rtp4_oi_3_356_699, %rtp4_wbi_3_354_696
+  %rtp4_wtl_3_356_704 = s_and_b64 %rtp4_we_3_356_702, %rtp4_wl_3_356_703
+  %rtp4_wtk_3_356_705 = s_or_b64 %rtp4_wg_3_356_701, %rtp4_wtl_3_356_704
+  %rtp4_wbm_3_356_706 = v_cndmask_b32 %rtp4_wbm_3_354_695, %rtp4_om_3_356_698, %rtp4_wtk_3_356_705
+  %rtp4_wbi_3_356_707 = v_cndmask_b32 %rtp4_wbi_3_354_696, %rtp4_oi_3_356_699, %rtp4_wtk_3_356_705
+  %rtp4_wbw_3_356_708 = v_cndmask_b32 %rtp4_wbw_3_354_697, %rtp4_ow_3_356_700, %rtp4_wtk_3_356_705
+  %rtp4_om_3_360_709 = v_mov_b32_dpp16 %rtp4_wbm_3_356_706 {dpp_ctrl = 360}
+  %rtp4_oi_3_360_710 = v_mov_b32_dpp16 %rtp4_wbi_3_356_707 {dpp_ctrl = 360}
+  %rtp4_ow_3_360_711 = v_mov_b32_dpp16 %rtp4_wbw_3_356_708 {dpp_ctrl = 360}
+  %rtp4_wg_3_360_712 = v_cmp_gt_f32 %rtp4_om_3_360_709, %rtp4_wbm_3_356_706
+  %rtp4_we_3_360_713 = v_cmp_eq_f32 %rtp4_om_3_360_709, %rtp4_wbm_3_356_706
+  %rtp4_wl_3_360_714 = v_cmp_lt_i32 %rtp4_oi_3_360_710, %rtp4_wbi_3_356_707
+  %rtp4_wtl_3_360_715 = s_and_b64 %rtp4_we_3_360_713, %rtp4_wl_3_360_714
+  %rtp4_wtk_3_360_716 = s_or_b64 %rtp4_wg_3_360_712, %rtp4_wtl_3_360_715
+  %rtp4_wbm_3_360_717 = v_cndmask_b32 %rtp4_wbm_3_356_706, %rtp4_om_3_360_709, %rtp4_wtk_3_360_716
+  %rtp4_wbi_3_360_718 = v_cndmask_b32 %rtp4_wbi_3_356_707, %rtp4_oi_3_360_710, %rtp4_wtk_3_360_716
+  %rtp4_wbw_3_360_719 = v_cndmask_b32 %rtp4_wbw_3_356_708, %rtp4_ow_3_360_711, %rtp4_wtk_3_360_716
+  %rtp4_pxm_3_720 = v_permlanex16_b32_src12_inline %rtp4_wbm_3_360_717, 0, 0
+  %rtp4_pxi_3_721 = v_permlanex16_b32_src12_inline %rtp4_wbi_3_360_718, 0, 0
+  %rtp4_pxw_3_722 = v_permlanex16_b32_src12_inline %rtp4_wbw_3_360_719, 0, 0
+  %rtp4_pg_3_723 = v_cmp_gt_f32 %rtp4_pxm_3_720, %rtp4_wbm_3_360_717
+  %rtp4_pe_3_724 = v_cmp_eq_f32 %rtp4_pxm_3_720, %rtp4_wbm_3_360_717
+  %rtp4_pl_3_725 = v_cmp_lt_i32 %rtp4_pxi_3_721, %rtp4_wbi_3_360_718
+  %rtp4_ptl_3_726 = s_and_b64 %rtp4_pe_3_724, %rtp4_pl_3_725
+  %rtp4_ptk_3_727 = s_or_b64 %rtp4_pg_3_723, %rtp4_ptl_3_726
+  %rtp4_wi_3_728 = v_cndmask_b32 %rtp4_wbi_3_360_718, %rtp4_pxi_3_721, %rtp4_ptk_3_727
+  %rtp4_ww_3_729 = v_cndmask_b32 %rtp4_wbw_3_360_719, %rtp4_pxw_3_722, %rtp4_ptk_3_727
+  %rtp4_nws_3_730 = v_add_f32 %rtp4_nws_2_607, %rtp4_ww_3_729
+  %rtp4_isw_3_0_731 = v_cmp_eq_i32 %rtp4_ic_0_58, %rtp4_wi_3_728
+  %rtp4_nbb_3_0_732 = v_cndmask_b32 %rtp4_nbb_2_0_609, %rtp4_ninf_56, %rtp4_isw_3_0_731
+  %rtp4_isw_3_1_733 = v_cmp_eq_i32 %rtp4_ic_1_75, %rtp4_wi_3_728
+  %rtp4_nbb_3_1_734 = v_cndmask_b32 %rtp4_nbb_2_1_611, %rtp4_ninf_56, %rtp4_isw_3_1_733
+  %rtp4_isw_3_2_735 = v_cmp_eq_i32 %rtp4_ic_2_92, %rtp4_wi_3_728
+  %rtp4_nbb_3_2_736 = v_cndmask_b32 %rtp4_nbb_2_2_613, %rtp4_ninf_56, %rtp4_isw_3_2_735
+  %rtp4_isw_3_3_737 = v_cmp_eq_i32 %rtp4_ic_3_109, %rtp4_wi_3_728
+  %rtp4_nbb_3_3_738 = v_cndmask_b32 %rtp4_nbb_2_3_615, %rtp4_ninf_56, %rtp4_isw_3_3_737
+  %rtp4_isw_3_4_739 = v_cmp_eq_i32 %rtp4_ic_4_126, %rtp4_wi_3_728
+  %rtp4_nbb_3_4_740 = v_cndmask_b32 %rtp4_nbb_2_4_617, %rtp4_ninf_56, %rtp4_isw_3_4_739
+  %rtp4_isw_3_5_741 = v_cmp_eq_i32 %rtp4_ic_5_143, %rtp4_wi_3_728
+  %rtp4_nbb_3_5_742 = v_cndmask_b32 %rtp4_nbb_2_5_619, %rtp4_ninf_56, %rtp4_isw_3_5_741
+  %rtp4_isw_3_6_743 = v_cmp_eq_i32 %rtp4_ic_6_160, %rtp4_wi_3_728
+  %rtp4_nbb_3_6_744 = v_cndmask_b32 %rtp4_nbb_2_6_621, %rtp4_ninf_56, %rtp4_isw_3_6_743
+  %rtp4_isw_3_7_745 = v_cmp_eq_i32 %rtp4_ic_7_177, %rtp4_wi_3_728
+  %rtp4_nbb_3_7_746 = v_cndmask_b32 %rtp4_nbb_2_7_623, %rtp4_ninf_56, %rtp4_isw_3_7_745
+  %rtp4_isw_3_8_747 = v_cmp_eq_i32 %rtp4_ic_8_194, %rtp4_wi_3_728
+  %rtp4_nbb_3_8_748 = v_cndmask_b32 %rtp4_nbb_2_8_625, %rtp4_ninf_56, %rtp4_isw_3_8_747
+  %rtp4_isw_3_9_749 = v_cmp_eq_i32 %rtp4_ic_9_211, %rtp4_wi_3_728
+  %rtp4_nbb_3_9_750 = v_cndmask_b32 %rtp4_nbb_2_9_627, %rtp4_ninf_56, %rtp4_isw_3_9_749
+  %rtp4_isw_3_10_751 = v_cmp_eq_i32 %rtp4_ic_10_228, %rtp4_wi_3_728
+  %rtp4_nbb_3_10_752 = v_cndmask_b32 %rtp4_nbb_2_10_629, %rtp4_ninf_56, %rtp4_isw_3_10_751
+  %rtp4_isw_3_11_753 = v_cmp_eq_i32 %rtp4_ic_11_245, %rtp4_wi_3_728
+  %rtp4_nbb_3_11_754 = v_cndmask_b32 %rtp4_nbb_2_11_631, %rtp4_ninf_56, %rtp4_isw_3_11_753
+  %rtp4_gt_4_1_755 = v_cmp_gt_f32 %rtp4_nbb_3_1_734, %rtp4_nbb_3_0_732
+  %rtp4_nbm_4_1_756 = v_cndmask_b32 %rtp4_nbb_3_0_732, %rtp4_nbb_3_1_734, %rtp4_gt_4_1_755
+  %rtp4_nbi_4_1_757 = v_cndmask_b32 %rtp4_ic_0_58, %rtp4_ic_1_75, %rtp4_gt_4_1_755
+  %rtp4_nbw_4_1_758 = v_cndmask_b32 %rtp4_sg_0_72, %rtp4_sg_1_89, %rtp4_gt_4_1_755
+  %rtp4_gt_4_2_759 = v_cmp_gt_f32 %rtp4_nbb_3_2_736, %rtp4_nbm_4_1_756
+  %rtp4_nbm_4_2_760 = v_cndmask_b32 %rtp4_nbm_4_1_756, %rtp4_nbb_3_2_736, %rtp4_gt_4_2_759
+  %rtp4_nbi_4_2_761 = v_cndmask_b32 %rtp4_nbi_4_1_757, %rtp4_ic_2_92, %rtp4_gt_4_2_759
+  %rtp4_nbw_4_2_762 = v_cndmask_b32 %rtp4_nbw_4_1_758, %rtp4_sg_2_106, %rtp4_gt_4_2_759
+  %rtp4_gt_4_3_763 = v_cmp_gt_f32 %rtp4_nbb_3_3_738, %rtp4_nbm_4_2_760
+  %rtp4_nbm_4_3_764 = v_cndmask_b32 %rtp4_nbm_4_2_760, %rtp4_nbb_3_3_738, %rtp4_gt_4_3_763
+  %rtp4_nbi_4_3_765 = v_cndmask_b32 %rtp4_nbi_4_2_761, %rtp4_ic_3_109, %rtp4_gt_4_3_763
+  %rtp4_nbw_4_3_766 = v_cndmask_b32 %rtp4_nbw_4_2_762, %rtp4_sg_3_123, %rtp4_gt_4_3_763
+  %rtp4_gt_4_4_767 = v_cmp_gt_f32 %rtp4_nbb_3_4_740, %rtp4_nbm_4_3_764
+  %rtp4_nbm_4_4_768 = v_cndmask_b32 %rtp4_nbm_4_3_764, %rtp4_nbb_3_4_740, %rtp4_gt_4_4_767
+  %rtp4_nbi_4_4_769 = v_cndmask_b32 %rtp4_nbi_4_3_765, %rtp4_ic_4_126, %rtp4_gt_4_4_767
+  %rtp4_nbw_4_4_770 = v_cndmask_b32 %rtp4_nbw_4_3_766, %rtp4_sg_4_140, %rtp4_gt_4_4_767
+  %rtp4_gt_4_5_771 = v_cmp_gt_f32 %rtp4_nbb_3_5_742, %rtp4_nbm_4_4_768
+  %rtp4_nbm_4_5_772 = v_cndmask_b32 %rtp4_nbm_4_4_768, %rtp4_nbb_3_5_742, %rtp4_gt_4_5_771
+  %rtp4_nbi_4_5_773 = v_cndmask_b32 %rtp4_nbi_4_4_769, %rtp4_ic_5_143, %rtp4_gt_4_5_771
+  %rtp4_nbw_4_5_774 = v_cndmask_b32 %rtp4_nbw_4_4_770, %rtp4_sg_5_157, %rtp4_gt_4_5_771
+  %rtp4_gt_4_6_775 = v_cmp_gt_f32 %rtp4_nbb_3_6_744, %rtp4_nbm_4_5_772
+  %rtp4_nbm_4_6_776 = v_cndmask_b32 %rtp4_nbm_4_5_772, %rtp4_nbb_3_6_744, %rtp4_gt_4_6_775
+  %rtp4_nbi_4_6_777 = v_cndmask_b32 %rtp4_nbi_4_5_773, %rtp4_ic_6_160, %rtp4_gt_4_6_775
+  %rtp4_nbw_4_6_778 = v_cndmask_b32 %rtp4_nbw_4_5_774, %rtp4_sg_6_174, %rtp4_gt_4_6_775
+  %rtp4_gt_4_7_779 = v_cmp_gt_f32 %rtp4_nbb_3_7_746, %rtp4_nbm_4_6_776
+  %rtp4_nbm_4_7_780 = v_cndmask_b32 %rtp4_nbm_4_6_776, %rtp4_nbb_3_7_746, %rtp4_gt_4_7_779
+  %rtp4_nbi_4_7_781 = v_cndmask_b32 %rtp4_nbi_4_6_777, %rtp4_ic_7_177, %rtp4_gt_4_7_779
+  %rtp4_nbw_4_7_782 = v_cndmask_b32 %rtp4_nbw_4_6_778, %rtp4_sg_7_191, %rtp4_gt_4_7_779
+  %rtp4_gt_4_8_783 = v_cmp_gt_f32 %rtp4_nbb_3_8_748, %rtp4_nbm_4_7_780
+  %rtp4_nbm_4_8_784 = v_cndmask_b32 %rtp4_nbm_4_7_780, %rtp4_nbb_3_8_748, %rtp4_gt_4_8_783
+  %rtp4_nbi_4_8_785 = v_cndmask_b32 %rtp4_nbi_4_7_781, %rtp4_ic_8_194, %rtp4_gt_4_8_783
+  %rtp4_nbw_4_8_786 = v_cndmask_b32 %rtp4_nbw_4_7_782, %rtp4_sg_8_208, %rtp4_gt_4_8_783
+  %rtp4_gt_4_9_787 = v_cmp_gt_f32 %rtp4_nbb_3_9_750, %rtp4_nbm_4_8_784
+  %rtp4_nbm_4_9_788 = v_cndmask_b32 %rtp4_nbm_4_8_784, %rtp4_nbb_3_9_750, %rtp4_gt_4_9_787
+  %rtp4_nbi_4_9_789 = v_cndmask_b32 %rtp4_nbi_4_8_785, %rtp4_ic_9_211, %rtp4_gt_4_9_787
+  %rtp4_nbw_4_9_790 = v_cndmask_b32 %rtp4_nbw_4_8_786, %rtp4_sg_9_225, %rtp4_gt_4_9_787
+  %rtp4_gt_4_10_791 = v_cmp_gt_f32 %rtp4_nbb_3_10_752, %rtp4_nbm_4_9_788
+  %rtp4_nbm_4_10_792 = v_cndmask_b32 %rtp4_nbm_4_9_788, %rtp4_nbb_3_10_752, %rtp4_gt_4_10_791
+  %rtp4_nbi_4_10_793 = v_cndmask_b32 %rtp4_nbi_4_9_789, %rtp4_ic_10_228, %rtp4_gt_4_10_791
+  %rtp4_nbw_4_10_794 = v_cndmask_b32 %rtp4_nbw_4_9_790, %rtp4_sg_10_242, %rtp4_gt_4_10_791
+  %rtp4_gt_4_11_795 = v_cmp_gt_f32 %rtp4_nbb_3_11_754, %rtp4_nbm_4_10_792
+  %rtp4_nbm_4_11_796 = v_cndmask_b32 %rtp4_nbm_4_10_792, %rtp4_nbb_3_11_754, %rtp4_gt_4_11_795
+  %rtp4_nbi_4_11_797 = v_cndmask_b32 %rtp4_nbi_4_10_793, %rtp4_ic_11_245, %rtp4_gt_4_11_795
+  %rtp4_nbw_4_11_798 = v_cndmask_b32 %rtp4_nbw_4_10_794, %rtp4_sg_11_259, %rtp4_gt_4_11_795
+  %rtp4_om_4_353_799 = v_mov_b32_dpp16 %rtp4_nbm_4_11_796 {dpp_ctrl = 353}
+  %rtp4_oi_4_353_800 = v_mov_b32_dpp16 %rtp4_nbi_4_11_797 {dpp_ctrl = 353}
+  %rtp4_ow_4_353_801 = v_mov_b32_dpp16 %rtp4_nbw_4_11_798 {dpp_ctrl = 353}
+  %rtp4_wg_4_353_802 = v_cmp_gt_f32 %rtp4_om_4_353_799, %rtp4_nbm_4_11_796
+  %rtp4_we_4_353_803 = v_cmp_eq_f32 %rtp4_om_4_353_799, %rtp4_nbm_4_11_796
+  %rtp4_wl_4_353_804 = v_cmp_lt_i32 %rtp4_oi_4_353_800, %rtp4_nbi_4_11_797
+  %rtp4_wtl_4_353_805 = s_and_b64 %rtp4_we_4_353_803, %rtp4_wl_4_353_804
+  %rtp4_wtk_4_353_806 = s_or_b64 %rtp4_wg_4_353_802, %rtp4_wtl_4_353_805
+  %rtp4_wbm_4_353_807 = v_cndmask_b32 %rtp4_nbm_4_11_796, %rtp4_om_4_353_799, %rtp4_wtk_4_353_806
+  %rtp4_wbi_4_353_808 = v_cndmask_b32 %rtp4_nbi_4_11_797, %rtp4_oi_4_353_800, %rtp4_wtk_4_353_806
+  %rtp4_wbw_4_353_809 = v_cndmask_b32 %rtp4_nbw_4_11_798, %rtp4_ow_4_353_801, %rtp4_wtk_4_353_806
+  %rtp4_om_4_354_810 = v_mov_b32_dpp16 %rtp4_wbm_4_353_807 {dpp_ctrl = 354}
+  %rtp4_oi_4_354_811 = v_mov_b32_dpp16 %rtp4_wbi_4_353_808 {dpp_ctrl = 354}
+  %rtp4_ow_4_354_812 = v_mov_b32_dpp16 %rtp4_wbw_4_353_809 {dpp_ctrl = 354}
+  %rtp4_wg_4_354_813 = v_cmp_gt_f32 %rtp4_om_4_354_810, %rtp4_wbm_4_353_807
+  %rtp4_we_4_354_814 = v_cmp_eq_f32 %rtp4_om_4_354_810, %rtp4_wbm_4_353_807
+  %rtp4_wl_4_354_815 = v_cmp_lt_i32 %rtp4_oi_4_354_811, %rtp4_wbi_4_353_808
+  %rtp4_wtl_4_354_816 = s_and_b64 %rtp4_we_4_354_814, %rtp4_wl_4_354_815
+  %rtp4_wtk_4_354_817 = s_or_b64 %rtp4_wg_4_354_813, %rtp4_wtl_4_354_816
+  %rtp4_wbm_4_354_818 = v_cndmask_b32 %rtp4_wbm_4_353_807, %rtp4_om_4_354_810, %rtp4_wtk_4_354_817
+  %rtp4_wbi_4_354_819 = v_cndmask_b32 %rtp4_wbi_4_353_808, %rtp4_oi_4_354_811, %rtp4_wtk_4_354_817
+  %rtp4_wbw_4_354_820 = v_cndmask_b32 %rtp4_wbw_4_353_809, %rtp4_ow_4_354_812, %rtp4_wtk_4_354_817
+  %rtp4_om_4_356_821 = v_mov_b32_dpp16 %rtp4_wbm_4_354_818 {dpp_ctrl = 356}
+  %rtp4_oi_4_356_822 = v_mov_b32_dpp16 %rtp4_wbi_4_354_819 {dpp_ctrl = 356}
+  %rtp4_ow_4_356_823 = v_mov_b32_dpp16 %rtp4_wbw_4_354_820 {dpp_ctrl = 356}
+  %rtp4_wg_4_356_824 = v_cmp_gt_f32 %rtp4_om_4_356_821, %rtp4_wbm_4_354_818
+  %rtp4_we_4_356_825 = v_cmp_eq_f32 %rtp4_om_4_356_821, %rtp4_wbm_4_354_818
+  %rtp4_wl_4_356_826 = v_cmp_lt_i32 %rtp4_oi_4_356_822, %rtp4_wbi_4_354_819
+  %rtp4_wtl_4_356_827 = s_and_b64 %rtp4_we_4_356_825, %rtp4_wl_4_356_826
+  %rtp4_wtk_4_356_828 = s_or_b64 %rtp4_wg_4_356_824, %rtp4_wtl_4_356_827
+  %rtp4_wbm_4_356_829 = v_cndmask_b32 %rtp4_wbm_4_354_818, %rtp4_om_4_356_821, %rtp4_wtk_4_356_828
+  %rtp4_wbi_4_356_830 = v_cndmask_b32 %rtp4_wbi_4_354_819, %rtp4_oi_4_356_822, %rtp4_wtk_4_356_828
+  %rtp4_wbw_4_356_831 = v_cndmask_b32 %rtp4_wbw_4_354_820, %rtp4_ow_4_356_823, %rtp4_wtk_4_356_828
+  %rtp4_om_4_360_832 = v_mov_b32_dpp16 %rtp4_wbm_4_356_829 {dpp_ctrl = 360}
+  %rtp4_oi_4_360_833 = v_mov_b32_dpp16 %rtp4_wbi_4_356_830 {dpp_ctrl = 360}
+  %rtp4_ow_4_360_834 = v_mov_b32_dpp16 %rtp4_wbw_4_356_831 {dpp_ctrl = 360}
+  %rtp4_wg_4_360_835 = v_cmp_gt_f32 %rtp4_om_4_360_832, %rtp4_wbm_4_356_829
+  %rtp4_we_4_360_836 = v_cmp_eq_f32 %rtp4_om_4_360_832, %rtp4_wbm_4_356_829
+  %rtp4_wl_4_360_837 = v_cmp_lt_i32 %rtp4_oi_4_360_833, %rtp4_wbi_4_356_830
+  %rtp4_wtl_4_360_838 = s_and_b64 %rtp4_we_4_360_836, %rtp4_wl_4_360_837
+  %rtp4_wtk_4_360_839 = s_or_b64 %rtp4_wg_4_360_835, %rtp4_wtl_4_360_838
+  %rtp4_wbm_4_360_840 = v_cndmask_b32 %rtp4_wbm_4_356_829, %rtp4_om_4_360_832, %rtp4_wtk_4_360_839
+  %rtp4_wbi_4_360_841 = v_cndmask_b32 %rtp4_wbi_4_356_830, %rtp4_oi_4_360_833, %rtp4_wtk_4_360_839
+  %rtp4_wbw_4_360_842 = v_cndmask_b32 %rtp4_wbw_4_356_831, %rtp4_ow_4_360_834, %rtp4_wtk_4_360_839
+  %rtp4_pxm_4_843 = v_permlanex16_b32_src12_inline %rtp4_wbm_4_360_840, 0, 0
+  %rtp4_pxi_4_844 = v_permlanex16_b32_src12_inline %rtp4_wbi_4_360_841, 0, 0
+  %rtp4_pxw_4_845 = v_permlanex16_b32_src12_inline %rtp4_wbw_4_360_842, 0, 0
+  %rtp4_pg_4_846 = v_cmp_gt_f32 %rtp4_pxm_4_843, %rtp4_wbm_4_360_840
+  %rtp4_pe_4_847 = v_cmp_eq_f32 %rtp4_pxm_4_843, %rtp4_wbm_4_360_840
+  %rtp4_pl_4_848 = v_cmp_lt_i32 %rtp4_pxi_4_844, %rtp4_wbi_4_360_841
+  %rtp4_ptl_4_849 = s_and_b64 %rtp4_pe_4_847, %rtp4_pl_4_848
+  %rtp4_ptk_4_850 = s_or_b64 %rtp4_pg_4_846, %rtp4_ptl_4_849
+  %rtp4_wi_4_851 = v_cndmask_b32 %rtp4_wbi_4_360_841, %rtp4_pxi_4_844, %rtp4_ptk_4_850
+  %rtp4_ww_4_852 = v_cndmask_b32 %rtp4_wbw_4_360_842, %rtp4_pxw_4_845, %rtp4_ptk_4_850
+  %rtp4_nws_4_853 = v_add_f32 %rtp4_nws_3_730, %rtp4_ww_4_852
+  %rtp4_isw_4_0_854 = v_cmp_eq_i32 %rtp4_ic_0_58, %rtp4_wi_4_851
+  %rtp4_nbb_4_0_855 = v_cndmask_b32 %rtp4_nbb_3_0_732, %rtp4_ninf_56, %rtp4_isw_4_0_854
+  %rtp4_isw_4_1_856 = v_cmp_eq_i32 %rtp4_ic_1_75, %rtp4_wi_4_851
+  %rtp4_nbb_4_1_857 = v_cndmask_b32 %rtp4_nbb_3_1_734, %rtp4_ninf_56, %rtp4_isw_4_1_856
+  %rtp4_isw_4_2_858 = v_cmp_eq_i32 %rtp4_ic_2_92, %rtp4_wi_4_851
+  %rtp4_nbb_4_2_859 = v_cndmask_b32 %rtp4_nbb_3_2_736, %rtp4_ninf_56, %rtp4_isw_4_2_858
+  %rtp4_isw_4_3_860 = v_cmp_eq_i32 %rtp4_ic_3_109, %rtp4_wi_4_851
+  %rtp4_nbb_4_3_861 = v_cndmask_b32 %rtp4_nbb_3_3_738, %rtp4_ninf_56, %rtp4_isw_4_3_860
+  %rtp4_isw_4_4_862 = v_cmp_eq_i32 %rtp4_ic_4_126, %rtp4_wi_4_851
+  %rtp4_nbb_4_4_863 = v_cndmask_b32 %rtp4_nbb_3_4_740, %rtp4_ninf_56, %rtp4_isw_4_4_862
+  %rtp4_isw_4_5_864 = v_cmp_eq_i32 %rtp4_ic_5_143, %rtp4_wi_4_851
+  %rtp4_nbb_4_5_865 = v_cndmask_b32 %rtp4_nbb_3_5_742, %rtp4_ninf_56, %rtp4_isw_4_5_864
+  %rtp4_isw_4_6_866 = v_cmp_eq_i32 %rtp4_ic_6_160, %rtp4_wi_4_851
+  %rtp4_nbb_4_6_867 = v_cndmask_b32 %rtp4_nbb_3_6_744, %rtp4_ninf_56, %rtp4_isw_4_6_866
+  %rtp4_isw_4_7_868 = v_cmp_eq_i32 %rtp4_ic_7_177, %rtp4_wi_4_851
+  %rtp4_nbb_4_7_869 = v_cndmask_b32 %rtp4_nbb_3_7_746, %rtp4_ninf_56, %rtp4_isw_4_7_868
+  %rtp4_isw_4_8_870 = v_cmp_eq_i32 %rtp4_ic_8_194, %rtp4_wi_4_851
+  %rtp4_nbb_4_8_871 = v_cndmask_b32 %rtp4_nbb_3_8_748, %rtp4_ninf_56, %rtp4_isw_4_8_870
+  %rtp4_isw_4_9_872 = v_cmp_eq_i32 %rtp4_ic_9_211, %rtp4_wi_4_851
+  %rtp4_nbb_4_9_873 = v_cndmask_b32 %rtp4_nbb_3_9_750, %rtp4_ninf_56, %rtp4_isw_4_9_872
+  %rtp4_isw_4_10_874 = v_cmp_eq_i32 %rtp4_ic_10_228, %rtp4_wi_4_851
+  %rtp4_nbb_4_10_875 = v_cndmask_b32 %rtp4_nbb_3_10_752, %rtp4_ninf_56, %rtp4_isw_4_10_874
+  %rtp4_isw_4_11_876 = v_cmp_eq_i32 %rtp4_ic_11_245, %rtp4_wi_4_851
+  %rtp4_nbb_4_11_877 = v_cndmask_b32 %rtp4_nbb_3_11_754, %rtp4_ninf_56, %rtp4_isw_4_11_876
+  %rtp4_gt_5_1_878 = v_cmp_gt_f32 %rtp4_nbb_4_1_857, %rtp4_nbb_4_0_855
+  %rtp4_nbm_5_1_879 = v_cndmask_b32 %rtp4_nbb_4_0_855, %rtp4_nbb_4_1_857, %rtp4_gt_5_1_878
+  %rtp4_nbi_5_1_880 = v_cndmask_b32 %rtp4_ic_0_58, %rtp4_ic_1_75, %rtp4_gt_5_1_878
+  %rtp4_nbw_5_1_881 = v_cndmask_b32 %rtp4_sg_0_72, %rtp4_sg_1_89, %rtp4_gt_5_1_878
+  %rtp4_gt_5_2_882 = v_cmp_gt_f32 %rtp4_nbb_4_2_859, %rtp4_nbm_5_1_879
+  %rtp4_nbm_5_2_883 = v_cndmask_b32 %rtp4_nbm_5_1_879, %rtp4_nbb_4_2_859, %rtp4_gt_5_2_882
+  %rtp4_nbi_5_2_884 = v_cndmask_b32 %rtp4_nbi_5_1_880, %rtp4_ic_2_92, %rtp4_gt_5_2_882
+  %rtp4_nbw_5_2_885 = v_cndmask_b32 %rtp4_nbw_5_1_881, %rtp4_sg_2_106, %rtp4_gt_5_2_882
+  %rtp4_gt_5_3_886 = v_cmp_gt_f32 %rtp4_nbb_4_3_861, %rtp4_nbm_5_2_883
+  %rtp4_nbm_5_3_887 = v_cndmask_b32 %rtp4_nbm_5_2_883, %rtp4_nbb_4_3_861, %rtp4_gt_5_3_886
+  %rtp4_nbi_5_3_888 = v_cndmask_b32 %rtp4_nbi_5_2_884, %rtp4_ic_3_109, %rtp4_gt_5_3_886
+  %rtp4_nbw_5_3_889 = v_cndmask_b32 %rtp4_nbw_5_2_885, %rtp4_sg_3_123, %rtp4_gt_5_3_886
+  %rtp4_gt_5_4_890 = v_cmp_gt_f32 %rtp4_nbb_4_4_863, %rtp4_nbm_5_3_887
+  %rtp4_nbm_5_4_891 = v_cndmask_b32 %rtp4_nbm_5_3_887, %rtp4_nbb_4_4_863, %rtp4_gt_5_4_890
+  %rtp4_nbi_5_4_892 = v_cndmask_b32 %rtp4_nbi_5_3_888, %rtp4_ic_4_126, %rtp4_gt_5_4_890
+  %rtp4_nbw_5_4_893 = v_cndmask_b32 %rtp4_nbw_5_3_889, %rtp4_sg_4_140, %rtp4_gt_5_4_890
+  %rtp4_gt_5_5_894 = v_cmp_gt_f32 %rtp4_nbb_4_5_865, %rtp4_nbm_5_4_891
+  %rtp4_nbm_5_5_895 = v_cndmask_b32 %rtp4_nbm_5_4_891, %rtp4_nbb_4_5_865, %rtp4_gt_5_5_894
+  %rtp4_nbi_5_5_896 = v_cndmask_b32 %rtp4_nbi_5_4_892, %rtp4_ic_5_143, %rtp4_gt_5_5_894
+  %rtp4_nbw_5_5_897 = v_cndmask_b32 %rtp4_nbw_5_4_893, %rtp4_sg_5_157, %rtp4_gt_5_5_894
+  %rtp4_gt_5_6_898 = v_cmp_gt_f32 %rtp4_nbb_4_6_867, %rtp4_nbm_5_5_895
+  %rtp4_nbm_5_6_899 = v_cndmask_b32 %rtp4_nbm_5_5_895, %rtp4_nbb_4_6_867, %rtp4_gt_5_6_898
+  %rtp4_nbi_5_6_900 = v_cndmask_b32 %rtp4_nbi_5_5_896, %rtp4_ic_6_160, %rtp4_gt_5_6_898
+  %rtp4_nbw_5_6_901 = v_cndmask_b32 %rtp4_nbw_5_5_897, %rtp4_sg_6_174, %rtp4_gt_5_6_898
+  %rtp4_gt_5_7_902 = v_cmp_gt_f32 %rtp4_nbb_4_7_869, %rtp4_nbm_5_6_899
+  %rtp4_nbm_5_7_903 = v_cndmask_b32 %rtp4_nbm_5_6_899, %rtp4_nbb_4_7_869, %rtp4_gt_5_7_902
+  %rtp4_nbi_5_7_904 = v_cndmask_b32 %rtp4_nbi_5_6_900, %rtp4_ic_7_177, %rtp4_gt_5_7_902
+  %rtp4_nbw_5_7_905 = v_cndmask_b32 %rtp4_nbw_5_6_901, %rtp4_sg_7_191, %rtp4_gt_5_7_902
+  %rtp4_gt_5_8_906 = v_cmp_gt_f32 %rtp4_nbb_4_8_871, %rtp4_nbm_5_7_903
+  %rtp4_nbm_5_8_907 = v_cndmask_b32 %rtp4_nbm_5_7_903, %rtp4_nbb_4_8_871, %rtp4_gt_5_8_906
+  %rtp4_nbi_5_8_908 = v_cndmask_b32 %rtp4_nbi_5_7_904, %rtp4_ic_8_194, %rtp4_gt_5_8_906
+  %rtp4_nbw_5_8_909 = v_cndmask_b32 %rtp4_nbw_5_7_905, %rtp4_sg_8_208, %rtp4_gt_5_8_906
+  %rtp4_gt_5_9_910 = v_cmp_gt_f32 %rtp4_nbb_4_9_873, %rtp4_nbm_5_8_907
+  %rtp4_nbm_5_9_911 = v_cndmask_b32 %rtp4_nbm_5_8_907, %rtp4_nbb_4_9_873, %rtp4_gt_5_9_910
+  %rtp4_nbi_5_9_912 = v_cndmask_b32 %rtp4_nbi_5_8_908, %rtp4_ic_9_211, %rtp4_gt_5_9_910
+  %rtp4_nbw_5_9_913 = v_cndmask_b32 %rtp4_nbw_5_8_909, %rtp4_sg_9_225, %rtp4_gt_5_9_910
+  %rtp4_gt_5_10_914 = v_cmp_gt_f32 %rtp4_nbb_4_10_875, %rtp4_nbm_5_9_911
+  %rtp4_nbm_5_10_915 = v_cndmask_b32 %rtp4_nbm_5_9_911, %rtp4_nbb_4_10_875, %rtp4_gt_5_10_914
+  %rtp4_nbi_5_10_916 = v_cndmask_b32 %rtp4_nbi_5_9_912, %rtp4_ic_10_228, %rtp4_gt_5_10_914
+  %rtp4_nbw_5_10_917 = v_cndmask_b32 %rtp4_nbw_5_9_913, %rtp4_sg_10_242, %rtp4_gt_5_10_914
+  %rtp4_gt_5_11_918 = v_cmp_gt_f32 %rtp4_nbb_4_11_877, %rtp4_nbm_5_10_915
+  %rtp4_nbm_5_11_919 = v_cndmask_b32 %rtp4_nbm_5_10_915, %rtp4_nbb_4_11_877, %rtp4_gt_5_11_918
+  %rtp4_nbi_5_11_920 = v_cndmask_b32 %rtp4_nbi_5_10_916, %rtp4_ic_11_245, %rtp4_gt_5_11_918
+  %rtp4_nbw_5_11_921 = v_cndmask_b32 %rtp4_nbw_5_10_917, %rtp4_sg_11_259, %rtp4_gt_5_11_918
+  %rtp4_om_5_353_922 = v_mov_b32_dpp16 %rtp4_nbm_5_11_919 {dpp_ctrl = 353}
+  %rtp4_oi_5_353_923 = v_mov_b32_dpp16 %rtp4_nbi_5_11_920 {dpp_ctrl = 353}
+  %rtp4_ow_5_353_924 = v_mov_b32_dpp16 %rtp4_nbw_5_11_921 {dpp_ctrl = 353}
+  %rtp4_wg_5_353_925 = v_cmp_gt_f32 %rtp4_om_5_353_922, %rtp4_nbm_5_11_919
+  %rtp4_we_5_353_926 = v_cmp_eq_f32 %rtp4_om_5_353_922, %rtp4_nbm_5_11_919
+  %rtp4_wl_5_353_927 = v_cmp_lt_i32 %rtp4_oi_5_353_923, %rtp4_nbi_5_11_920
+  %rtp4_wtl_5_353_928 = s_and_b64 %rtp4_we_5_353_926, %rtp4_wl_5_353_927
+  %rtp4_wtk_5_353_929 = s_or_b64 %rtp4_wg_5_353_925, %rtp4_wtl_5_353_928
+  %rtp4_wbm_5_353_930 = v_cndmask_b32 %rtp4_nbm_5_11_919, %rtp4_om_5_353_922, %rtp4_wtk_5_353_929
+  %rtp4_wbi_5_353_931 = v_cndmask_b32 %rtp4_nbi_5_11_920, %rtp4_oi_5_353_923, %rtp4_wtk_5_353_929
+  %rtp4_wbw_5_353_932 = v_cndmask_b32 %rtp4_nbw_5_11_921, %rtp4_ow_5_353_924, %rtp4_wtk_5_353_929
+  %rtp4_om_5_354_933 = v_mov_b32_dpp16 %rtp4_wbm_5_353_930 {dpp_ctrl = 354}
+  %rtp4_oi_5_354_934 = v_mov_b32_dpp16 %rtp4_wbi_5_353_931 {dpp_ctrl = 354}
+  %rtp4_ow_5_354_935 = v_mov_b32_dpp16 %rtp4_wbw_5_353_932 {dpp_ctrl = 354}
+  %rtp4_wg_5_354_936 = v_cmp_gt_f32 %rtp4_om_5_354_933, %rtp4_wbm_5_353_930
+  %rtp4_we_5_354_937 = v_cmp_eq_f32 %rtp4_om_5_354_933, %rtp4_wbm_5_353_930
+  %rtp4_wl_5_354_938 = v_cmp_lt_i32 %rtp4_oi_5_354_934, %rtp4_wbi_5_353_931
+  %rtp4_wtl_5_354_939 = s_and_b64 %rtp4_we_5_354_937, %rtp4_wl_5_354_938
+  %rtp4_wtk_5_354_940 = s_or_b64 %rtp4_wg_5_354_936, %rtp4_wtl_5_354_939
+  %rtp4_wbm_5_354_941 = v_cndmask_b32 %rtp4_wbm_5_353_930, %rtp4_om_5_354_933, %rtp4_wtk_5_354_940
+  %rtp4_wbi_5_354_942 = v_cndmask_b32 %rtp4_wbi_5_353_931, %rtp4_oi_5_354_934, %rtp4_wtk_5_354_940
+  %rtp4_wbw_5_354_943 = v_cndmask_b32 %rtp4_wbw_5_353_932, %rtp4_ow_5_354_935, %rtp4_wtk_5_354_940
+  %rtp4_om_5_356_944 = v_mov_b32_dpp16 %rtp4_wbm_5_354_941 {dpp_ctrl = 356}
+  %rtp4_oi_5_356_945 = v_mov_b32_dpp16 %rtp4_wbi_5_354_942 {dpp_ctrl = 356}
+  %rtp4_ow_5_356_946 = v_mov_b32_dpp16 %rtp4_wbw_5_354_943 {dpp_ctrl = 356}
+  %rtp4_wg_5_356_947 = v_cmp_gt_f32 %rtp4_om_5_356_944, %rtp4_wbm_5_354_941
+  %rtp4_we_5_356_948 = v_cmp_eq_f32 %rtp4_om_5_356_944, %rtp4_wbm_5_354_941
+  %rtp4_wl_5_356_949 = v_cmp_lt_i32 %rtp4_oi_5_356_945, %rtp4_wbi_5_354_942
+  %rtp4_wtl_5_356_950 = s_and_b64 %rtp4_we_5_356_948, %rtp4_wl_5_356_949
+  %rtp4_wtk_5_356_951 = s_or_b64 %rtp4_wg_5_356_947, %rtp4_wtl_5_356_950
+  %rtp4_wbm_5_356_952 = v_cndmask_b32 %rtp4_wbm_5_354_941, %rtp4_om_5_356_944, %rtp4_wtk_5_356_951
+  %rtp4_wbi_5_356_953 = v_cndmask_b32 %rtp4_wbi_5_354_942, %rtp4_oi_5_356_945, %rtp4_wtk_5_356_951
+  %rtp4_wbw_5_356_954 = v_cndmask_b32 %rtp4_wbw_5_354_943, %rtp4_ow_5_356_946, %rtp4_wtk_5_356_951
+  %rtp4_om_5_360_955 = v_mov_b32_dpp16 %rtp4_wbm_5_356_952 {dpp_ctrl = 360}
+  %rtp4_oi_5_360_956 = v_mov_b32_dpp16 %rtp4_wbi_5_356_953 {dpp_ctrl = 360}
+  %rtp4_ow_5_360_957 = v_mov_b32_dpp16 %rtp4_wbw_5_356_954 {dpp_ctrl = 360}
+  %rtp4_wg_5_360_958 = v_cmp_gt_f32 %rtp4_om_5_360_955, %rtp4_wbm_5_356_952
+  %rtp4_we_5_360_959 = v_cmp_eq_f32 %rtp4_om_5_360_955, %rtp4_wbm_5_356_952
+  %rtp4_wl_5_360_960 = v_cmp_lt_i32 %rtp4_oi_5_360_956, %rtp4_wbi_5_356_953
+  %rtp4_wtl_5_360_961 = s_and_b64 %rtp4_we_5_360_959, %rtp4_wl_5_360_960
+  %rtp4_wtk_5_360_962 = s_or_b64 %rtp4_wg_5_360_958, %rtp4_wtl_5_360_961
+  %rtp4_wbm_5_360_963 = v_cndmask_b32 %rtp4_wbm_5_356_952, %rtp4_om_5_360_955, %rtp4_wtk_5_360_962
+  %rtp4_wbi_5_360_964 = v_cndmask_b32 %rtp4_wbi_5_356_953, %rtp4_oi_5_360_956, %rtp4_wtk_5_360_962
+  %rtp4_wbw_5_360_965 = v_cndmask_b32 %rtp4_wbw_5_356_954, %rtp4_ow_5_360_957, %rtp4_wtk_5_360_962
+  %rtp4_pxm_5_966 = v_permlanex16_b32_src12_inline %rtp4_wbm_5_360_963, 0, 0
+  %rtp4_pxi_5_967 = v_permlanex16_b32_src12_inline %rtp4_wbi_5_360_964, 0, 0
+  %rtp4_pxw_5_968 = v_permlanex16_b32_src12_inline %rtp4_wbw_5_360_965, 0, 0
+  %rtp4_pg_5_969 = v_cmp_gt_f32 %rtp4_pxm_5_966, %rtp4_wbm_5_360_963
+  %rtp4_pe_5_970 = v_cmp_eq_f32 %rtp4_pxm_5_966, %rtp4_wbm_5_360_963
+  %rtp4_pl_5_971 = v_cmp_lt_i32 %rtp4_pxi_5_967, %rtp4_wbi_5_360_964
+  %rtp4_ptl_5_972 = s_and_b64 %rtp4_pe_5_970, %rtp4_pl_5_971
+  %rtp4_ptk_5_973 = s_or_b64 %rtp4_pg_5_969, %rtp4_ptl_5_972
+  %rtp4_wi_5_974 = v_cndmask_b32 %rtp4_wbi_5_360_964, %rtp4_pxi_5_967, %rtp4_ptk_5_973
+  %rtp4_ww_5_975 = v_cndmask_b32 %rtp4_wbw_5_360_965, %rtp4_pxw_5_968, %rtp4_ptk_5_973
+  %rtp4_nws_5_976 = v_add_f32 %rtp4_nws_4_853, %rtp4_ww_5_975
+  %rtp4_isw_5_0_977 = v_cmp_eq_i32 %rtp4_ic_0_58, %rtp4_wi_5_974
+  %rtp4_nbb_5_0_978 = v_cndmask_b32 %rtp4_nbb_4_0_855, %rtp4_ninf_56, %rtp4_isw_5_0_977
+  %rtp4_isw_5_1_979 = v_cmp_eq_i32 %rtp4_ic_1_75, %rtp4_wi_5_974
+  %rtp4_nbb_5_1_980 = v_cndmask_b32 %rtp4_nbb_4_1_857, %rtp4_ninf_56, %rtp4_isw_5_1_979
+  %rtp4_isw_5_2_981 = v_cmp_eq_i32 %rtp4_ic_2_92, %rtp4_wi_5_974
+  %rtp4_nbb_5_2_982 = v_cndmask_b32 %rtp4_nbb_4_2_859, %rtp4_ninf_56, %rtp4_isw_5_2_981
+  %rtp4_isw_5_3_983 = v_cmp_eq_i32 %rtp4_ic_3_109, %rtp4_wi_5_974
+  %rtp4_nbb_5_3_984 = v_cndmask_b32 %rtp4_nbb_4_3_861, %rtp4_ninf_56, %rtp4_isw_5_3_983
+  %rtp4_isw_5_4_985 = v_cmp_eq_i32 %rtp4_ic_4_126, %rtp4_wi_5_974
+  %rtp4_nbb_5_4_986 = v_cndmask_b32 %rtp4_nbb_4_4_863, %rtp4_ninf_56, %rtp4_isw_5_4_985
+  %rtp4_isw_5_5_987 = v_cmp_eq_i32 %rtp4_ic_5_143, %rtp4_wi_5_974
+  %rtp4_nbb_5_5_988 = v_cndmask_b32 %rtp4_nbb_4_5_865, %rtp4_ninf_56, %rtp4_isw_5_5_987
+  %rtp4_isw_5_6_989 = v_cmp_eq_i32 %rtp4_ic_6_160, %rtp4_wi_5_974
+  %rtp4_nbb_5_6_990 = v_cndmask_b32 %rtp4_nbb_4_6_867, %rtp4_ninf_56, %rtp4_isw_5_6_989
+  %rtp4_isw_5_7_991 = v_cmp_eq_i32 %rtp4_ic_7_177, %rtp4_wi_5_974
+  %rtp4_nbb_5_7_992 = v_cndmask_b32 %rtp4_nbb_4_7_869, %rtp4_ninf_56, %rtp4_isw_5_7_991
+  %rtp4_isw_5_8_993 = v_cmp_eq_i32 %rtp4_ic_8_194, %rtp4_wi_5_974
+  %rtp4_nbb_5_8_994 = v_cndmask_b32 %rtp4_nbb_4_8_871, %rtp4_ninf_56, %rtp4_isw_5_8_993
+  %rtp4_isw_5_9_995 = v_cmp_eq_i32 %rtp4_ic_9_211, %rtp4_wi_5_974
+  %rtp4_nbb_5_9_996 = v_cndmask_b32 %rtp4_nbb_4_9_873, %rtp4_ninf_56, %rtp4_isw_5_9_995
+  %rtp4_isw_5_10_997 = v_cmp_eq_i32 %rtp4_ic_10_228, %rtp4_wi_5_974
+  %rtp4_nbb_5_10_998 = v_cndmask_b32 %rtp4_nbb_4_10_875, %rtp4_ninf_56, %rtp4_isw_5_10_997
+  %rtp4_isw_5_11_999 = v_cmp_eq_i32 %rtp4_ic_11_245, %rtp4_wi_5_974
+  %rtp4_nbb_5_11_1000 = v_cndmask_b32 %rtp4_nbb_4_11_877, %rtp4_ninf_56, %rtp4_isw_5_11_999
+  %rtp4_isl0_1001 = v_cmp_eq_i32 %rtp4_ln_9, %rtp4_zv_57
+  %rtp4_eps_1002 = v_mov_b32 796917760
+  %rtp4_rsv_1005 = v_mov_b32_copy %route_scale_bits
+  %rtp4_den_1003 = v_max_f32 %rtp4_nws_5_976, %rtp4_eps_1002
+  %rtp4_inv_1004 = v_rcp_f32 %rtp4_den_1003
+  %rtp4_sc_1006 = v_mul_f32 %rtp4_inv_1004, %rtp4_rsv_1005
+  %rtp4_kb4_1007 = s_lshl_b32 %K, %rtp4_s2_3
+  %rtp4_tkb_1008 = s_mul_i32 %rtp4_tok_42, %rtp4_kb4_1007
+  %rtp4_tkbv_1009 = v_mov_b32_copy %rtp4_tkb_1008
+  %rtp4_ex2_1010, %rtp4_exc2_1011 = s_and_saveexec_b64 %rtp4_isl0_1001
+  %rtp4_wf_0_1012 = v_mul_f32 %rtp4_ww_0_360, %rtp4_sc_1006
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wi_0_359, %topk_idx
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wf_0_1012, %topk_w
+  %rtp4_wf_1_1013 = v_mul_f32 %rtp4_ww_1_483, %rtp4_sc_1006
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wi_1_482, %topk_idx {offset = 4}
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wf_1_1013, %topk_w {offset = 4}
+  %rtp4_wf_2_1014 = v_mul_f32 %rtp4_ww_2_606, %rtp4_sc_1006
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wi_2_605, %topk_idx {offset = 8}
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wf_2_1014, %topk_w {offset = 8}
+  %rtp4_wf_3_1015 = v_mul_f32 %rtp4_ww_3_729, %rtp4_sc_1006
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wi_3_728, %topk_idx {offset = 12}
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wf_3_1015, %topk_w {offset = 12}
+  %rtp4_wf_4_1016 = v_mul_f32 %rtp4_ww_4_852, %rtp4_sc_1006
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wi_4_851, %topk_idx {offset = 16}
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wf_4_1016, %topk_w {offset = 16}
+  %rtp4_wf_5_1017 = v_mul_f32 %rtp4_ww_5_975, %rtp4_sc_1006
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wi_5_974, %topk_idx {offset = 20}
+  global_store_b32_saddr %rtp4_tkbv_1009, %rtp4_wf_5_1017, %topk_w {offset = 20}
+  s_mov_b64_exec %rtp4_ex2_1010
+  low.br ^rtp4_ex
+^rtp4_ex:
+  return
+}
+kernel.def export("htr_w11_router_topk_packed_t4") @htr_w11_router_topk_packed_t4(%gx: index) {
+  %one = index.constant 1 : index
+  %w128 = index.constant 128 : index
+  kernel.launch.config workgroups(%gx, %one, %one) workgroup_size(%w128, %one, %one) : index
+} launch(%topk_idx: buffer, %topk_w: buffer, %logits: buffer, %bias: buffer, %T: i32, %E: i32, %K: i32, %route_scale_bits: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_w11_router_topk_packed_t4(%tv, %bx32, %topk_idx, %topk_w, %logits, %bias, %T, %E, %K, %route_scale_bits)
+      : (vector<1xi32>, i32, buffer, buffer, buffer, buffer, i32, i32, i32, i32)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_w11_router_topk_packed_t8(
+    %tid: reg<amdgpu.vgpr>, %bx: reg<amdgpu.sgpr>,
+    %topk_idx: reg<amdgpu.sgpr x2>, %topk_w: reg<amdgpu.sgpr x2>,
+    %logits: reg<amdgpu.sgpr x2>, %bias: reg<amdgpu.sgpr x2>,
+    %T: reg<amdgpu.sgpr>, %E: reg<amdgpu.sgpr>, %K: reg<amdgpu.sgpr>, %route_scale_bits: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 2048} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %rtp8_s0_1018 = s_mov_b32 0
+  %rtp8_s1_1019 = s_mov_b32 1
+  %rtp8_s2_1020 = s_mov_b32 2
+  %rtp8_s32_1021 = s_mov_b32 32
+  %rtp8_s128_1022 = s_mov_b32 128
+  %rtp8_stpw_1023 = s_mov_b32 8
+  %rtp8_wv_1024 = v_lshrrev_b32_src0_inline %tid, 5
+  %rtp8_ws_1025 = v_readfirstlane_b32 %rtp8_wv_1024
+  %rtp8_ln_1026 = v_and_b32_src0_inline %tid, 31
+  %rtp8_ev_1027 = v_mov_b32_copy %E
+  %rtp8_bok_0_1028 = v_cmp_lt_i32 %tid, %rtp8_ev_1027
+  %rtp8_ex0_0_1029, %rtp8_exc0_0_1030 = s_and_saveexec_b64 %rtp8_bok_0_1028
+  %rtp8_bad_0_1031 = v_lshlrev_b32_src0_inline %tid, 2
+  %rtp8_bv_0_1032 = global_load_b32_saddr %rtp8_bad_0_1031, %bias
+  %rtp8_lba0_0_1033 = v_add_u32 %lds_base, %rtp8_bad_0_1031
+  ds_write_b32 %rtp8_lba0_0_1033, %rtp8_bv_0_1032
+  s_mov_b64_exec %rtp8_ex0_0_1029
+  %rtp8_bof_1_1035 = v_mov_b32 256
+  %rtp8_bidx_1_1034 = v_add_u32 %tid, %rtp8_bof_1_1035
+  %rtp8_bok_1_1036 = v_cmp_lt_i32 %rtp8_bidx_1_1034, %rtp8_ev_1027
+  %rtp8_ex0_1_1037, %rtp8_exc0_1_1038 = s_and_saveexec_b64 %rtp8_bok_1_1036
+  %rtp8_bad_1_1039 = v_lshlrev_b32_src0_inline %rtp8_bidx_1_1034, 2
+  %rtp8_bv_1_1040 = global_load_b32_saddr %rtp8_bad_1_1039, %bias
+  %rtp8_lba0_1_1041 = v_add_u32 %lds_base, %rtp8_bad_1_1039
+  ds_write_b32 %rtp8_lba0_1_1041, %rtp8_bv_1_1040
+  s_mov_b64_exec %rtp8_ex0_1_1037
+  s_barrier
+  %rtp8_tb0_1042 = s_mul_i32 %bx, %rtp8_stpw_1023
+  %rtp8_tok_1043 = s_add_u32 %rtp8_tb0_1042, %rtp8_ws_1025
+  %rtp8_tokok_1044 = s_cmp_lt_u32 %rtp8_tok_1043, %T
+  low.cond_br %rtp8_tokok_1044, ^rtp8_go, ^rtp8_ex : reg<amdgpu.scc>
+^rtp8_go:
+  %rtp8_eb4_1045 = s_lshl_b32 %E, %rtp8_s2_1020
+  %rtp8_rlo_1046 = s_mul_i32 %rtp8_tok_1043, %rtp8_eb4_1045
+  %rtp8_rhi_1047 = s_mul_hi_u32 %rtp8_tok_1043, %rtp8_eb4_1045
+  %plo_1048 = slice %logits[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_1049 = slice %logits[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %nlo_1050, %cy0_1051 = s_add_co_u32 %plo_1048, %rtp8_rlo_1046
+  %nhi_1052, %cy1_1053 = s_addc_u32 %phi_1049, %rtp8_rhi_1047, %cy0_1051
+  %ptr_1054 = concat(%nlo_1050, %nhi_1052) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %rtp8_nl2e_1055 = v_mov_b32 3216550459
+  %rtp8_one_1056 = v_mov_b32 1065353216
+  %rtp8_ninf_1057 = v_mov_b32 4286578688
+  %rtp8_zv_1058 = v_mov_b32 0
+  %rtp8_c32_0_1061 = v_mov_b32 0
+  %rtp8_ic_0_1059 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_0_1061
+  %rtp8_ine_0_1060 = v_cmp_lt_i32 %rtp8_ic_0_1059, %rtp8_ev_1027
+  %rtp8_lad_0_1065 = v_lshlrev_b32_src0_inline %rtp8_ic_0_1059, 2
+  %rtp8_ex1_0_1062, %rtp8_exc1_0_1063 = s_and_saveexec_b64 %rtp8_ine_0_1060
+  %rtp8_lv_0_1066 = global_load_b32_saddr %rtp8_lad_0_1065, %ptr_1054
+  %rtp8_lba_0_1068 = v_add_u32 %lds_base, %rtp8_lad_0_1065
+  %rtp8_bval_0_1067 = ds_read_b32 %rtp8_lba_0_1068
+  s_mov_b64_exec %rtp8_ex1_0_1062
+  %rtp8_lvm_0_1069 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_0_1066, %rtp8_ine_0_1060
+  %rtp8_t1_0_1070 = v_mul_f32 %rtp8_lvm_0_1069, %rtp8_nl2e_1055
+  %rtp8_t2_0_1071 = v_exp_f32 %rtp8_t1_0_1070
+  %rtp8_t3_0_1072 = v_add_f32 %rtp8_t2_0_1071, %rtp8_one_1056
+  %rtp8_sg_0_1073 = v_rcp_f32 %rtp8_t3_0_1072
+  %rtp8_bs_0_1074 = v_add_f32 %rtp8_sg_0_1073, %rtp8_bval_0_1067
+  %rtp8_bsm_0_1075 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_0_1074, %rtp8_ine_0_1060
+  %rtp8_c32_1_1078 = v_mov_b32 32
+  %rtp8_ic_1_1076 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_1_1078
+  %rtp8_ine_1_1077 = v_cmp_lt_i32 %rtp8_ic_1_1076, %rtp8_ev_1027
+  %rtp8_lad_1_1082 = v_lshlrev_b32_src0_inline %rtp8_ic_1_1076, 2
+  %rtp8_ex1_1_1079, %rtp8_exc1_1_1080 = s_and_saveexec_b64 %rtp8_ine_1_1077
+  %rtp8_lv_1_1083 = global_load_b32_saddr %rtp8_lad_1_1082, %ptr_1054
+  %rtp8_lba_1_1085 = v_add_u32 %lds_base, %rtp8_lad_1_1082
+  %rtp8_bval_1_1084 = ds_read_b32 %rtp8_lba_1_1085
+  s_mov_b64_exec %rtp8_ex1_1_1079
+  %rtp8_lvm_1_1086 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_1_1083, %rtp8_ine_1_1077
+  %rtp8_t1_1_1087 = v_mul_f32 %rtp8_lvm_1_1086, %rtp8_nl2e_1055
+  %rtp8_t2_1_1088 = v_exp_f32 %rtp8_t1_1_1087
+  %rtp8_t3_1_1089 = v_add_f32 %rtp8_t2_1_1088, %rtp8_one_1056
+  %rtp8_sg_1_1090 = v_rcp_f32 %rtp8_t3_1_1089
+  %rtp8_bs_1_1091 = v_add_f32 %rtp8_sg_1_1090, %rtp8_bval_1_1084
+  %rtp8_bsm_1_1092 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_1_1091, %rtp8_ine_1_1077
+  %rtp8_c32_2_1095 = v_mov_b32 64
+  %rtp8_ic_2_1093 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_2_1095
+  %rtp8_ine_2_1094 = v_cmp_lt_i32 %rtp8_ic_2_1093, %rtp8_ev_1027
+  %rtp8_lad_2_1099 = v_lshlrev_b32_src0_inline %rtp8_ic_2_1093, 2
+  %rtp8_ex1_2_1096, %rtp8_exc1_2_1097 = s_and_saveexec_b64 %rtp8_ine_2_1094
+  %rtp8_lv_2_1100 = global_load_b32_saddr %rtp8_lad_2_1099, %ptr_1054
+  %rtp8_lba_2_1102 = v_add_u32 %lds_base, %rtp8_lad_2_1099
+  %rtp8_bval_2_1101 = ds_read_b32 %rtp8_lba_2_1102
+  s_mov_b64_exec %rtp8_ex1_2_1096
+  %rtp8_lvm_2_1103 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_2_1100, %rtp8_ine_2_1094
+  %rtp8_t1_2_1104 = v_mul_f32 %rtp8_lvm_2_1103, %rtp8_nl2e_1055
+  %rtp8_t2_2_1105 = v_exp_f32 %rtp8_t1_2_1104
+  %rtp8_t3_2_1106 = v_add_f32 %rtp8_t2_2_1105, %rtp8_one_1056
+  %rtp8_sg_2_1107 = v_rcp_f32 %rtp8_t3_2_1106
+  %rtp8_bs_2_1108 = v_add_f32 %rtp8_sg_2_1107, %rtp8_bval_2_1101
+  %rtp8_bsm_2_1109 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_2_1108, %rtp8_ine_2_1094
+  %rtp8_c32_3_1112 = v_mov_b32 96
+  %rtp8_ic_3_1110 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_3_1112
+  %rtp8_ine_3_1111 = v_cmp_lt_i32 %rtp8_ic_3_1110, %rtp8_ev_1027
+  %rtp8_lad_3_1116 = v_lshlrev_b32_src0_inline %rtp8_ic_3_1110, 2
+  %rtp8_ex1_3_1113, %rtp8_exc1_3_1114 = s_and_saveexec_b64 %rtp8_ine_3_1111
+  %rtp8_lv_3_1117 = global_load_b32_saddr %rtp8_lad_3_1116, %ptr_1054
+  %rtp8_lba_3_1119 = v_add_u32 %lds_base, %rtp8_lad_3_1116
+  %rtp8_bval_3_1118 = ds_read_b32 %rtp8_lba_3_1119
+  s_mov_b64_exec %rtp8_ex1_3_1113
+  %rtp8_lvm_3_1120 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_3_1117, %rtp8_ine_3_1111
+  %rtp8_t1_3_1121 = v_mul_f32 %rtp8_lvm_3_1120, %rtp8_nl2e_1055
+  %rtp8_t2_3_1122 = v_exp_f32 %rtp8_t1_3_1121
+  %rtp8_t3_3_1123 = v_add_f32 %rtp8_t2_3_1122, %rtp8_one_1056
+  %rtp8_sg_3_1124 = v_rcp_f32 %rtp8_t3_3_1123
+  %rtp8_bs_3_1125 = v_add_f32 %rtp8_sg_3_1124, %rtp8_bval_3_1118
+  %rtp8_bsm_3_1126 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_3_1125, %rtp8_ine_3_1111
+  %rtp8_c32_4_1129 = v_mov_b32 128
+  %rtp8_ic_4_1127 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_4_1129
+  %rtp8_ine_4_1128 = v_cmp_lt_i32 %rtp8_ic_4_1127, %rtp8_ev_1027
+  %rtp8_lad_4_1133 = v_lshlrev_b32_src0_inline %rtp8_ic_4_1127, 2
+  %rtp8_ex1_4_1130, %rtp8_exc1_4_1131 = s_and_saveexec_b64 %rtp8_ine_4_1128
+  %rtp8_lv_4_1134 = global_load_b32_saddr %rtp8_lad_4_1133, %ptr_1054
+  %rtp8_lba_4_1136 = v_add_u32 %lds_base, %rtp8_lad_4_1133
+  %rtp8_bval_4_1135 = ds_read_b32 %rtp8_lba_4_1136
+  s_mov_b64_exec %rtp8_ex1_4_1130
+  %rtp8_lvm_4_1137 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_4_1134, %rtp8_ine_4_1128
+  %rtp8_t1_4_1138 = v_mul_f32 %rtp8_lvm_4_1137, %rtp8_nl2e_1055
+  %rtp8_t2_4_1139 = v_exp_f32 %rtp8_t1_4_1138
+  %rtp8_t3_4_1140 = v_add_f32 %rtp8_t2_4_1139, %rtp8_one_1056
+  %rtp8_sg_4_1141 = v_rcp_f32 %rtp8_t3_4_1140
+  %rtp8_bs_4_1142 = v_add_f32 %rtp8_sg_4_1141, %rtp8_bval_4_1135
+  %rtp8_bsm_4_1143 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_4_1142, %rtp8_ine_4_1128
+  %rtp8_c32_5_1146 = v_mov_b32 160
+  %rtp8_ic_5_1144 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_5_1146
+  %rtp8_ine_5_1145 = v_cmp_lt_i32 %rtp8_ic_5_1144, %rtp8_ev_1027
+  %rtp8_lad_5_1150 = v_lshlrev_b32_src0_inline %rtp8_ic_5_1144, 2
+  %rtp8_ex1_5_1147, %rtp8_exc1_5_1148 = s_and_saveexec_b64 %rtp8_ine_5_1145
+  %rtp8_lv_5_1151 = global_load_b32_saddr %rtp8_lad_5_1150, %ptr_1054
+  %rtp8_lba_5_1153 = v_add_u32 %lds_base, %rtp8_lad_5_1150
+  %rtp8_bval_5_1152 = ds_read_b32 %rtp8_lba_5_1153
+  s_mov_b64_exec %rtp8_ex1_5_1147
+  %rtp8_lvm_5_1154 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_5_1151, %rtp8_ine_5_1145
+  %rtp8_t1_5_1155 = v_mul_f32 %rtp8_lvm_5_1154, %rtp8_nl2e_1055
+  %rtp8_t2_5_1156 = v_exp_f32 %rtp8_t1_5_1155
+  %rtp8_t3_5_1157 = v_add_f32 %rtp8_t2_5_1156, %rtp8_one_1056
+  %rtp8_sg_5_1158 = v_rcp_f32 %rtp8_t3_5_1157
+  %rtp8_bs_5_1159 = v_add_f32 %rtp8_sg_5_1158, %rtp8_bval_5_1152
+  %rtp8_bsm_5_1160 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_5_1159, %rtp8_ine_5_1145
+  %rtp8_c32_6_1163 = v_mov_b32 192
+  %rtp8_ic_6_1161 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_6_1163
+  %rtp8_ine_6_1162 = v_cmp_lt_i32 %rtp8_ic_6_1161, %rtp8_ev_1027
+  %rtp8_lad_6_1167 = v_lshlrev_b32_src0_inline %rtp8_ic_6_1161, 2
+  %rtp8_ex1_6_1164, %rtp8_exc1_6_1165 = s_and_saveexec_b64 %rtp8_ine_6_1162
+  %rtp8_lv_6_1168 = global_load_b32_saddr %rtp8_lad_6_1167, %ptr_1054
+  %rtp8_lba_6_1170 = v_add_u32 %lds_base, %rtp8_lad_6_1167
+  %rtp8_bval_6_1169 = ds_read_b32 %rtp8_lba_6_1170
+  s_mov_b64_exec %rtp8_ex1_6_1164
+  %rtp8_lvm_6_1171 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_6_1168, %rtp8_ine_6_1162
+  %rtp8_t1_6_1172 = v_mul_f32 %rtp8_lvm_6_1171, %rtp8_nl2e_1055
+  %rtp8_t2_6_1173 = v_exp_f32 %rtp8_t1_6_1172
+  %rtp8_t3_6_1174 = v_add_f32 %rtp8_t2_6_1173, %rtp8_one_1056
+  %rtp8_sg_6_1175 = v_rcp_f32 %rtp8_t3_6_1174
+  %rtp8_bs_6_1176 = v_add_f32 %rtp8_sg_6_1175, %rtp8_bval_6_1169
+  %rtp8_bsm_6_1177 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_6_1176, %rtp8_ine_6_1162
+  %rtp8_c32_7_1180 = v_mov_b32 224
+  %rtp8_ic_7_1178 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_7_1180
+  %rtp8_ine_7_1179 = v_cmp_lt_i32 %rtp8_ic_7_1178, %rtp8_ev_1027
+  %rtp8_lad_7_1184 = v_lshlrev_b32_src0_inline %rtp8_ic_7_1178, 2
+  %rtp8_ex1_7_1181, %rtp8_exc1_7_1182 = s_and_saveexec_b64 %rtp8_ine_7_1179
+  %rtp8_lv_7_1185 = global_load_b32_saddr %rtp8_lad_7_1184, %ptr_1054
+  %rtp8_lba_7_1187 = v_add_u32 %lds_base, %rtp8_lad_7_1184
+  %rtp8_bval_7_1186 = ds_read_b32 %rtp8_lba_7_1187
+  s_mov_b64_exec %rtp8_ex1_7_1181
+  %rtp8_lvm_7_1188 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_7_1185, %rtp8_ine_7_1179
+  %rtp8_t1_7_1189 = v_mul_f32 %rtp8_lvm_7_1188, %rtp8_nl2e_1055
+  %rtp8_t2_7_1190 = v_exp_f32 %rtp8_t1_7_1189
+  %rtp8_t3_7_1191 = v_add_f32 %rtp8_t2_7_1190, %rtp8_one_1056
+  %rtp8_sg_7_1192 = v_rcp_f32 %rtp8_t3_7_1191
+  %rtp8_bs_7_1193 = v_add_f32 %rtp8_sg_7_1192, %rtp8_bval_7_1186
+  %rtp8_bsm_7_1194 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_7_1193, %rtp8_ine_7_1179
+  %rtp8_c32_8_1197 = v_mov_b32 256
+  %rtp8_ic_8_1195 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_8_1197
+  %rtp8_ine_8_1196 = v_cmp_lt_i32 %rtp8_ic_8_1195, %rtp8_ev_1027
+  %rtp8_lad_8_1201 = v_lshlrev_b32_src0_inline %rtp8_ic_8_1195, 2
+  %rtp8_ex1_8_1198, %rtp8_exc1_8_1199 = s_and_saveexec_b64 %rtp8_ine_8_1196
+  %rtp8_lv_8_1202 = global_load_b32_saddr %rtp8_lad_8_1201, %ptr_1054
+  %rtp8_lba_8_1204 = v_add_u32 %lds_base, %rtp8_lad_8_1201
+  %rtp8_bval_8_1203 = ds_read_b32 %rtp8_lba_8_1204
+  s_mov_b64_exec %rtp8_ex1_8_1198
+  %rtp8_lvm_8_1205 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_8_1202, %rtp8_ine_8_1196
+  %rtp8_t1_8_1206 = v_mul_f32 %rtp8_lvm_8_1205, %rtp8_nl2e_1055
+  %rtp8_t2_8_1207 = v_exp_f32 %rtp8_t1_8_1206
+  %rtp8_t3_8_1208 = v_add_f32 %rtp8_t2_8_1207, %rtp8_one_1056
+  %rtp8_sg_8_1209 = v_rcp_f32 %rtp8_t3_8_1208
+  %rtp8_bs_8_1210 = v_add_f32 %rtp8_sg_8_1209, %rtp8_bval_8_1203
+  %rtp8_bsm_8_1211 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_8_1210, %rtp8_ine_8_1196
+  %rtp8_c32_9_1214 = v_mov_b32 288
+  %rtp8_ic_9_1212 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_9_1214
+  %rtp8_ine_9_1213 = v_cmp_lt_i32 %rtp8_ic_9_1212, %rtp8_ev_1027
+  %rtp8_lad_9_1218 = v_lshlrev_b32_src0_inline %rtp8_ic_9_1212, 2
+  %rtp8_ex1_9_1215, %rtp8_exc1_9_1216 = s_and_saveexec_b64 %rtp8_ine_9_1213
+  %rtp8_lv_9_1219 = global_load_b32_saddr %rtp8_lad_9_1218, %ptr_1054
+  %rtp8_lba_9_1221 = v_add_u32 %lds_base, %rtp8_lad_9_1218
+  %rtp8_bval_9_1220 = ds_read_b32 %rtp8_lba_9_1221
+  s_mov_b64_exec %rtp8_ex1_9_1215
+  %rtp8_lvm_9_1222 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_9_1219, %rtp8_ine_9_1213
+  %rtp8_t1_9_1223 = v_mul_f32 %rtp8_lvm_9_1222, %rtp8_nl2e_1055
+  %rtp8_t2_9_1224 = v_exp_f32 %rtp8_t1_9_1223
+  %rtp8_t3_9_1225 = v_add_f32 %rtp8_t2_9_1224, %rtp8_one_1056
+  %rtp8_sg_9_1226 = v_rcp_f32 %rtp8_t3_9_1225
+  %rtp8_bs_9_1227 = v_add_f32 %rtp8_sg_9_1226, %rtp8_bval_9_1220
+  %rtp8_bsm_9_1228 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_9_1227, %rtp8_ine_9_1213
+  %rtp8_c32_10_1231 = v_mov_b32 320
+  %rtp8_ic_10_1229 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_10_1231
+  %rtp8_ine_10_1230 = v_cmp_lt_i32 %rtp8_ic_10_1229, %rtp8_ev_1027
+  %rtp8_lad_10_1235 = v_lshlrev_b32_src0_inline %rtp8_ic_10_1229, 2
+  %rtp8_ex1_10_1232, %rtp8_exc1_10_1233 = s_and_saveexec_b64 %rtp8_ine_10_1230
+  %rtp8_lv_10_1236 = global_load_b32_saddr %rtp8_lad_10_1235, %ptr_1054
+  %rtp8_lba_10_1238 = v_add_u32 %lds_base, %rtp8_lad_10_1235
+  %rtp8_bval_10_1237 = ds_read_b32 %rtp8_lba_10_1238
+  s_mov_b64_exec %rtp8_ex1_10_1232
+  %rtp8_lvm_10_1239 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_10_1236, %rtp8_ine_10_1230
+  %rtp8_t1_10_1240 = v_mul_f32 %rtp8_lvm_10_1239, %rtp8_nl2e_1055
+  %rtp8_t2_10_1241 = v_exp_f32 %rtp8_t1_10_1240
+  %rtp8_t3_10_1242 = v_add_f32 %rtp8_t2_10_1241, %rtp8_one_1056
+  %rtp8_sg_10_1243 = v_rcp_f32 %rtp8_t3_10_1242
+  %rtp8_bs_10_1244 = v_add_f32 %rtp8_sg_10_1243, %rtp8_bval_10_1237
+  %rtp8_bsm_10_1245 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_10_1244, %rtp8_ine_10_1230
+  %rtp8_c32_11_1248 = v_mov_b32 352
+  %rtp8_ic_11_1246 = v_add_u32 %rtp8_ln_1026, %rtp8_c32_11_1248
+  %rtp8_ine_11_1247 = v_cmp_lt_i32 %rtp8_ic_11_1246, %rtp8_ev_1027
+  %rtp8_lad_11_1252 = v_lshlrev_b32_src0_inline %rtp8_ic_11_1246, 2
+  %rtp8_ex1_11_1249, %rtp8_exc1_11_1250 = s_and_saveexec_b64 %rtp8_ine_11_1247
+  %rtp8_lv_11_1253 = global_load_b32_saddr %rtp8_lad_11_1252, %ptr_1054
+  %rtp8_lba_11_1255 = v_add_u32 %lds_base, %rtp8_lad_11_1252
+  %rtp8_bval_11_1254 = ds_read_b32 %rtp8_lba_11_1255
+  s_mov_b64_exec %rtp8_ex1_11_1249
+  %rtp8_lvm_11_1256 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_lv_11_1253, %rtp8_ine_11_1247
+  %rtp8_t1_11_1257 = v_mul_f32 %rtp8_lvm_11_1256, %rtp8_nl2e_1055
+  %rtp8_t2_11_1258 = v_exp_f32 %rtp8_t1_11_1257
+  %rtp8_t3_11_1259 = v_add_f32 %rtp8_t2_11_1258, %rtp8_one_1056
+  %rtp8_sg_11_1260 = v_rcp_f32 %rtp8_t3_11_1259
+  %rtp8_bs_11_1261 = v_add_f32 %rtp8_sg_11_1260, %rtp8_bval_11_1254
+  %rtp8_bsm_11_1262 = v_cndmask_b32 %rtp8_ninf_1057, %rtp8_bs_11_1261, %rtp8_ine_11_1247
+  %rtp8_wsum0_1263 = v_mov_b32 0
+  %rtp8_gt_0_1_1264 = v_cmp_gt_f32 %rtp8_bsm_1_1092, %rtp8_bsm_0_1075
+  %rtp8_nbm_0_1_1265 = v_cndmask_b32 %rtp8_bsm_0_1075, %rtp8_bsm_1_1092, %rtp8_gt_0_1_1264
+  %rtp8_nbi_0_1_1266 = v_cndmask_b32 %rtp8_ic_0_1059, %rtp8_ic_1_1076, %rtp8_gt_0_1_1264
+  %rtp8_nbw_0_1_1267 = v_cndmask_b32 %rtp8_sg_0_1073, %rtp8_sg_1_1090, %rtp8_gt_0_1_1264
+  %rtp8_gt_0_2_1268 = v_cmp_gt_f32 %rtp8_bsm_2_1109, %rtp8_nbm_0_1_1265
+  %rtp8_nbm_0_2_1269 = v_cndmask_b32 %rtp8_nbm_0_1_1265, %rtp8_bsm_2_1109, %rtp8_gt_0_2_1268
+  %rtp8_nbi_0_2_1270 = v_cndmask_b32 %rtp8_nbi_0_1_1266, %rtp8_ic_2_1093, %rtp8_gt_0_2_1268
+  %rtp8_nbw_0_2_1271 = v_cndmask_b32 %rtp8_nbw_0_1_1267, %rtp8_sg_2_1107, %rtp8_gt_0_2_1268
+  %rtp8_gt_0_3_1272 = v_cmp_gt_f32 %rtp8_bsm_3_1126, %rtp8_nbm_0_2_1269
+  %rtp8_nbm_0_3_1273 = v_cndmask_b32 %rtp8_nbm_0_2_1269, %rtp8_bsm_3_1126, %rtp8_gt_0_3_1272
+  %rtp8_nbi_0_3_1274 = v_cndmask_b32 %rtp8_nbi_0_2_1270, %rtp8_ic_3_1110, %rtp8_gt_0_3_1272
+  %rtp8_nbw_0_3_1275 = v_cndmask_b32 %rtp8_nbw_0_2_1271, %rtp8_sg_3_1124, %rtp8_gt_0_3_1272
+  %rtp8_gt_0_4_1276 = v_cmp_gt_f32 %rtp8_bsm_4_1143, %rtp8_nbm_0_3_1273
+  %rtp8_nbm_0_4_1277 = v_cndmask_b32 %rtp8_nbm_0_3_1273, %rtp8_bsm_4_1143, %rtp8_gt_0_4_1276
+  %rtp8_nbi_0_4_1278 = v_cndmask_b32 %rtp8_nbi_0_3_1274, %rtp8_ic_4_1127, %rtp8_gt_0_4_1276
+  %rtp8_nbw_0_4_1279 = v_cndmask_b32 %rtp8_nbw_0_3_1275, %rtp8_sg_4_1141, %rtp8_gt_0_4_1276
+  %rtp8_gt_0_5_1280 = v_cmp_gt_f32 %rtp8_bsm_5_1160, %rtp8_nbm_0_4_1277
+  %rtp8_nbm_0_5_1281 = v_cndmask_b32 %rtp8_nbm_0_4_1277, %rtp8_bsm_5_1160, %rtp8_gt_0_5_1280
+  %rtp8_nbi_0_5_1282 = v_cndmask_b32 %rtp8_nbi_0_4_1278, %rtp8_ic_5_1144, %rtp8_gt_0_5_1280
+  %rtp8_nbw_0_5_1283 = v_cndmask_b32 %rtp8_nbw_0_4_1279, %rtp8_sg_5_1158, %rtp8_gt_0_5_1280
+  %rtp8_gt_0_6_1284 = v_cmp_gt_f32 %rtp8_bsm_6_1177, %rtp8_nbm_0_5_1281
+  %rtp8_nbm_0_6_1285 = v_cndmask_b32 %rtp8_nbm_0_5_1281, %rtp8_bsm_6_1177, %rtp8_gt_0_6_1284
+  %rtp8_nbi_0_6_1286 = v_cndmask_b32 %rtp8_nbi_0_5_1282, %rtp8_ic_6_1161, %rtp8_gt_0_6_1284
+  %rtp8_nbw_0_6_1287 = v_cndmask_b32 %rtp8_nbw_0_5_1283, %rtp8_sg_6_1175, %rtp8_gt_0_6_1284
+  %rtp8_gt_0_7_1288 = v_cmp_gt_f32 %rtp8_bsm_7_1194, %rtp8_nbm_0_6_1285
+  %rtp8_nbm_0_7_1289 = v_cndmask_b32 %rtp8_nbm_0_6_1285, %rtp8_bsm_7_1194, %rtp8_gt_0_7_1288
+  %rtp8_nbi_0_7_1290 = v_cndmask_b32 %rtp8_nbi_0_6_1286, %rtp8_ic_7_1178, %rtp8_gt_0_7_1288
+  %rtp8_nbw_0_7_1291 = v_cndmask_b32 %rtp8_nbw_0_6_1287, %rtp8_sg_7_1192, %rtp8_gt_0_7_1288
+  %rtp8_gt_0_8_1292 = v_cmp_gt_f32 %rtp8_bsm_8_1211, %rtp8_nbm_0_7_1289
+  %rtp8_nbm_0_8_1293 = v_cndmask_b32 %rtp8_nbm_0_7_1289, %rtp8_bsm_8_1211, %rtp8_gt_0_8_1292
+  %rtp8_nbi_0_8_1294 = v_cndmask_b32 %rtp8_nbi_0_7_1290, %rtp8_ic_8_1195, %rtp8_gt_0_8_1292
+  %rtp8_nbw_0_8_1295 = v_cndmask_b32 %rtp8_nbw_0_7_1291, %rtp8_sg_8_1209, %rtp8_gt_0_8_1292
+  %rtp8_gt_0_9_1296 = v_cmp_gt_f32 %rtp8_bsm_9_1228, %rtp8_nbm_0_8_1293
+  %rtp8_nbm_0_9_1297 = v_cndmask_b32 %rtp8_nbm_0_8_1293, %rtp8_bsm_9_1228, %rtp8_gt_0_9_1296
+  %rtp8_nbi_0_9_1298 = v_cndmask_b32 %rtp8_nbi_0_8_1294, %rtp8_ic_9_1212, %rtp8_gt_0_9_1296
+  %rtp8_nbw_0_9_1299 = v_cndmask_b32 %rtp8_nbw_0_8_1295, %rtp8_sg_9_1226, %rtp8_gt_0_9_1296
+  %rtp8_gt_0_10_1300 = v_cmp_gt_f32 %rtp8_bsm_10_1245, %rtp8_nbm_0_9_1297
+  %rtp8_nbm_0_10_1301 = v_cndmask_b32 %rtp8_nbm_0_9_1297, %rtp8_bsm_10_1245, %rtp8_gt_0_10_1300
+  %rtp8_nbi_0_10_1302 = v_cndmask_b32 %rtp8_nbi_0_9_1298, %rtp8_ic_10_1229, %rtp8_gt_0_10_1300
+  %rtp8_nbw_0_10_1303 = v_cndmask_b32 %rtp8_nbw_0_9_1299, %rtp8_sg_10_1243, %rtp8_gt_0_10_1300
+  %rtp8_gt_0_11_1304 = v_cmp_gt_f32 %rtp8_bsm_11_1262, %rtp8_nbm_0_10_1301
+  %rtp8_nbm_0_11_1305 = v_cndmask_b32 %rtp8_nbm_0_10_1301, %rtp8_bsm_11_1262, %rtp8_gt_0_11_1304
+  %rtp8_nbi_0_11_1306 = v_cndmask_b32 %rtp8_nbi_0_10_1302, %rtp8_ic_11_1246, %rtp8_gt_0_11_1304
+  %rtp8_nbw_0_11_1307 = v_cndmask_b32 %rtp8_nbw_0_10_1303, %rtp8_sg_11_1260, %rtp8_gt_0_11_1304
+  %rtp8_om_0_353_1308 = v_mov_b32_dpp16 %rtp8_nbm_0_11_1305 {dpp_ctrl = 353}
+  %rtp8_oi_0_353_1309 = v_mov_b32_dpp16 %rtp8_nbi_0_11_1306 {dpp_ctrl = 353}
+  %rtp8_ow_0_353_1310 = v_mov_b32_dpp16 %rtp8_nbw_0_11_1307 {dpp_ctrl = 353}
+  %rtp8_wg_0_353_1311 = v_cmp_gt_f32 %rtp8_om_0_353_1308, %rtp8_nbm_0_11_1305
+  %rtp8_we_0_353_1312 = v_cmp_eq_f32 %rtp8_om_0_353_1308, %rtp8_nbm_0_11_1305
+  %rtp8_wl_0_353_1313 = v_cmp_lt_i32 %rtp8_oi_0_353_1309, %rtp8_nbi_0_11_1306
+  %rtp8_wtl_0_353_1314 = s_and_b64 %rtp8_we_0_353_1312, %rtp8_wl_0_353_1313
+  %rtp8_wtk_0_353_1315 = s_or_b64 %rtp8_wg_0_353_1311, %rtp8_wtl_0_353_1314
+  %rtp8_wbm_0_353_1316 = v_cndmask_b32 %rtp8_nbm_0_11_1305, %rtp8_om_0_353_1308, %rtp8_wtk_0_353_1315
+  %rtp8_wbi_0_353_1317 = v_cndmask_b32 %rtp8_nbi_0_11_1306, %rtp8_oi_0_353_1309, %rtp8_wtk_0_353_1315
+  %rtp8_wbw_0_353_1318 = v_cndmask_b32 %rtp8_nbw_0_11_1307, %rtp8_ow_0_353_1310, %rtp8_wtk_0_353_1315
+  %rtp8_om_0_354_1319 = v_mov_b32_dpp16 %rtp8_wbm_0_353_1316 {dpp_ctrl = 354}
+  %rtp8_oi_0_354_1320 = v_mov_b32_dpp16 %rtp8_wbi_0_353_1317 {dpp_ctrl = 354}
+  %rtp8_ow_0_354_1321 = v_mov_b32_dpp16 %rtp8_wbw_0_353_1318 {dpp_ctrl = 354}
+  %rtp8_wg_0_354_1322 = v_cmp_gt_f32 %rtp8_om_0_354_1319, %rtp8_wbm_0_353_1316
+  %rtp8_we_0_354_1323 = v_cmp_eq_f32 %rtp8_om_0_354_1319, %rtp8_wbm_0_353_1316
+  %rtp8_wl_0_354_1324 = v_cmp_lt_i32 %rtp8_oi_0_354_1320, %rtp8_wbi_0_353_1317
+  %rtp8_wtl_0_354_1325 = s_and_b64 %rtp8_we_0_354_1323, %rtp8_wl_0_354_1324
+  %rtp8_wtk_0_354_1326 = s_or_b64 %rtp8_wg_0_354_1322, %rtp8_wtl_0_354_1325
+  %rtp8_wbm_0_354_1327 = v_cndmask_b32 %rtp8_wbm_0_353_1316, %rtp8_om_0_354_1319, %rtp8_wtk_0_354_1326
+  %rtp8_wbi_0_354_1328 = v_cndmask_b32 %rtp8_wbi_0_353_1317, %rtp8_oi_0_354_1320, %rtp8_wtk_0_354_1326
+  %rtp8_wbw_0_354_1329 = v_cndmask_b32 %rtp8_wbw_0_353_1318, %rtp8_ow_0_354_1321, %rtp8_wtk_0_354_1326
+  %rtp8_om_0_356_1330 = v_mov_b32_dpp16 %rtp8_wbm_0_354_1327 {dpp_ctrl = 356}
+  %rtp8_oi_0_356_1331 = v_mov_b32_dpp16 %rtp8_wbi_0_354_1328 {dpp_ctrl = 356}
+  %rtp8_ow_0_356_1332 = v_mov_b32_dpp16 %rtp8_wbw_0_354_1329 {dpp_ctrl = 356}
+  %rtp8_wg_0_356_1333 = v_cmp_gt_f32 %rtp8_om_0_356_1330, %rtp8_wbm_0_354_1327
+  %rtp8_we_0_356_1334 = v_cmp_eq_f32 %rtp8_om_0_356_1330, %rtp8_wbm_0_354_1327
+  %rtp8_wl_0_356_1335 = v_cmp_lt_i32 %rtp8_oi_0_356_1331, %rtp8_wbi_0_354_1328
+  %rtp8_wtl_0_356_1336 = s_and_b64 %rtp8_we_0_356_1334, %rtp8_wl_0_356_1335
+  %rtp8_wtk_0_356_1337 = s_or_b64 %rtp8_wg_0_356_1333, %rtp8_wtl_0_356_1336
+  %rtp8_wbm_0_356_1338 = v_cndmask_b32 %rtp8_wbm_0_354_1327, %rtp8_om_0_356_1330, %rtp8_wtk_0_356_1337
+  %rtp8_wbi_0_356_1339 = v_cndmask_b32 %rtp8_wbi_0_354_1328, %rtp8_oi_0_356_1331, %rtp8_wtk_0_356_1337
+  %rtp8_wbw_0_356_1340 = v_cndmask_b32 %rtp8_wbw_0_354_1329, %rtp8_ow_0_356_1332, %rtp8_wtk_0_356_1337
+  %rtp8_om_0_360_1341 = v_mov_b32_dpp16 %rtp8_wbm_0_356_1338 {dpp_ctrl = 360}
+  %rtp8_oi_0_360_1342 = v_mov_b32_dpp16 %rtp8_wbi_0_356_1339 {dpp_ctrl = 360}
+  %rtp8_ow_0_360_1343 = v_mov_b32_dpp16 %rtp8_wbw_0_356_1340 {dpp_ctrl = 360}
+  %rtp8_wg_0_360_1344 = v_cmp_gt_f32 %rtp8_om_0_360_1341, %rtp8_wbm_0_356_1338
+  %rtp8_we_0_360_1345 = v_cmp_eq_f32 %rtp8_om_0_360_1341, %rtp8_wbm_0_356_1338
+  %rtp8_wl_0_360_1346 = v_cmp_lt_i32 %rtp8_oi_0_360_1342, %rtp8_wbi_0_356_1339
+  %rtp8_wtl_0_360_1347 = s_and_b64 %rtp8_we_0_360_1345, %rtp8_wl_0_360_1346
+  %rtp8_wtk_0_360_1348 = s_or_b64 %rtp8_wg_0_360_1344, %rtp8_wtl_0_360_1347
+  %rtp8_wbm_0_360_1349 = v_cndmask_b32 %rtp8_wbm_0_356_1338, %rtp8_om_0_360_1341, %rtp8_wtk_0_360_1348
+  %rtp8_wbi_0_360_1350 = v_cndmask_b32 %rtp8_wbi_0_356_1339, %rtp8_oi_0_360_1342, %rtp8_wtk_0_360_1348
+  %rtp8_wbw_0_360_1351 = v_cndmask_b32 %rtp8_wbw_0_356_1340, %rtp8_ow_0_360_1343, %rtp8_wtk_0_360_1348
+  %rtp8_pxm_0_1352 = v_permlanex16_b32_src12_inline %rtp8_wbm_0_360_1349, 0, 0
+  %rtp8_pxi_0_1353 = v_permlanex16_b32_src12_inline %rtp8_wbi_0_360_1350, 0, 0
+  %rtp8_pxw_0_1354 = v_permlanex16_b32_src12_inline %rtp8_wbw_0_360_1351, 0, 0
+  %rtp8_pg_0_1355 = v_cmp_gt_f32 %rtp8_pxm_0_1352, %rtp8_wbm_0_360_1349
+  %rtp8_pe_0_1356 = v_cmp_eq_f32 %rtp8_pxm_0_1352, %rtp8_wbm_0_360_1349
+  %rtp8_pl_0_1357 = v_cmp_lt_i32 %rtp8_pxi_0_1353, %rtp8_wbi_0_360_1350
+  %rtp8_ptl_0_1358 = s_and_b64 %rtp8_pe_0_1356, %rtp8_pl_0_1357
+  %rtp8_ptk_0_1359 = s_or_b64 %rtp8_pg_0_1355, %rtp8_ptl_0_1358
+  %rtp8_wi_0_1360 = v_cndmask_b32 %rtp8_wbi_0_360_1350, %rtp8_pxi_0_1353, %rtp8_ptk_0_1359
+  %rtp8_ww_0_1361 = v_cndmask_b32 %rtp8_wbw_0_360_1351, %rtp8_pxw_0_1354, %rtp8_ptk_0_1359
+  %rtp8_nws_0_1362 = v_add_f32 %rtp8_wsum0_1263, %rtp8_ww_0_1361
+  %rtp8_isw_0_0_1363 = v_cmp_eq_i32 %rtp8_ic_0_1059, %rtp8_wi_0_1360
+  %rtp8_nbb_0_0_1364 = v_cndmask_b32 %rtp8_bsm_0_1075, %rtp8_ninf_1057, %rtp8_isw_0_0_1363
+  %rtp8_isw_0_1_1365 = v_cmp_eq_i32 %rtp8_ic_1_1076, %rtp8_wi_0_1360
+  %rtp8_nbb_0_1_1366 = v_cndmask_b32 %rtp8_bsm_1_1092, %rtp8_ninf_1057, %rtp8_isw_0_1_1365
+  %rtp8_isw_0_2_1367 = v_cmp_eq_i32 %rtp8_ic_2_1093, %rtp8_wi_0_1360
+  %rtp8_nbb_0_2_1368 = v_cndmask_b32 %rtp8_bsm_2_1109, %rtp8_ninf_1057, %rtp8_isw_0_2_1367
+  %rtp8_isw_0_3_1369 = v_cmp_eq_i32 %rtp8_ic_3_1110, %rtp8_wi_0_1360
+  %rtp8_nbb_0_3_1370 = v_cndmask_b32 %rtp8_bsm_3_1126, %rtp8_ninf_1057, %rtp8_isw_0_3_1369
+  %rtp8_isw_0_4_1371 = v_cmp_eq_i32 %rtp8_ic_4_1127, %rtp8_wi_0_1360
+  %rtp8_nbb_0_4_1372 = v_cndmask_b32 %rtp8_bsm_4_1143, %rtp8_ninf_1057, %rtp8_isw_0_4_1371
+  %rtp8_isw_0_5_1373 = v_cmp_eq_i32 %rtp8_ic_5_1144, %rtp8_wi_0_1360
+  %rtp8_nbb_0_5_1374 = v_cndmask_b32 %rtp8_bsm_5_1160, %rtp8_ninf_1057, %rtp8_isw_0_5_1373
+  %rtp8_isw_0_6_1375 = v_cmp_eq_i32 %rtp8_ic_6_1161, %rtp8_wi_0_1360
+  %rtp8_nbb_0_6_1376 = v_cndmask_b32 %rtp8_bsm_6_1177, %rtp8_ninf_1057, %rtp8_isw_0_6_1375
+  %rtp8_isw_0_7_1377 = v_cmp_eq_i32 %rtp8_ic_7_1178, %rtp8_wi_0_1360
+  %rtp8_nbb_0_7_1378 = v_cndmask_b32 %rtp8_bsm_7_1194, %rtp8_ninf_1057, %rtp8_isw_0_7_1377
+  %rtp8_isw_0_8_1379 = v_cmp_eq_i32 %rtp8_ic_8_1195, %rtp8_wi_0_1360
+  %rtp8_nbb_0_8_1380 = v_cndmask_b32 %rtp8_bsm_8_1211, %rtp8_ninf_1057, %rtp8_isw_0_8_1379
+  %rtp8_isw_0_9_1381 = v_cmp_eq_i32 %rtp8_ic_9_1212, %rtp8_wi_0_1360
+  %rtp8_nbb_0_9_1382 = v_cndmask_b32 %rtp8_bsm_9_1228, %rtp8_ninf_1057, %rtp8_isw_0_9_1381
+  %rtp8_isw_0_10_1383 = v_cmp_eq_i32 %rtp8_ic_10_1229, %rtp8_wi_0_1360
+  %rtp8_nbb_0_10_1384 = v_cndmask_b32 %rtp8_bsm_10_1245, %rtp8_ninf_1057, %rtp8_isw_0_10_1383
+  %rtp8_isw_0_11_1385 = v_cmp_eq_i32 %rtp8_ic_11_1246, %rtp8_wi_0_1360
+  %rtp8_nbb_0_11_1386 = v_cndmask_b32 %rtp8_bsm_11_1262, %rtp8_ninf_1057, %rtp8_isw_0_11_1385
+  %rtp8_gt_1_1_1387 = v_cmp_gt_f32 %rtp8_nbb_0_1_1366, %rtp8_nbb_0_0_1364
+  %rtp8_nbm_1_1_1388 = v_cndmask_b32 %rtp8_nbb_0_0_1364, %rtp8_nbb_0_1_1366, %rtp8_gt_1_1_1387
+  %rtp8_nbi_1_1_1389 = v_cndmask_b32 %rtp8_ic_0_1059, %rtp8_ic_1_1076, %rtp8_gt_1_1_1387
+  %rtp8_nbw_1_1_1390 = v_cndmask_b32 %rtp8_sg_0_1073, %rtp8_sg_1_1090, %rtp8_gt_1_1_1387
+  %rtp8_gt_1_2_1391 = v_cmp_gt_f32 %rtp8_nbb_0_2_1368, %rtp8_nbm_1_1_1388
+  %rtp8_nbm_1_2_1392 = v_cndmask_b32 %rtp8_nbm_1_1_1388, %rtp8_nbb_0_2_1368, %rtp8_gt_1_2_1391
+  %rtp8_nbi_1_2_1393 = v_cndmask_b32 %rtp8_nbi_1_1_1389, %rtp8_ic_2_1093, %rtp8_gt_1_2_1391
+  %rtp8_nbw_1_2_1394 = v_cndmask_b32 %rtp8_nbw_1_1_1390, %rtp8_sg_2_1107, %rtp8_gt_1_2_1391
+  %rtp8_gt_1_3_1395 = v_cmp_gt_f32 %rtp8_nbb_0_3_1370, %rtp8_nbm_1_2_1392
+  %rtp8_nbm_1_3_1396 = v_cndmask_b32 %rtp8_nbm_1_2_1392, %rtp8_nbb_0_3_1370, %rtp8_gt_1_3_1395
+  %rtp8_nbi_1_3_1397 = v_cndmask_b32 %rtp8_nbi_1_2_1393, %rtp8_ic_3_1110, %rtp8_gt_1_3_1395
+  %rtp8_nbw_1_3_1398 = v_cndmask_b32 %rtp8_nbw_1_2_1394, %rtp8_sg_3_1124, %rtp8_gt_1_3_1395
+  %rtp8_gt_1_4_1399 = v_cmp_gt_f32 %rtp8_nbb_0_4_1372, %rtp8_nbm_1_3_1396
+  %rtp8_nbm_1_4_1400 = v_cndmask_b32 %rtp8_nbm_1_3_1396, %rtp8_nbb_0_4_1372, %rtp8_gt_1_4_1399
+  %rtp8_nbi_1_4_1401 = v_cndmask_b32 %rtp8_nbi_1_3_1397, %rtp8_ic_4_1127, %rtp8_gt_1_4_1399
+  %rtp8_nbw_1_4_1402 = v_cndmask_b32 %rtp8_nbw_1_3_1398, %rtp8_sg_4_1141, %rtp8_gt_1_4_1399
+  %rtp8_gt_1_5_1403 = v_cmp_gt_f32 %rtp8_nbb_0_5_1374, %rtp8_nbm_1_4_1400
+  %rtp8_nbm_1_5_1404 = v_cndmask_b32 %rtp8_nbm_1_4_1400, %rtp8_nbb_0_5_1374, %rtp8_gt_1_5_1403
+  %rtp8_nbi_1_5_1405 = v_cndmask_b32 %rtp8_nbi_1_4_1401, %rtp8_ic_5_1144, %rtp8_gt_1_5_1403
+  %rtp8_nbw_1_5_1406 = v_cndmask_b32 %rtp8_nbw_1_4_1402, %rtp8_sg_5_1158, %rtp8_gt_1_5_1403
+  %rtp8_gt_1_6_1407 = v_cmp_gt_f32 %rtp8_nbb_0_6_1376, %rtp8_nbm_1_5_1404
+  %rtp8_nbm_1_6_1408 = v_cndmask_b32 %rtp8_nbm_1_5_1404, %rtp8_nbb_0_6_1376, %rtp8_gt_1_6_1407
+  %rtp8_nbi_1_6_1409 = v_cndmask_b32 %rtp8_nbi_1_5_1405, %rtp8_ic_6_1161, %rtp8_gt_1_6_1407
+  %rtp8_nbw_1_6_1410 = v_cndmask_b32 %rtp8_nbw_1_5_1406, %rtp8_sg_6_1175, %rtp8_gt_1_6_1407
+  %rtp8_gt_1_7_1411 = v_cmp_gt_f32 %rtp8_nbb_0_7_1378, %rtp8_nbm_1_6_1408
+  %rtp8_nbm_1_7_1412 = v_cndmask_b32 %rtp8_nbm_1_6_1408, %rtp8_nbb_0_7_1378, %rtp8_gt_1_7_1411
+  %rtp8_nbi_1_7_1413 = v_cndmask_b32 %rtp8_nbi_1_6_1409, %rtp8_ic_7_1178, %rtp8_gt_1_7_1411
+  %rtp8_nbw_1_7_1414 = v_cndmask_b32 %rtp8_nbw_1_6_1410, %rtp8_sg_7_1192, %rtp8_gt_1_7_1411
+  %rtp8_gt_1_8_1415 = v_cmp_gt_f32 %rtp8_nbb_0_8_1380, %rtp8_nbm_1_7_1412
+  %rtp8_nbm_1_8_1416 = v_cndmask_b32 %rtp8_nbm_1_7_1412, %rtp8_nbb_0_8_1380, %rtp8_gt_1_8_1415
+  %rtp8_nbi_1_8_1417 = v_cndmask_b32 %rtp8_nbi_1_7_1413, %rtp8_ic_8_1195, %rtp8_gt_1_8_1415
+  %rtp8_nbw_1_8_1418 = v_cndmask_b32 %rtp8_nbw_1_7_1414, %rtp8_sg_8_1209, %rtp8_gt_1_8_1415
+  %rtp8_gt_1_9_1419 = v_cmp_gt_f32 %rtp8_nbb_0_9_1382, %rtp8_nbm_1_8_1416
+  %rtp8_nbm_1_9_1420 = v_cndmask_b32 %rtp8_nbm_1_8_1416, %rtp8_nbb_0_9_1382, %rtp8_gt_1_9_1419
+  %rtp8_nbi_1_9_1421 = v_cndmask_b32 %rtp8_nbi_1_8_1417, %rtp8_ic_9_1212, %rtp8_gt_1_9_1419
+  %rtp8_nbw_1_9_1422 = v_cndmask_b32 %rtp8_nbw_1_8_1418, %rtp8_sg_9_1226, %rtp8_gt_1_9_1419
+  %rtp8_gt_1_10_1423 = v_cmp_gt_f32 %rtp8_nbb_0_10_1384, %rtp8_nbm_1_9_1420
+  %rtp8_nbm_1_10_1424 = v_cndmask_b32 %rtp8_nbm_1_9_1420, %rtp8_nbb_0_10_1384, %rtp8_gt_1_10_1423
+  %rtp8_nbi_1_10_1425 = v_cndmask_b32 %rtp8_nbi_1_9_1421, %rtp8_ic_10_1229, %rtp8_gt_1_10_1423
+  %rtp8_nbw_1_10_1426 = v_cndmask_b32 %rtp8_nbw_1_9_1422, %rtp8_sg_10_1243, %rtp8_gt_1_10_1423
+  %rtp8_gt_1_11_1427 = v_cmp_gt_f32 %rtp8_nbb_0_11_1386, %rtp8_nbm_1_10_1424
+  %rtp8_nbm_1_11_1428 = v_cndmask_b32 %rtp8_nbm_1_10_1424, %rtp8_nbb_0_11_1386, %rtp8_gt_1_11_1427
+  %rtp8_nbi_1_11_1429 = v_cndmask_b32 %rtp8_nbi_1_10_1425, %rtp8_ic_11_1246, %rtp8_gt_1_11_1427
+  %rtp8_nbw_1_11_1430 = v_cndmask_b32 %rtp8_nbw_1_10_1426, %rtp8_sg_11_1260, %rtp8_gt_1_11_1427
+  %rtp8_om_1_353_1431 = v_mov_b32_dpp16 %rtp8_nbm_1_11_1428 {dpp_ctrl = 353}
+  %rtp8_oi_1_353_1432 = v_mov_b32_dpp16 %rtp8_nbi_1_11_1429 {dpp_ctrl = 353}
+  %rtp8_ow_1_353_1433 = v_mov_b32_dpp16 %rtp8_nbw_1_11_1430 {dpp_ctrl = 353}
+  %rtp8_wg_1_353_1434 = v_cmp_gt_f32 %rtp8_om_1_353_1431, %rtp8_nbm_1_11_1428
+  %rtp8_we_1_353_1435 = v_cmp_eq_f32 %rtp8_om_1_353_1431, %rtp8_nbm_1_11_1428
+  %rtp8_wl_1_353_1436 = v_cmp_lt_i32 %rtp8_oi_1_353_1432, %rtp8_nbi_1_11_1429
+  %rtp8_wtl_1_353_1437 = s_and_b64 %rtp8_we_1_353_1435, %rtp8_wl_1_353_1436
+  %rtp8_wtk_1_353_1438 = s_or_b64 %rtp8_wg_1_353_1434, %rtp8_wtl_1_353_1437
+  %rtp8_wbm_1_353_1439 = v_cndmask_b32 %rtp8_nbm_1_11_1428, %rtp8_om_1_353_1431, %rtp8_wtk_1_353_1438
+  %rtp8_wbi_1_353_1440 = v_cndmask_b32 %rtp8_nbi_1_11_1429, %rtp8_oi_1_353_1432, %rtp8_wtk_1_353_1438
+  %rtp8_wbw_1_353_1441 = v_cndmask_b32 %rtp8_nbw_1_11_1430, %rtp8_ow_1_353_1433, %rtp8_wtk_1_353_1438
+  %rtp8_om_1_354_1442 = v_mov_b32_dpp16 %rtp8_wbm_1_353_1439 {dpp_ctrl = 354}
+  %rtp8_oi_1_354_1443 = v_mov_b32_dpp16 %rtp8_wbi_1_353_1440 {dpp_ctrl = 354}
+  %rtp8_ow_1_354_1444 = v_mov_b32_dpp16 %rtp8_wbw_1_353_1441 {dpp_ctrl = 354}
+  %rtp8_wg_1_354_1445 = v_cmp_gt_f32 %rtp8_om_1_354_1442, %rtp8_wbm_1_353_1439
+  %rtp8_we_1_354_1446 = v_cmp_eq_f32 %rtp8_om_1_354_1442, %rtp8_wbm_1_353_1439
+  %rtp8_wl_1_354_1447 = v_cmp_lt_i32 %rtp8_oi_1_354_1443, %rtp8_wbi_1_353_1440
+  %rtp8_wtl_1_354_1448 = s_and_b64 %rtp8_we_1_354_1446, %rtp8_wl_1_354_1447
+  %rtp8_wtk_1_354_1449 = s_or_b64 %rtp8_wg_1_354_1445, %rtp8_wtl_1_354_1448
+  %rtp8_wbm_1_354_1450 = v_cndmask_b32 %rtp8_wbm_1_353_1439, %rtp8_om_1_354_1442, %rtp8_wtk_1_354_1449
+  %rtp8_wbi_1_354_1451 = v_cndmask_b32 %rtp8_wbi_1_353_1440, %rtp8_oi_1_354_1443, %rtp8_wtk_1_354_1449
+  %rtp8_wbw_1_354_1452 = v_cndmask_b32 %rtp8_wbw_1_353_1441, %rtp8_ow_1_354_1444, %rtp8_wtk_1_354_1449
+  %rtp8_om_1_356_1453 = v_mov_b32_dpp16 %rtp8_wbm_1_354_1450 {dpp_ctrl = 356}
+  %rtp8_oi_1_356_1454 = v_mov_b32_dpp16 %rtp8_wbi_1_354_1451 {dpp_ctrl = 356}
+  %rtp8_ow_1_356_1455 = v_mov_b32_dpp16 %rtp8_wbw_1_354_1452 {dpp_ctrl = 356}
+  %rtp8_wg_1_356_1456 = v_cmp_gt_f32 %rtp8_om_1_356_1453, %rtp8_wbm_1_354_1450
+  %rtp8_we_1_356_1457 = v_cmp_eq_f32 %rtp8_om_1_356_1453, %rtp8_wbm_1_354_1450
+  %rtp8_wl_1_356_1458 = v_cmp_lt_i32 %rtp8_oi_1_356_1454, %rtp8_wbi_1_354_1451
+  %rtp8_wtl_1_356_1459 = s_and_b64 %rtp8_we_1_356_1457, %rtp8_wl_1_356_1458
+  %rtp8_wtk_1_356_1460 = s_or_b64 %rtp8_wg_1_356_1456, %rtp8_wtl_1_356_1459
+  %rtp8_wbm_1_356_1461 = v_cndmask_b32 %rtp8_wbm_1_354_1450, %rtp8_om_1_356_1453, %rtp8_wtk_1_356_1460
+  %rtp8_wbi_1_356_1462 = v_cndmask_b32 %rtp8_wbi_1_354_1451, %rtp8_oi_1_356_1454, %rtp8_wtk_1_356_1460
+  %rtp8_wbw_1_356_1463 = v_cndmask_b32 %rtp8_wbw_1_354_1452, %rtp8_ow_1_356_1455, %rtp8_wtk_1_356_1460
+  %rtp8_om_1_360_1464 = v_mov_b32_dpp16 %rtp8_wbm_1_356_1461 {dpp_ctrl = 360}
+  %rtp8_oi_1_360_1465 = v_mov_b32_dpp16 %rtp8_wbi_1_356_1462 {dpp_ctrl = 360}
+  %rtp8_ow_1_360_1466 = v_mov_b32_dpp16 %rtp8_wbw_1_356_1463 {dpp_ctrl = 360}
+  %rtp8_wg_1_360_1467 = v_cmp_gt_f32 %rtp8_om_1_360_1464, %rtp8_wbm_1_356_1461
+  %rtp8_we_1_360_1468 = v_cmp_eq_f32 %rtp8_om_1_360_1464, %rtp8_wbm_1_356_1461
+  %rtp8_wl_1_360_1469 = v_cmp_lt_i32 %rtp8_oi_1_360_1465, %rtp8_wbi_1_356_1462
+  %rtp8_wtl_1_360_1470 = s_and_b64 %rtp8_we_1_360_1468, %rtp8_wl_1_360_1469
+  %rtp8_wtk_1_360_1471 = s_or_b64 %rtp8_wg_1_360_1467, %rtp8_wtl_1_360_1470
+  %rtp8_wbm_1_360_1472 = v_cndmask_b32 %rtp8_wbm_1_356_1461, %rtp8_om_1_360_1464, %rtp8_wtk_1_360_1471
+  %rtp8_wbi_1_360_1473 = v_cndmask_b32 %rtp8_wbi_1_356_1462, %rtp8_oi_1_360_1465, %rtp8_wtk_1_360_1471
+  %rtp8_wbw_1_360_1474 = v_cndmask_b32 %rtp8_wbw_1_356_1463, %rtp8_ow_1_360_1466, %rtp8_wtk_1_360_1471
+  %rtp8_pxm_1_1475 = v_permlanex16_b32_src12_inline %rtp8_wbm_1_360_1472, 0, 0
+  %rtp8_pxi_1_1476 = v_permlanex16_b32_src12_inline %rtp8_wbi_1_360_1473, 0, 0
+  %rtp8_pxw_1_1477 = v_permlanex16_b32_src12_inline %rtp8_wbw_1_360_1474, 0, 0
+  %rtp8_pg_1_1478 = v_cmp_gt_f32 %rtp8_pxm_1_1475, %rtp8_wbm_1_360_1472
+  %rtp8_pe_1_1479 = v_cmp_eq_f32 %rtp8_pxm_1_1475, %rtp8_wbm_1_360_1472
+  %rtp8_pl_1_1480 = v_cmp_lt_i32 %rtp8_pxi_1_1476, %rtp8_wbi_1_360_1473
+  %rtp8_ptl_1_1481 = s_and_b64 %rtp8_pe_1_1479, %rtp8_pl_1_1480
+  %rtp8_ptk_1_1482 = s_or_b64 %rtp8_pg_1_1478, %rtp8_ptl_1_1481
+  %rtp8_wi_1_1483 = v_cndmask_b32 %rtp8_wbi_1_360_1473, %rtp8_pxi_1_1476, %rtp8_ptk_1_1482
+  %rtp8_ww_1_1484 = v_cndmask_b32 %rtp8_wbw_1_360_1474, %rtp8_pxw_1_1477, %rtp8_ptk_1_1482
+  %rtp8_nws_1_1485 = v_add_f32 %rtp8_nws_0_1362, %rtp8_ww_1_1484
+  %rtp8_isw_1_0_1486 = v_cmp_eq_i32 %rtp8_ic_0_1059, %rtp8_wi_1_1483
+  %rtp8_nbb_1_0_1487 = v_cndmask_b32 %rtp8_nbb_0_0_1364, %rtp8_ninf_1057, %rtp8_isw_1_0_1486
+  %rtp8_isw_1_1_1488 = v_cmp_eq_i32 %rtp8_ic_1_1076, %rtp8_wi_1_1483
+  %rtp8_nbb_1_1_1489 = v_cndmask_b32 %rtp8_nbb_0_1_1366, %rtp8_ninf_1057, %rtp8_isw_1_1_1488
+  %rtp8_isw_1_2_1490 = v_cmp_eq_i32 %rtp8_ic_2_1093, %rtp8_wi_1_1483
+  %rtp8_nbb_1_2_1491 = v_cndmask_b32 %rtp8_nbb_0_2_1368, %rtp8_ninf_1057, %rtp8_isw_1_2_1490
+  %rtp8_isw_1_3_1492 = v_cmp_eq_i32 %rtp8_ic_3_1110, %rtp8_wi_1_1483
+  %rtp8_nbb_1_3_1493 = v_cndmask_b32 %rtp8_nbb_0_3_1370, %rtp8_ninf_1057, %rtp8_isw_1_3_1492
+  %rtp8_isw_1_4_1494 = v_cmp_eq_i32 %rtp8_ic_4_1127, %rtp8_wi_1_1483
+  %rtp8_nbb_1_4_1495 = v_cndmask_b32 %rtp8_nbb_0_4_1372, %rtp8_ninf_1057, %rtp8_isw_1_4_1494
+  %rtp8_isw_1_5_1496 = v_cmp_eq_i32 %rtp8_ic_5_1144, %rtp8_wi_1_1483
+  %rtp8_nbb_1_5_1497 = v_cndmask_b32 %rtp8_nbb_0_5_1374, %rtp8_ninf_1057, %rtp8_isw_1_5_1496
+  %rtp8_isw_1_6_1498 = v_cmp_eq_i32 %rtp8_ic_6_1161, %rtp8_wi_1_1483
+  %rtp8_nbb_1_6_1499 = v_cndmask_b32 %rtp8_nbb_0_6_1376, %rtp8_ninf_1057, %rtp8_isw_1_6_1498
+  %rtp8_isw_1_7_1500 = v_cmp_eq_i32 %rtp8_ic_7_1178, %rtp8_wi_1_1483
+  %rtp8_nbb_1_7_1501 = v_cndmask_b32 %rtp8_nbb_0_7_1378, %rtp8_ninf_1057, %rtp8_isw_1_7_1500
+  %rtp8_isw_1_8_1502 = v_cmp_eq_i32 %rtp8_ic_8_1195, %rtp8_wi_1_1483
+  %rtp8_nbb_1_8_1503 = v_cndmask_b32 %rtp8_nbb_0_8_1380, %rtp8_ninf_1057, %rtp8_isw_1_8_1502
+  %rtp8_isw_1_9_1504 = v_cmp_eq_i32 %rtp8_ic_9_1212, %rtp8_wi_1_1483
+  %rtp8_nbb_1_9_1505 = v_cndmask_b32 %rtp8_nbb_0_9_1382, %rtp8_ninf_1057, %rtp8_isw_1_9_1504
+  %rtp8_isw_1_10_1506 = v_cmp_eq_i32 %rtp8_ic_10_1229, %rtp8_wi_1_1483
+  %rtp8_nbb_1_10_1507 = v_cndmask_b32 %rtp8_nbb_0_10_1384, %rtp8_ninf_1057, %rtp8_isw_1_10_1506
+  %rtp8_isw_1_11_1508 = v_cmp_eq_i32 %rtp8_ic_11_1246, %rtp8_wi_1_1483
+  %rtp8_nbb_1_11_1509 = v_cndmask_b32 %rtp8_nbb_0_11_1386, %rtp8_ninf_1057, %rtp8_isw_1_11_1508
+  %rtp8_gt_2_1_1510 = v_cmp_gt_f32 %rtp8_nbb_1_1_1489, %rtp8_nbb_1_0_1487
+  %rtp8_nbm_2_1_1511 = v_cndmask_b32 %rtp8_nbb_1_0_1487, %rtp8_nbb_1_1_1489, %rtp8_gt_2_1_1510
+  %rtp8_nbi_2_1_1512 = v_cndmask_b32 %rtp8_ic_0_1059, %rtp8_ic_1_1076, %rtp8_gt_2_1_1510
+  %rtp8_nbw_2_1_1513 = v_cndmask_b32 %rtp8_sg_0_1073, %rtp8_sg_1_1090, %rtp8_gt_2_1_1510
+  %rtp8_gt_2_2_1514 = v_cmp_gt_f32 %rtp8_nbb_1_2_1491, %rtp8_nbm_2_1_1511
+  %rtp8_nbm_2_2_1515 = v_cndmask_b32 %rtp8_nbm_2_1_1511, %rtp8_nbb_1_2_1491, %rtp8_gt_2_2_1514
+  %rtp8_nbi_2_2_1516 = v_cndmask_b32 %rtp8_nbi_2_1_1512, %rtp8_ic_2_1093, %rtp8_gt_2_2_1514
+  %rtp8_nbw_2_2_1517 = v_cndmask_b32 %rtp8_nbw_2_1_1513, %rtp8_sg_2_1107, %rtp8_gt_2_2_1514
+  %rtp8_gt_2_3_1518 = v_cmp_gt_f32 %rtp8_nbb_1_3_1493, %rtp8_nbm_2_2_1515
+  %rtp8_nbm_2_3_1519 = v_cndmask_b32 %rtp8_nbm_2_2_1515, %rtp8_nbb_1_3_1493, %rtp8_gt_2_3_1518
+  %rtp8_nbi_2_3_1520 = v_cndmask_b32 %rtp8_nbi_2_2_1516, %rtp8_ic_3_1110, %rtp8_gt_2_3_1518
+  %rtp8_nbw_2_3_1521 = v_cndmask_b32 %rtp8_nbw_2_2_1517, %rtp8_sg_3_1124, %rtp8_gt_2_3_1518
+  %rtp8_gt_2_4_1522 = v_cmp_gt_f32 %rtp8_nbb_1_4_1495, %rtp8_nbm_2_3_1519
+  %rtp8_nbm_2_4_1523 = v_cndmask_b32 %rtp8_nbm_2_3_1519, %rtp8_nbb_1_4_1495, %rtp8_gt_2_4_1522
+  %rtp8_nbi_2_4_1524 = v_cndmask_b32 %rtp8_nbi_2_3_1520, %rtp8_ic_4_1127, %rtp8_gt_2_4_1522
+  %rtp8_nbw_2_4_1525 = v_cndmask_b32 %rtp8_nbw_2_3_1521, %rtp8_sg_4_1141, %rtp8_gt_2_4_1522
+  %rtp8_gt_2_5_1526 = v_cmp_gt_f32 %rtp8_nbb_1_5_1497, %rtp8_nbm_2_4_1523
+  %rtp8_nbm_2_5_1527 = v_cndmask_b32 %rtp8_nbm_2_4_1523, %rtp8_nbb_1_5_1497, %rtp8_gt_2_5_1526
+  %rtp8_nbi_2_5_1528 = v_cndmask_b32 %rtp8_nbi_2_4_1524, %rtp8_ic_5_1144, %rtp8_gt_2_5_1526
+  %rtp8_nbw_2_5_1529 = v_cndmask_b32 %rtp8_nbw_2_4_1525, %rtp8_sg_5_1158, %rtp8_gt_2_5_1526
+  %rtp8_gt_2_6_1530 = v_cmp_gt_f32 %rtp8_nbb_1_6_1499, %rtp8_nbm_2_5_1527
+  %rtp8_nbm_2_6_1531 = v_cndmask_b32 %rtp8_nbm_2_5_1527, %rtp8_nbb_1_6_1499, %rtp8_gt_2_6_1530
+  %rtp8_nbi_2_6_1532 = v_cndmask_b32 %rtp8_nbi_2_5_1528, %rtp8_ic_6_1161, %rtp8_gt_2_6_1530
+  %rtp8_nbw_2_6_1533 = v_cndmask_b32 %rtp8_nbw_2_5_1529, %rtp8_sg_6_1175, %rtp8_gt_2_6_1530
+  %rtp8_gt_2_7_1534 = v_cmp_gt_f32 %rtp8_nbb_1_7_1501, %rtp8_nbm_2_6_1531
+  %rtp8_nbm_2_7_1535 = v_cndmask_b32 %rtp8_nbm_2_6_1531, %rtp8_nbb_1_7_1501, %rtp8_gt_2_7_1534
+  %rtp8_nbi_2_7_1536 = v_cndmask_b32 %rtp8_nbi_2_6_1532, %rtp8_ic_7_1178, %rtp8_gt_2_7_1534
+  %rtp8_nbw_2_7_1537 = v_cndmask_b32 %rtp8_nbw_2_6_1533, %rtp8_sg_7_1192, %rtp8_gt_2_7_1534
+  %rtp8_gt_2_8_1538 = v_cmp_gt_f32 %rtp8_nbb_1_8_1503, %rtp8_nbm_2_7_1535
+  %rtp8_nbm_2_8_1539 = v_cndmask_b32 %rtp8_nbm_2_7_1535, %rtp8_nbb_1_8_1503, %rtp8_gt_2_8_1538
+  %rtp8_nbi_2_8_1540 = v_cndmask_b32 %rtp8_nbi_2_7_1536, %rtp8_ic_8_1195, %rtp8_gt_2_8_1538
+  %rtp8_nbw_2_8_1541 = v_cndmask_b32 %rtp8_nbw_2_7_1537, %rtp8_sg_8_1209, %rtp8_gt_2_8_1538
+  %rtp8_gt_2_9_1542 = v_cmp_gt_f32 %rtp8_nbb_1_9_1505, %rtp8_nbm_2_8_1539
+  %rtp8_nbm_2_9_1543 = v_cndmask_b32 %rtp8_nbm_2_8_1539, %rtp8_nbb_1_9_1505, %rtp8_gt_2_9_1542
+  %rtp8_nbi_2_9_1544 = v_cndmask_b32 %rtp8_nbi_2_8_1540, %rtp8_ic_9_1212, %rtp8_gt_2_9_1542
+  %rtp8_nbw_2_9_1545 = v_cndmask_b32 %rtp8_nbw_2_8_1541, %rtp8_sg_9_1226, %rtp8_gt_2_9_1542
+  %rtp8_gt_2_10_1546 = v_cmp_gt_f32 %rtp8_nbb_1_10_1507, %rtp8_nbm_2_9_1543
+  %rtp8_nbm_2_10_1547 = v_cndmask_b32 %rtp8_nbm_2_9_1543, %rtp8_nbb_1_10_1507, %rtp8_gt_2_10_1546
+  %rtp8_nbi_2_10_1548 = v_cndmask_b32 %rtp8_nbi_2_9_1544, %rtp8_ic_10_1229, %rtp8_gt_2_10_1546
+  %rtp8_nbw_2_10_1549 = v_cndmask_b32 %rtp8_nbw_2_9_1545, %rtp8_sg_10_1243, %rtp8_gt_2_10_1546
+  %rtp8_gt_2_11_1550 = v_cmp_gt_f32 %rtp8_nbb_1_11_1509, %rtp8_nbm_2_10_1547
+  %rtp8_nbm_2_11_1551 = v_cndmask_b32 %rtp8_nbm_2_10_1547, %rtp8_nbb_1_11_1509, %rtp8_gt_2_11_1550
+  %rtp8_nbi_2_11_1552 = v_cndmask_b32 %rtp8_nbi_2_10_1548, %rtp8_ic_11_1246, %rtp8_gt_2_11_1550
+  %rtp8_nbw_2_11_1553 = v_cndmask_b32 %rtp8_nbw_2_10_1549, %rtp8_sg_11_1260, %rtp8_gt_2_11_1550
+  %rtp8_om_2_353_1554 = v_mov_b32_dpp16 %rtp8_nbm_2_11_1551 {dpp_ctrl = 353}
+  %rtp8_oi_2_353_1555 = v_mov_b32_dpp16 %rtp8_nbi_2_11_1552 {dpp_ctrl = 353}
+  %rtp8_ow_2_353_1556 = v_mov_b32_dpp16 %rtp8_nbw_2_11_1553 {dpp_ctrl = 353}
+  %rtp8_wg_2_353_1557 = v_cmp_gt_f32 %rtp8_om_2_353_1554, %rtp8_nbm_2_11_1551
+  %rtp8_we_2_353_1558 = v_cmp_eq_f32 %rtp8_om_2_353_1554, %rtp8_nbm_2_11_1551
+  %rtp8_wl_2_353_1559 = v_cmp_lt_i32 %rtp8_oi_2_353_1555, %rtp8_nbi_2_11_1552
+  %rtp8_wtl_2_353_1560 = s_and_b64 %rtp8_we_2_353_1558, %rtp8_wl_2_353_1559
+  %rtp8_wtk_2_353_1561 = s_or_b64 %rtp8_wg_2_353_1557, %rtp8_wtl_2_353_1560
+  %rtp8_wbm_2_353_1562 = v_cndmask_b32 %rtp8_nbm_2_11_1551, %rtp8_om_2_353_1554, %rtp8_wtk_2_353_1561
+  %rtp8_wbi_2_353_1563 = v_cndmask_b32 %rtp8_nbi_2_11_1552, %rtp8_oi_2_353_1555, %rtp8_wtk_2_353_1561
+  %rtp8_wbw_2_353_1564 = v_cndmask_b32 %rtp8_nbw_2_11_1553, %rtp8_ow_2_353_1556, %rtp8_wtk_2_353_1561
+  %rtp8_om_2_354_1565 = v_mov_b32_dpp16 %rtp8_wbm_2_353_1562 {dpp_ctrl = 354}
+  %rtp8_oi_2_354_1566 = v_mov_b32_dpp16 %rtp8_wbi_2_353_1563 {dpp_ctrl = 354}
+  %rtp8_ow_2_354_1567 = v_mov_b32_dpp16 %rtp8_wbw_2_353_1564 {dpp_ctrl = 354}
+  %rtp8_wg_2_354_1568 = v_cmp_gt_f32 %rtp8_om_2_354_1565, %rtp8_wbm_2_353_1562
+  %rtp8_we_2_354_1569 = v_cmp_eq_f32 %rtp8_om_2_354_1565, %rtp8_wbm_2_353_1562
+  %rtp8_wl_2_354_1570 = v_cmp_lt_i32 %rtp8_oi_2_354_1566, %rtp8_wbi_2_353_1563
+  %rtp8_wtl_2_354_1571 = s_and_b64 %rtp8_we_2_354_1569, %rtp8_wl_2_354_1570
+  %rtp8_wtk_2_354_1572 = s_or_b64 %rtp8_wg_2_354_1568, %rtp8_wtl_2_354_1571
+  %rtp8_wbm_2_354_1573 = v_cndmask_b32 %rtp8_wbm_2_353_1562, %rtp8_om_2_354_1565, %rtp8_wtk_2_354_1572
+  %rtp8_wbi_2_354_1574 = v_cndmask_b32 %rtp8_wbi_2_353_1563, %rtp8_oi_2_354_1566, %rtp8_wtk_2_354_1572
+  %rtp8_wbw_2_354_1575 = v_cndmask_b32 %rtp8_wbw_2_353_1564, %rtp8_ow_2_354_1567, %rtp8_wtk_2_354_1572
+  %rtp8_om_2_356_1576 = v_mov_b32_dpp16 %rtp8_wbm_2_354_1573 {dpp_ctrl = 356}
+  %rtp8_oi_2_356_1577 = v_mov_b32_dpp16 %rtp8_wbi_2_354_1574 {dpp_ctrl = 356}
+  %rtp8_ow_2_356_1578 = v_mov_b32_dpp16 %rtp8_wbw_2_354_1575 {dpp_ctrl = 356}
+  %rtp8_wg_2_356_1579 = v_cmp_gt_f32 %rtp8_om_2_356_1576, %rtp8_wbm_2_354_1573
+  %rtp8_we_2_356_1580 = v_cmp_eq_f32 %rtp8_om_2_356_1576, %rtp8_wbm_2_354_1573
+  %rtp8_wl_2_356_1581 = v_cmp_lt_i32 %rtp8_oi_2_356_1577, %rtp8_wbi_2_354_1574
+  %rtp8_wtl_2_356_1582 = s_and_b64 %rtp8_we_2_356_1580, %rtp8_wl_2_356_1581
+  %rtp8_wtk_2_356_1583 = s_or_b64 %rtp8_wg_2_356_1579, %rtp8_wtl_2_356_1582
+  %rtp8_wbm_2_356_1584 = v_cndmask_b32 %rtp8_wbm_2_354_1573, %rtp8_om_2_356_1576, %rtp8_wtk_2_356_1583
+  %rtp8_wbi_2_356_1585 = v_cndmask_b32 %rtp8_wbi_2_354_1574, %rtp8_oi_2_356_1577, %rtp8_wtk_2_356_1583
+  %rtp8_wbw_2_356_1586 = v_cndmask_b32 %rtp8_wbw_2_354_1575, %rtp8_ow_2_356_1578, %rtp8_wtk_2_356_1583
+  %rtp8_om_2_360_1587 = v_mov_b32_dpp16 %rtp8_wbm_2_356_1584 {dpp_ctrl = 360}
+  %rtp8_oi_2_360_1588 = v_mov_b32_dpp16 %rtp8_wbi_2_356_1585 {dpp_ctrl = 360}
+  %rtp8_ow_2_360_1589 = v_mov_b32_dpp16 %rtp8_wbw_2_356_1586 {dpp_ctrl = 360}
+  %rtp8_wg_2_360_1590 = v_cmp_gt_f32 %rtp8_om_2_360_1587, %rtp8_wbm_2_356_1584
+  %rtp8_we_2_360_1591 = v_cmp_eq_f32 %rtp8_om_2_360_1587, %rtp8_wbm_2_356_1584
+  %rtp8_wl_2_360_1592 = v_cmp_lt_i32 %rtp8_oi_2_360_1588, %rtp8_wbi_2_356_1585
+  %rtp8_wtl_2_360_1593 = s_and_b64 %rtp8_we_2_360_1591, %rtp8_wl_2_360_1592
+  %rtp8_wtk_2_360_1594 = s_or_b64 %rtp8_wg_2_360_1590, %rtp8_wtl_2_360_1593
+  %rtp8_wbm_2_360_1595 = v_cndmask_b32 %rtp8_wbm_2_356_1584, %rtp8_om_2_360_1587, %rtp8_wtk_2_360_1594
+  %rtp8_wbi_2_360_1596 = v_cndmask_b32 %rtp8_wbi_2_356_1585, %rtp8_oi_2_360_1588, %rtp8_wtk_2_360_1594
+  %rtp8_wbw_2_360_1597 = v_cndmask_b32 %rtp8_wbw_2_356_1586, %rtp8_ow_2_360_1589, %rtp8_wtk_2_360_1594
+  %rtp8_pxm_2_1598 = v_permlanex16_b32_src12_inline %rtp8_wbm_2_360_1595, 0, 0
+  %rtp8_pxi_2_1599 = v_permlanex16_b32_src12_inline %rtp8_wbi_2_360_1596, 0, 0
+  %rtp8_pxw_2_1600 = v_permlanex16_b32_src12_inline %rtp8_wbw_2_360_1597, 0, 0
+  %rtp8_pg_2_1601 = v_cmp_gt_f32 %rtp8_pxm_2_1598, %rtp8_wbm_2_360_1595
+  %rtp8_pe_2_1602 = v_cmp_eq_f32 %rtp8_pxm_2_1598, %rtp8_wbm_2_360_1595
+  %rtp8_pl_2_1603 = v_cmp_lt_i32 %rtp8_pxi_2_1599, %rtp8_wbi_2_360_1596
+  %rtp8_ptl_2_1604 = s_and_b64 %rtp8_pe_2_1602, %rtp8_pl_2_1603
+  %rtp8_ptk_2_1605 = s_or_b64 %rtp8_pg_2_1601, %rtp8_ptl_2_1604
+  %rtp8_wi_2_1606 = v_cndmask_b32 %rtp8_wbi_2_360_1596, %rtp8_pxi_2_1599, %rtp8_ptk_2_1605
+  %rtp8_ww_2_1607 = v_cndmask_b32 %rtp8_wbw_2_360_1597, %rtp8_pxw_2_1600, %rtp8_ptk_2_1605
+  %rtp8_nws_2_1608 = v_add_f32 %rtp8_nws_1_1485, %rtp8_ww_2_1607
+  %rtp8_isw_2_0_1609 = v_cmp_eq_i32 %rtp8_ic_0_1059, %rtp8_wi_2_1606
+  %rtp8_nbb_2_0_1610 = v_cndmask_b32 %rtp8_nbb_1_0_1487, %rtp8_ninf_1057, %rtp8_isw_2_0_1609
+  %rtp8_isw_2_1_1611 = v_cmp_eq_i32 %rtp8_ic_1_1076, %rtp8_wi_2_1606
+  %rtp8_nbb_2_1_1612 = v_cndmask_b32 %rtp8_nbb_1_1_1489, %rtp8_ninf_1057, %rtp8_isw_2_1_1611
+  %rtp8_isw_2_2_1613 = v_cmp_eq_i32 %rtp8_ic_2_1093, %rtp8_wi_2_1606
+  %rtp8_nbb_2_2_1614 = v_cndmask_b32 %rtp8_nbb_1_2_1491, %rtp8_ninf_1057, %rtp8_isw_2_2_1613
+  %rtp8_isw_2_3_1615 = v_cmp_eq_i32 %rtp8_ic_3_1110, %rtp8_wi_2_1606
+  %rtp8_nbb_2_3_1616 = v_cndmask_b32 %rtp8_nbb_1_3_1493, %rtp8_ninf_1057, %rtp8_isw_2_3_1615
+  %rtp8_isw_2_4_1617 = v_cmp_eq_i32 %rtp8_ic_4_1127, %rtp8_wi_2_1606
+  %rtp8_nbb_2_4_1618 = v_cndmask_b32 %rtp8_nbb_1_4_1495, %rtp8_ninf_1057, %rtp8_isw_2_4_1617
+  %rtp8_isw_2_5_1619 = v_cmp_eq_i32 %rtp8_ic_5_1144, %rtp8_wi_2_1606
+  %rtp8_nbb_2_5_1620 = v_cndmask_b32 %rtp8_nbb_1_5_1497, %rtp8_ninf_1057, %rtp8_isw_2_5_1619
+  %rtp8_isw_2_6_1621 = v_cmp_eq_i32 %rtp8_ic_6_1161, %rtp8_wi_2_1606
+  %rtp8_nbb_2_6_1622 = v_cndmask_b32 %rtp8_nbb_1_6_1499, %rtp8_ninf_1057, %rtp8_isw_2_6_1621
+  %rtp8_isw_2_7_1623 = v_cmp_eq_i32 %rtp8_ic_7_1178, %rtp8_wi_2_1606
+  %rtp8_nbb_2_7_1624 = v_cndmask_b32 %rtp8_nbb_1_7_1501, %rtp8_ninf_1057, %rtp8_isw_2_7_1623
+  %rtp8_isw_2_8_1625 = v_cmp_eq_i32 %rtp8_ic_8_1195, %rtp8_wi_2_1606
+  %rtp8_nbb_2_8_1626 = v_cndmask_b32 %rtp8_nbb_1_8_1503, %rtp8_ninf_1057, %rtp8_isw_2_8_1625
+  %rtp8_isw_2_9_1627 = v_cmp_eq_i32 %rtp8_ic_9_1212, %rtp8_wi_2_1606
+  %rtp8_nbb_2_9_1628 = v_cndmask_b32 %rtp8_nbb_1_9_1505, %rtp8_ninf_1057, %rtp8_isw_2_9_1627
+  %rtp8_isw_2_10_1629 = v_cmp_eq_i32 %rtp8_ic_10_1229, %rtp8_wi_2_1606
+  %rtp8_nbb_2_10_1630 = v_cndmask_b32 %rtp8_nbb_1_10_1507, %rtp8_ninf_1057, %rtp8_isw_2_10_1629
+  %rtp8_isw_2_11_1631 = v_cmp_eq_i32 %rtp8_ic_11_1246, %rtp8_wi_2_1606
+  %rtp8_nbb_2_11_1632 = v_cndmask_b32 %rtp8_nbb_1_11_1509, %rtp8_ninf_1057, %rtp8_isw_2_11_1631
+  %rtp8_gt_3_1_1633 = v_cmp_gt_f32 %rtp8_nbb_2_1_1612, %rtp8_nbb_2_0_1610
+  %rtp8_nbm_3_1_1634 = v_cndmask_b32 %rtp8_nbb_2_0_1610, %rtp8_nbb_2_1_1612, %rtp8_gt_3_1_1633
+  %rtp8_nbi_3_1_1635 = v_cndmask_b32 %rtp8_ic_0_1059, %rtp8_ic_1_1076, %rtp8_gt_3_1_1633
+  %rtp8_nbw_3_1_1636 = v_cndmask_b32 %rtp8_sg_0_1073, %rtp8_sg_1_1090, %rtp8_gt_3_1_1633
+  %rtp8_gt_3_2_1637 = v_cmp_gt_f32 %rtp8_nbb_2_2_1614, %rtp8_nbm_3_1_1634
+  %rtp8_nbm_3_2_1638 = v_cndmask_b32 %rtp8_nbm_3_1_1634, %rtp8_nbb_2_2_1614, %rtp8_gt_3_2_1637
+  %rtp8_nbi_3_2_1639 = v_cndmask_b32 %rtp8_nbi_3_1_1635, %rtp8_ic_2_1093, %rtp8_gt_3_2_1637
+  %rtp8_nbw_3_2_1640 = v_cndmask_b32 %rtp8_nbw_3_1_1636, %rtp8_sg_2_1107, %rtp8_gt_3_2_1637
+  %rtp8_gt_3_3_1641 = v_cmp_gt_f32 %rtp8_nbb_2_3_1616, %rtp8_nbm_3_2_1638
+  %rtp8_nbm_3_3_1642 = v_cndmask_b32 %rtp8_nbm_3_2_1638, %rtp8_nbb_2_3_1616, %rtp8_gt_3_3_1641
+  %rtp8_nbi_3_3_1643 = v_cndmask_b32 %rtp8_nbi_3_2_1639, %rtp8_ic_3_1110, %rtp8_gt_3_3_1641
+  %rtp8_nbw_3_3_1644 = v_cndmask_b32 %rtp8_nbw_3_2_1640, %rtp8_sg_3_1124, %rtp8_gt_3_3_1641
+  %rtp8_gt_3_4_1645 = v_cmp_gt_f32 %rtp8_nbb_2_4_1618, %rtp8_nbm_3_3_1642
+  %rtp8_nbm_3_4_1646 = v_cndmask_b32 %rtp8_nbm_3_3_1642, %rtp8_nbb_2_4_1618, %rtp8_gt_3_4_1645
+  %rtp8_nbi_3_4_1647 = v_cndmask_b32 %rtp8_nbi_3_3_1643, %rtp8_ic_4_1127, %rtp8_gt_3_4_1645
+  %rtp8_nbw_3_4_1648 = v_cndmask_b32 %rtp8_nbw_3_3_1644, %rtp8_sg_4_1141, %rtp8_gt_3_4_1645
+  %rtp8_gt_3_5_1649 = v_cmp_gt_f32 %rtp8_nbb_2_5_1620, %rtp8_nbm_3_4_1646
+  %rtp8_nbm_3_5_1650 = v_cndmask_b32 %rtp8_nbm_3_4_1646, %rtp8_nbb_2_5_1620, %rtp8_gt_3_5_1649
+  %rtp8_nbi_3_5_1651 = v_cndmask_b32 %rtp8_nbi_3_4_1647, %rtp8_ic_5_1144, %rtp8_gt_3_5_1649
+  %rtp8_nbw_3_5_1652 = v_cndmask_b32 %rtp8_nbw_3_4_1648, %rtp8_sg_5_1158, %rtp8_gt_3_5_1649
+  %rtp8_gt_3_6_1653 = v_cmp_gt_f32 %rtp8_nbb_2_6_1622, %rtp8_nbm_3_5_1650
+  %rtp8_nbm_3_6_1654 = v_cndmask_b32 %rtp8_nbm_3_5_1650, %rtp8_nbb_2_6_1622, %rtp8_gt_3_6_1653
+  %rtp8_nbi_3_6_1655 = v_cndmask_b32 %rtp8_nbi_3_5_1651, %rtp8_ic_6_1161, %rtp8_gt_3_6_1653
+  %rtp8_nbw_3_6_1656 = v_cndmask_b32 %rtp8_nbw_3_5_1652, %rtp8_sg_6_1175, %rtp8_gt_3_6_1653
+  %rtp8_gt_3_7_1657 = v_cmp_gt_f32 %rtp8_nbb_2_7_1624, %rtp8_nbm_3_6_1654
+  %rtp8_nbm_3_7_1658 = v_cndmask_b32 %rtp8_nbm_3_6_1654, %rtp8_nbb_2_7_1624, %rtp8_gt_3_7_1657
+  %rtp8_nbi_3_7_1659 = v_cndmask_b32 %rtp8_nbi_3_6_1655, %rtp8_ic_7_1178, %rtp8_gt_3_7_1657
+  %rtp8_nbw_3_7_1660 = v_cndmask_b32 %rtp8_nbw_3_6_1656, %rtp8_sg_7_1192, %rtp8_gt_3_7_1657
+  %rtp8_gt_3_8_1661 = v_cmp_gt_f32 %rtp8_nbb_2_8_1626, %rtp8_nbm_3_7_1658
+  %rtp8_nbm_3_8_1662 = v_cndmask_b32 %rtp8_nbm_3_7_1658, %rtp8_nbb_2_8_1626, %rtp8_gt_3_8_1661
+  %rtp8_nbi_3_8_1663 = v_cndmask_b32 %rtp8_nbi_3_7_1659, %rtp8_ic_8_1195, %rtp8_gt_3_8_1661
+  %rtp8_nbw_3_8_1664 = v_cndmask_b32 %rtp8_nbw_3_7_1660, %rtp8_sg_8_1209, %rtp8_gt_3_8_1661
+  %rtp8_gt_3_9_1665 = v_cmp_gt_f32 %rtp8_nbb_2_9_1628, %rtp8_nbm_3_8_1662
+  %rtp8_nbm_3_9_1666 = v_cndmask_b32 %rtp8_nbm_3_8_1662, %rtp8_nbb_2_9_1628, %rtp8_gt_3_9_1665
+  %rtp8_nbi_3_9_1667 = v_cndmask_b32 %rtp8_nbi_3_8_1663, %rtp8_ic_9_1212, %rtp8_gt_3_9_1665
+  %rtp8_nbw_3_9_1668 = v_cndmask_b32 %rtp8_nbw_3_8_1664, %rtp8_sg_9_1226, %rtp8_gt_3_9_1665
+  %rtp8_gt_3_10_1669 = v_cmp_gt_f32 %rtp8_nbb_2_10_1630, %rtp8_nbm_3_9_1666
+  %rtp8_nbm_3_10_1670 = v_cndmask_b32 %rtp8_nbm_3_9_1666, %rtp8_nbb_2_10_1630, %rtp8_gt_3_10_1669
+  %rtp8_nbi_3_10_1671 = v_cndmask_b32 %rtp8_nbi_3_9_1667, %rtp8_ic_10_1229, %rtp8_gt_3_10_1669
+  %rtp8_nbw_3_10_1672 = v_cndmask_b32 %rtp8_nbw_3_9_1668, %rtp8_sg_10_1243, %rtp8_gt_3_10_1669
+  %rtp8_gt_3_11_1673 = v_cmp_gt_f32 %rtp8_nbb_2_11_1632, %rtp8_nbm_3_10_1670
+  %rtp8_nbm_3_11_1674 = v_cndmask_b32 %rtp8_nbm_3_10_1670, %rtp8_nbb_2_11_1632, %rtp8_gt_3_11_1673
+  %rtp8_nbi_3_11_1675 = v_cndmask_b32 %rtp8_nbi_3_10_1671, %rtp8_ic_11_1246, %rtp8_gt_3_11_1673
+  %rtp8_nbw_3_11_1676 = v_cndmask_b32 %rtp8_nbw_3_10_1672, %rtp8_sg_11_1260, %rtp8_gt_3_11_1673
+  %rtp8_om_3_353_1677 = v_mov_b32_dpp16 %rtp8_nbm_3_11_1674 {dpp_ctrl = 353}
+  %rtp8_oi_3_353_1678 = v_mov_b32_dpp16 %rtp8_nbi_3_11_1675 {dpp_ctrl = 353}
+  %rtp8_ow_3_353_1679 = v_mov_b32_dpp16 %rtp8_nbw_3_11_1676 {dpp_ctrl = 353}
+  %rtp8_wg_3_353_1680 = v_cmp_gt_f32 %rtp8_om_3_353_1677, %rtp8_nbm_3_11_1674
+  %rtp8_we_3_353_1681 = v_cmp_eq_f32 %rtp8_om_3_353_1677, %rtp8_nbm_3_11_1674
+  %rtp8_wl_3_353_1682 = v_cmp_lt_i32 %rtp8_oi_3_353_1678, %rtp8_nbi_3_11_1675
+  %rtp8_wtl_3_353_1683 = s_and_b64 %rtp8_we_3_353_1681, %rtp8_wl_3_353_1682
+  %rtp8_wtk_3_353_1684 = s_or_b64 %rtp8_wg_3_353_1680, %rtp8_wtl_3_353_1683
+  %rtp8_wbm_3_353_1685 = v_cndmask_b32 %rtp8_nbm_3_11_1674, %rtp8_om_3_353_1677, %rtp8_wtk_3_353_1684
+  %rtp8_wbi_3_353_1686 = v_cndmask_b32 %rtp8_nbi_3_11_1675, %rtp8_oi_3_353_1678, %rtp8_wtk_3_353_1684
+  %rtp8_wbw_3_353_1687 = v_cndmask_b32 %rtp8_nbw_3_11_1676, %rtp8_ow_3_353_1679, %rtp8_wtk_3_353_1684
+  %rtp8_om_3_354_1688 = v_mov_b32_dpp16 %rtp8_wbm_3_353_1685 {dpp_ctrl = 354}
+  %rtp8_oi_3_354_1689 = v_mov_b32_dpp16 %rtp8_wbi_3_353_1686 {dpp_ctrl = 354}
+  %rtp8_ow_3_354_1690 = v_mov_b32_dpp16 %rtp8_wbw_3_353_1687 {dpp_ctrl = 354}
+  %rtp8_wg_3_354_1691 = v_cmp_gt_f32 %rtp8_om_3_354_1688, %rtp8_wbm_3_353_1685
+  %rtp8_we_3_354_1692 = v_cmp_eq_f32 %rtp8_om_3_354_1688, %rtp8_wbm_3_353_1685
+  %rtp8_wl_3_354_1693 = v_cmp_lt_i32 %rtp8_oi_3_354_1689, %rtp8_wbi_3_353_1686
+  %rtp8_wtl_3_354_1694 = s_and_b64 %rtp8_we_3_354_1692, %rtp8_wl_3_354_1693
+  %rtp8_wtk_3_354_1695 = s_or_b64 %rtp8_wg_3_354_1691, %rtp8_wtl_3_354_1694
+  %rtp8_wbm_3_354_1696 = v_cndmask_b32 %rtp8_wbm_3_353_1685, %rtp8_om_3_354_1688, %rtp8_wtk_3_354_1695
+  %rtp8_wbi_3_354_1697 = v_cndmask_b32 %rtp8_wbi_3_353_1686, %rtp8_oi_3_354_1689, %rtp8_wtk_3_354_1695
+  %rtp8_wbw_3_354_1698 = v_cndmask_b32 %rtp8_wbw_3_353_1687, %rtp8_ow_3_354_1690, %rtp8_wtk_3_354_1695
+  %rtp8_om_3_356_1699 = v_mov_b32_dpp16 %rtp8_wbm_3_354_1696 {dpp_ctrl = 356}
+  %rtp8_oi_3_356_1700 = v_mov_b32_dpp16 %rtp8_wbi_3_354_1697 {dpp_ctrl = 356}
+  %rtp8_ow_3_356_1701 = v_mov_b32_dpp16 %rtp8_wbw_3_354_1698 {dpp_ctrl = 356}
+  %rtp8_wg_3_356_1702 = v_cmp_gt_f32 %rtp8_om_3_356_1699, %rtp8_wbm_3_354_1696
+  %rtp8_we_3_356_1703 = v_cmp_eq_f32 %rtp8_om_3_356_1699, %rtp8_wbm_3_354_1696
+  %rtp8_wl_3_356_1704 = v_cmp_lt_i32 %rtp8_oi_3_356_1700, %rtp8_wbi_3_354_1697
+  %rtp8_wtl_3_356_1705 = s_and_b64 %rtp8_we_3_356_1703, %rtp8_wl_3_356_1704
+  %rtp8_wtk_3_356_1706 = s_or_b64 %rtp8_wg_3_356_1702, %rtp8_wtl_3_356_1705
+  %rtp8_wbm_3_356_1707 = v_cndmask_b32 %rtp8_wbm_3_354_1696, %rtp8_om_3_356_1699, %rtp8_wtk_3_356_1706
+  %rtp8_wbi_3_356_1708 = v_cndmask_b32 %rtp8_wbi_3_354_1697, %rtp8_oi_3_356_1700, %rtp8_wtk_3_356_1706
+  %rtp8_wbw_3_356_1709 = v_cndmask_b32 %rtp8_wbw_3_354_1698, %rtp8_ow_3_356_1701, %rtp8_wtk_3_356_1706
+  %rtp8_om_3_360_1710 = v_mov_b32_dpp16 %rtp8_wbm_3_356_1707 {dpp_ctrl = 360}
+  %rtp8_oi_3_360_1711 = v_mov_b32_dpp16 %rtp8_wbi_3_356_1708 {dpp_ctrl = 360}
+  %rtp8_ow_3_360_1712 = v_mov_b32_dpp16 %rtp8_wbw_3_356_1709 {dpp_ctrl = 360}
+  %rtp8_wg_3_360_1713 = v_cmp_gt_f32 %rtp8_om_3_360_1710, %rtp8_wbm_3_356_1707
+  %rtp8_we_3_360_1714 = v_cmp_eq_f32 %rtp8_om_3_360_1710, %rtp8_wbm_3_356_1707
+  %rtp8_wl_3_360_1715 = v_cmp_lt_i32 %rtp8_oi_3_360_1711, %rtp8_wbi_3_356_1708
+  %rtp8_wtl_3_360_1716 = s_and_b64 %rtp8_we_3_360_1714, %rtp8_wl_3_360_1715
+  %rtp8_wtk_3_360_1717 = s_or_b64 %rtp8_wg_3_360_1713, %rtp8_wtl_3_360_1716
+  %rtp8_wbm_3_360_1718 = v_cndmask_b32 %rtp8_wbm_3_356_1707, %rtp8_om_3_360_1710, %rtp8_wtk_3_360_1717
+  %rtp8_wbi_3_360_1719 = v_cndmask_b32 %rtp8_wbi_3_356_1708, %rtp8_oi_3_360_1711, %rtp8_wtk_3_360_1717
+  %rtp8_wbw_3_360_1720 = v_cndmask_b32 %rtp8_wbw_3_356_1709, %rtp8_ow_3_360_1712, %rtp8_wtk_3_360_1717
+  %rtp8_pxm_3_1721 = v_permlanex16_b32_src12_inline %rtp8_wbm_3_360_1718, 0, 0
+  %rtp8_pxi_3_1722 = v_permlanex16_b32_src12_inline %rtp8_wbi_3_360_1719, 0, 0
+  %rtp8_pxw_3_1723 = v_permlanex16_b32_src12_inline %rtp8_wbw_3_360_1720, 0, 0
+  %rtp8_pg_3_1724 = v_cmp_gt_f32 %rtp8_pxm_3_1721, %rtp8_wbm_3_360_1718
+  %rtp8_pe_3_1725 = v_cmp_eq_f32 %rtp8_pxm_3_1721, %rtp8_wbm_3_360_1718
+  %rtp8_pl_3_1726 = v_cmp_lt_i32 %rtp8_pxi_3_1722, %rtp8_wbi_3_360_1719
+  %rtp8_ptl_3_1727 = s_and_b64 %rtp8_pe_3_1725, %rtp8_pl_3_1726
+  %rtp8_ptk_3_1728 = s_or_b64 %rtp8_pg_3_1724, %rtp8_ptl_3_1727
+  %rtp8_wi_3_1729 = v_cndmask_b32 %rtp8_wbi_3_360_1719, %rtp8_pxi_3_1722, %rtp8_ptk_3_1728
+  %rtp8_ww_3_1730 = v_cndmask_b32 %rtp8_wbw_3_360_1720, %rtp8_pxw_3_1723, %rtp8_ptk_3_1728
+  %rtp8_nws_3_1731 = v_add_f32 %rtp8_nws_2_1608, %rtp8_ww_3_1730
+  %rtp8_isw_3_0_1732 = v_cmp_eq_i32 %rtp8_ic_0_1059, %rtp8_wi_3_1729
+  %rtp8_nbb_3_0_1733 = v_cndmask_b32 %rtp8_nbb_2_0_1610, %rtp8_ninf_1057, %rtp8_isw_3_0_1732
+  %rtp8_isw_3_1_1734 = v_cmp_eq_i32 %rtp8_ic_1_1076, %rtp8_wi_3_1729
+  %rtp8_nbb_3_1_1735 = v_cndmask_b32 %rtp8_nbb_2_1_1612, %rtp8_ninf_1057, %rtp8_isw_3_1_1734
+  %rtp8_isw_3_2_1736 = v_cmp_eq_i32 %rtp8_ic_2_1093, %rtp8_wi_3_1729
+  %rtp8_nbb_3_2_1737 = v_cndmask_b32 %rtp8_nbb_2_2_1614, %rtp8_ninf_1057, %rtp8_isw_3_2_1736
+  %rtp8_isw_3_3_1738 = v_cmp_eq_i32 %rtp8_ic_3_1110, %rtp8_wi_3_1729
+  %rtp8_nbb_3_3_1739 = v_cndmask_b32 %rtp8_nbb_2_3_1616, %rtp8_ninf_1057, %rtp8_isw_3_3_1738
+  %rtp8_isw_3_4_1740 = v_cmp_eq_i32 %rtp8_ic_4_1127, %rtp8_wi_3_1729
+  %rtp8_nbb_3_4_1741 = v_cndmask_b32 %rtp8_nbb_2_4_1618, %rtp8_ninf_1057, %rtp8_isw_3_4_1740
+  %rtp8_isw_3_5_1742 = v_cmp_eq_i32 %rtp8_ic_5_1144, %rtp8_wi_3_1729
+  %rtp8_nbb_3_5_1743 = v_cndmask_b32 %rtp8_nbb_2_5_1620, %rtp8_ninf_1057, %rtp8_isw_3_5_1742
+  %rtp8_isw_3_6_1744 = v_cmp_eq_i32 %rtp8_ic_6_1161, %rtp8_wi_3_1729
+  %rtp8_nbb_3_6_1745 = v_cndmask_b32 %rtp8_nbb_2_6_1622, %rtp8_ninf_1057, %rtp8_isw_3_6_1744
+  %rtp8_isw_3_7_1746 = v_cmp_eq_i32 %rtp8_ic_7_1178, %rtp8_wi_3_1729
+  %rtp8_nbb_3_7_1747 = v_cndmask_b32 %rtp8_nbb_2_7_1624, %rtp8_ninf_1057, %rtp8_isw_3_7_1746
+  %rtp8_isw_3_8_1748 = v_cmp_eq_i32 %rtp8_ic_8_1195, %rtp8_wi_3_1729
+  %rtp8_nbb_3_8_1749 = v_cndmask_b32 %rtp8_nbb_2_8_1626, %rtp8_ninf_1057, %rtp8_isw_3_8_1748
+  %rtp8_isw_3_9_1750 = v_cmp_eq_i32 %rtp8_ic_9_1212, %rtp8_wi_3_1729
+  %rtp8_nbb_3_9_1751 = v_cndmask_b32 %rtp8_nbb_2_9_1628, %rtp8_ninf_1057, %rtp8_isw_3_9_1750
+  %rtp8_isw_3_10_1752 = v_cmp_eq_i32 %rtp8_ic_10_1229, %rtp8_wi_3_1729
+  %rtp8_nbb_3_10_1753 = v_cndmask_b32 %rtp8_nbb_2_10_1630, %rtp8_ninf_1057, %rtp8_isw_3_10_1752
+  %rtp8_isw_3_11_1754 = v_cmp_eq_i32 %rtp8_ic_11_1246, %rtp8_wi_3_1729
+  %rtp8_nbb_3_11_1755 = v_cndmask_b32 %rtp8_nbb_2_11_1632, %rtp8_ninf_1057, %rtp8_isw_3_11_1754
+  %rtp8_gt_4_1_1756 = v_cmp_gt_f32 %rtp8_nbb_3_1_1735, %rtp8_nbb_3_0_1733
+  %rtp8_nbm_4_1_1757 = v_cndmask_b32 %rtp8_nbb_3_0_1733, %rtp8_nbb_3_1_1735, %rtp8_gt_4_1_1756
+  %rtp8_nbi_4_1_1758 = v_cndmask_b32 %rtp8_ic_0_1059, %rtp8_ic_1_1076, %rtp8_gt_4_1_1756
+  %rtp8_nbw_4_1_1759 = v_cndmask_b32 %rtp8_sg_0_1073, %rtp8_sg_1_1090, %rtp8_gt_4_1_1756
+  %rtp8_gt_4_2_1760 = v_cmp_gt_f32 %rtp8_nbb_3_2_1737, %rtp8_nbm_4_1_1757
+  %rtp8_nbm_4_2_1761 = v_cndmask_b32 %rtp8_nbm_4_1_1757, %rtp8_nbb_3_2_1737, %rtp8_gt_4_2_1760
+  %rtp8_nbi_4_2_1762 = v_cndmask_b32 %rtp8_nbi_4_1_1758, %rtp8_ic_2_1093, %rtp8_gt_4_2_1760
+  %rtp8_nbw_4_2_1763 = v_cndmask_b32 %rtp8_nbw_4_1_1759, %rtp8_sg_2_1107, %rtp8_gt_4_2_1760
+  %rtp8_gt_4_3_1764 = v_cmp_gt_f32 %rtp8_nbb_3_3_1739, %rtp8_nbm_4_2_1761
+  %rtp8_nbm_4_3_1765 = v_cndmask_b32 %rtp8_nbm_4_2_1761, %rtp8_nbb_3_3_1739, %rtp8_gt_4_3_1764
+  %rtp8_nbi_4_3_1766 = v_cndmask_b32 %rtp8_nbi_4_2_1762, %rtp8_ic_3_1110, %rtp8_gt_4_3_1764
+  %rtp8_nbw_4_3_1767 = v_cndmask_b32 %rtp8_nbw_4_2_1763, %rtp8_sg_3_1124, %rtp8_gt_4_3_1764
+  %rtp8_gt_4_4_1768 = v_cmp_gt_f32 %rtp8_nbb_3_4_1741, %rtp8_nbm_4_3_1765
+  %rtp8_nbm_4_4_1769 = v_cndmask_b32 %rtp8_nbm_4_3_1765, %rtp8_nbb_3_4_1741, %rtp8_gt_4_4_1768
+  %rtp8_nbi_4_4_1770 = v_cndmask_b32 %rtp8_nbi_4_3_1766, %rtp8_ic_4_1127, %rtp8_gt_4_4_1768
+  %rtp8_nbw_4_4_1771 = v_cndmask_b32 %rtp8_nbw_4_3_1767, %rtp8_sg_4_1141, %rtp8_gt_4_4_1768
+  %rtp8_gt_4_5_1772 = v_cmp_gt_f32 %rtp8_nbb_3_5_1743, %rtp8_nbm_4_4_1769
+  %rtp8_nbm_4_5_1773 = v_cndmask_b32 %rtp8_nbm_4_4_1769, %rtp8_nbb_3_5_1743, %rtp8_gt_4_5_1772
+  %rtp8_nbi_4_5_1774 = v_cndmask_b32 %rtp8_nbi_4_4_1770, %rtp8_ic_5_1144, %rtp8_gt_4_5_1772
+  %rtp8_nbw_4_5_1775 = v_cndmask_b32 %rtp8_nbw_4_4_1771, %rtp8_sg_5_1158, %rtp8_gt_4_5_1772
+  %rtp8_gt_4_6_1776 = v_cmp_gt_f32 %rtp8_nbb_3_6_1745, %rtp8_nbm_4_5_1773
+  %rtp8_nbm_4_6_1777 = v_cndmask_b32 %rtp8_nbm_4_5_1773, %rtp8_nbb_3_6_1745, %rtp8_gt_4_6_1776
+  %rtp8_nbi_4_6_1778 = v_cndmask_b32 %rtp8_nbi_4_5_1774, %rtp8_ic_6_1161, %rtp8_gt_4_6_1776
+  %rtp8_nbw_4_6_1779 = v_cndmask_b32 %rtp8_nbw_4_5_1775, %rtp8_sg_6_1175, %rtp8_gt_4_6_1776
+  %rtp8_gt_4_7_1780 = v_cmp_gt_f32 %rtp8_nbb_3_7_1747, %rtp8_nbm_4_6_1777
+  %rtp8_nbm_4_7_1781 = v_cndmask_b32 %rtp8_nbm_4_6_1777, %rtp8_nbb_3_7_1747, %rtp8_gt_4_7_1780
+  %rtp8_nbi_4_7_1782 = v_cndmask_b32 %rtp8_nbi_4_6_1778, %rtp8_ic_7_1178, %rtp8_gt_4_7_1780
+  %rtp8_nbw_4_7_1783 = v_cndmask_b32 %rtp8_nbw_4_6_1779, %rtp8_sg_7_1192, %rtp8_gt_4_7_1780
+  %rtp8_gt_4_8_1784 = v_cmp_gt_f32 %rtp8_nbb_3_8_1749, %rtp8_nbm_4_7_1781
+  %rtp8_nbm_4_8_1785 = v_cndmask_b32 %rtp8_nbm_4_7_1781, %rtp8_nbb_3_8_1749, %rtp8_gt_4_8_1784
+  %rtp8_nbi_4_8_1786 = v_cndmask_b32 %rtp8_nbi_4_7_1782, %rtp8_ic_8_1195, %rtp8_gt_4_8_1784
+  %rtp8_nbw_4_8_1787 = v_cndmask_b32 %rtp8_nbw_4_7_1783, %rtp8_sg_8_1209, %rtp8_gt_4_8_1784
+  %rtp8_gt_4_9_1788 = v_cmp_gt_f32 %rtp8_nbb_3_9_1751, %rtp8_nbm_4_8_1785
+  %rtp8_nbm_4_9_1789 = v_cndmask_b32 %rtp8_nbm_4_8_1785, %rtp8_nbb_3_9_1751, %rtp8_gt_4_9_1788
+  %rtp8_nbi_4_9_1790 = v_cndmask_b32 %rtp8_nbi_4_8_1786, %rtp8_ic_9_1212, %rtp8_gt_4_9_1788
+  %rtp8_nbw_4_9_1791 = v_cndmask_b32 %rtp8_nbw_4_8_1787, %rtp8_sg_9_1226, %rtp8_gt_4_9_1788
+  %rtp8_gt_4_10_1792 = v_cmp_gt_f32 %rtp8_nbb_3_10_1753, %rtp8_nbm_4_9_1789
+  %rtp8_nbm_4_10_1793 = v_cndmask_b32 %rtp8_nbm_4_9_1789, %rtp8_nbb_3_10_1753, %rtp8_gt_4_10_1792
+  %rtp8_nbi_4_10_1794 = v_cndmask_b32 %rtp8_nbi_4_9_1790, %rtp8_ic_10_1229, %rtp8_gt_4_10_1792
+  %rtp8_nbw_4_10_1795 = v_cndmask_b32 %rtp8_nbw_4_9_1791, %rtp8_sg_10_1243, %rtp8_gt_4_10_1792
+  %rtp8_gt_4_11_1796 = v_cmp_gt_f32 %rtp8_nbb_3_11_1755, %rtp8_nbm_4_10_1793
+  %rtp8_nbm_4_11_1797 = v_cndmask_b32 %rtp8_nbm_4_10_1793, %rtp8_nbb_3_11_1755, %rtp8_gt_4_11_1796
+  %rtp8_nbi_4_11_1798 = v_cndmask_b32 %rtp8_nbi_4_10_1794, %rtp8_ic_11_1246, %rtp8_gt_4_11_1796
+  %rtp8_nbw_4_11_1799 = v_cndmask_b32 %rtp8_nbw_4_10_1795, %rtp8_sg_11_1260, %rtp8_gt_4_11_1796
+  %rtp8_om_4_353_1800 = v_mov_b32_dpp16 %rtp8_nbm_4_11_1797 {dpp_ctrl = 353}
+  %rtp8_oi_4_353_1801 = v_mov_b32_dpp16 %rtp8_nbi_4_11_1798 {dpp_ctrl = 353}
+  %rtp8_ow_4_353_1802 = v_mov_b32_dpp16 %rtp8_nbw_4_11_1799 {dpp_ctrl = 353}
+  %rtp8_wg_4_353_1803 = v_cmp_gt_f32 %rtp8_om_4_353_1800, %rtp8_nbm_4_11_1797
+  %rtp8_we_4_353_1804 = v_cmp_eq_f32 %rtp8_om_4_353_1800, %rtp8_nbm_4_11_1797
+  %rtp8_wl_4_353_1805 = v_cmp_lt_i32 %rtp8_oi_4_353_1801, %rtp8_nbi_4_11_1798
+  %rtp8_wtl_4_353_1806 = s_and_b64 %rtp8_we_4_353_1804, %rtp8_wl_4_353_1805
+  %rtp8_wtk_4_353_1807 = s_or_b64 %rtp8_wg_4_353_1803, %rtp8_wtl_4_353_1806
+  %rtp8_wbm_4_353_1808 = v_cndmask_b32 %rtp8_nbm_4_11_1797, %rtp8_om_4_353_1800, %rtp8_wtk_4_353_1807
+  %rtp8_wbi_4_353_1809 = v_cndmask_b32 %rtp8_nbi_4_11_1798, %rtp8_oi_4_353_1801, %rtp8_wtk_4_353_1807
+  %rtp8_wbw_4_353_1810 = v_cndmask_b32 %rtp8_nbw_4_11_1799, %rtp8_ow_4_353_1802, %rtp8_wtk_4_353_1807
+  %rtp8_om_4_354_1811 = v_mov_b32_dpp16 %rtp8_wbm_4_353_1808 {dpp_ctrl = 354}
+  %rtp8_oi_4_354_1812 = v_mov_b32_dpp16 %rtp8_wbi_4_353_1809 {dpp_ctrl = 354}
+  %rtp8_ow_4_354_1813 = v_mov_b32_dpp16 %rtp8_wbw_4_353_1810 {dpp_ctrl = 354}
+  %rtp8_wg_4_354_1814 = v_cmp_gt_f32 %rtp8_om_4_354_1811, %rtp8_wbm_4_353_1808
+  %rtp8_we_4_354_1815 = v_cmp_eq_f32 %rtp8_om_4_354_1811, %rtp8_wbm_4_353_1808
+  %rtp8_wl_4_354_1816 = v_cmp_lt_i32 %rtp8_oi_4_354_1812, %rtp8_wbi_4_353_1809
+  %rtp8_wtl_4_354_1817 = s_and_b64 %rtp8_we_4_354_1815, %rtp8_wl_4_354_1816
+  %rtp8_wtk_4_354_1818 = s_or_b64 %rtp8_wg_4_354_1814, %rtp8_wtl_4_354_1817
+  %rtp8_wbm_4_354_1819 = v_cndmask_b32 %rtp8_wbm_4_353_1808, %rtp8_om_4_354_1811, %rtp8_wtk_4_354_1818
+  %rtp8_wbi_4_354_1820 = v_cndmask_b32 %rtp8_wbi_4_353_1809, %rtp8_oi_4_354_1812, %rtp8_wtk_4_354_1818
+  %rtp8_wbw_4_354_1821 = v_cndmask_b32 %rtp8_wbw_4_353_1810, %rtp8_ow_4_354_1813, %rtp8_wtk_4_354_1818
+  %rtp8_om_4_356_1822 = v_mov_b32_dpp16 %rtp8_wbm_4_354_1819 {dpp_ctrl = 356}
+  %rtp8_oi_4_356_1823 = v_mov_b32_dpp16 %rtp8_wbi_4_354_1820 {dpp_ctrl = 356}
+  %rtp8_ow_4_356_1824 = v_mov_b32_dpp16 %rtp8_wbw_4_354_1821 {dpp_ctrl = 356}
+  %rtp8_wg_4_356_1825 = v_cmp_gt_f32 %rtp8_om_4_356_1822, %rtp8_wbm_4_354_1819
+  %rtp8_we_4_356_1826 = v_cmp_eq_f32 %rtp8_om_4_356_1822, %rtp8_wbm_4_354_1819
+  %rtp8_wl_4_356_1827 = v_cmp_lt_i32 %rtp8_oi_4_356_1823, %rtp8_wbi_4_354_1820
+  %rtp8_wtl_4_356_1828 = s_and_b64 %rtp8_we_4_356_1826, %rtp8_wl_4_356_1827
+  %rtp8_wtk_4_356_1829 = s_or_b64 %rtp8_wg_4_356_1825, %rtp8_wtl_4_356_1828
+  %rtp8_wbm_4_356_1830 = v_cndmask_b32 %rtp8_wbm_4_354_1819, %rtp8_om_4_356_1822, %rtp8_wtk_4_356_1829
+  %rtp8_wbi_4_356_1831 = v_cndmask_b32 %rtp8_wbi_4_354_1820, %rtp8_oi_4_356_1823, %rtp8_wtk_4_356_1829
+  %rtp8_wbw_4_356_1832 = v_cndmask_b32 %rtp8_wbw_4_354_1821, %rtp8_ow_4_356_1824, %rtp8_wtk_4_356_1829
+  %rtp8_om_4_360_1833 = v_mov_b32_dpp16 %rtp8_wbm_4_356_1830 {dpp_ctrl = 360}
+  %rtp8_oi_4_360_1834 = v_mov_b32_dpp16 %rtp8_wbi_4_356_1831 {dpp_ctrl = 360}
+  %rtp8_ow_4_360_1835 = v_mov_b32_dpp16 %rtp8_wbw_4_356_1832 {dpp_ctrl = 360}
+  %rtp8_wg_4_360_1836 = v_cmp_gt_f32 %rtp8_om_4_360_1833, %rtp8_wbm_4_356_1830
+  %rtp8_we_4_360_1837 = v_cmp_eq_f32 %rtp8_om_4_360_1833, %rtp8_wbm_4_356_1830
+  %rtp8_wl_4_360_1838 = v_cmp_lt_i32 %rtp8_oi_4_360_1834, %rtp8_wbi_4_356_1831
+  %rtp8_wtl_4_360_1839 = s_and_b64 %rtp8_we_4_360_1837, %rtp8_wl_4_360_1838
+  %rtp8_wtk_4_360_1840 = s_or_b64 %rtp8_wg_4_360_1836, %rtp8_wtl_4_360_1839
+  %rtp8_wbm_4_360_1841 = v_cndmask_b32 %rtp8_wbm_4_356_1830, %rtp8_om_4_360_1833, %rtp8_wtk_4_360_1840
+  %rtp8_wbi_4_360_1842 = v_cndmask_b32 %rtp8_wbi_4_356_1831, %rtp8_oi_4_360_1834, %rtp8_wtk_4_360_1840
+  %rtp8_wbw_4_360_1843 = v_cndmask_b32 %rtp8_wbw_4_356_1832, %rtp8_ow_4_360_1835, %rtp8_wtk_4_360_1840
+  %rtp8_pxm_4_1844 = v_permlanex16_b32_src12_inline %rtp8_wbm_4_360_1841, 0, 0
+  %rtp8_pxi_4_1845 = v_permlanex16_b32_src12_inline %rtp8_wbi_4_360_1842, 0, 0
+  %rtp8_pxw_4_1846 = v_permlanex16_b32_src12_inline %rtp8_wbw_4_360_1843, 0, 0
+  %rtp8_pg_4_1847 = v_cmp_gt_f32 %rtp8_pxm_4_1844, %rtp8_wbm_4_360_1841
+  %rtp8_pe_4_1848 = v_cmp_eq_f32 %rtp8_pxm_4_1844, %rtp8_wbm_4_360_1841
+  %rtp8_pl_4_1849 = v_cmp_lt_i32 %rtp8_pxi_4_1845, %rtp8_wbi_4_360_1842
+  %rtp8_ptl_4_1850 = s_and_b64 %rtp8_pe_4_1848, %rtp8_pl_4_1849
+  %rtp8_ptk_4_1851 = s_or_b64 %rtp8_pg_4_1847, %rtp8_ptl_4_1850
+  %rtp8_wi_4_1852 = v_cndmask_b32 %rtp8_wbi_4_360_1842, %rtp8_pxi_4_1845, %rtp8_ptk_4_1851
+  %rtp8_ww_4_1853 = v_cndmask_b32 %rtp8_wbw_4_360_1843, %rtp8_pxw_4_1846, %rtp8_ptk_4_1851
+  %rtp8_nws_4_1854 = v_add_f32 %rtp8_nws_3_1731, %rtp8_ww_4_1853
+  %rtp8_isw_4_0_1855 = v_cmp_eq_i32 %rtp8_ic_0_1059, %rtp8_wi_4_1852
+  %rtp8_nbb_4_0_1856 = v_cndmask_b32 %rtp8_nbb_3_0_1733, %rtp8_ninf_1057, %rtp8_isw_4_0_1855
+  %rtp8_isw_4_1_1857 = v_cmp_eq_i32 %rtp8_ic_1_1076, %rtp8_wi_4_1852
+  %rtp8_nbb_4_1_1858 = v_cndmask_b32 %rtp8_nbb_3_1_1735, %rtp8_ninf_1057, %rtp8_isw_4_1_1857
+  %rtp8_isw_4_2_1859 = v_cmp_eq_i32 %rtp8_ic_2_1093, %rtp8_wi_4_1852
+  %rtp8_nbb_4_2_1860 = v_cndmask_b32 %rtp8_nbb_3_2_1737, %rtp8_ninf_1057, %rtp8_isw_4_2_1859
+  %rtp8_isw_4_3_1861 = v_cmp_eq_i32 %rtp8_ic_3_1110, %rtp8_wi_4_1852
+  %rtp8_nbb_4_3_1862 = v_cndmask_b32 %rtp8_nbb_3_3_1739, %rtp8_ninf_1057, %rtp8_isw_4_3_1861
+  %rtp8_isw_4_4_1863 = v_cmp_eq_i32 %rtp8_ic_4_1127, %rtp8_wi_4_1852
+  %rtp8_nbb_4_4_1864 = v_cndmask_b32 %rtp8_nbb_3_4_1741, %rtp8_ninf_1057, %rtp8_isw_4_4_1863
+  %rtp8_isw_4_5_1865 = v_cmp_eq_i32 %rtp8_ic_5_1144, %rtp8_wi_4_1852
+  %rtp8_nbb_4_5_1866 = v_cndmask_b32 %rtp8_nbb_3_5_1743, %rtp8_ninf_1057, %rtp8_isw_4_5_1865
+  %rtp8_isw_4_6_1867 = v_cmp_eq_i32 %rtp8_ic_6_1161, %rtp8_wi_4_1852
+  %rtp8_nbb_4_6_1868 = v_cndmask_b32 %rtp8_nbb_3_6_1745, %rtp8_ninf_1057, %rtp8_isw_4_6_1867
+  %rtp8_isw_4_7_1869 = v_cmp_eq_i32 %rtp8_ic_7_1178, %rtp8_wi_4_1852
+  %rtp8_nbb_4_7_1870 = v_cndmask_b32 %rtp8_nbb_3_7_1747, %rtp8_ninf_1057, %rtp8_isw_4_7_1869
+  %rtp8_isw_4_8_1871 = v_cmp_eq_i32 %rtp8_ic_8_1195, %rtp8_wi_4_1852
+  %rtp8_nbb_4_8_1872 = v_cndmask_b32 %rtp8_nbb_3_8_1749, %rtp8_ninf_1057, %rtp8_isw_4_8_1871
+  %rtp8_isw_4_9_1873 = v_cmp_eq_i32 %rtp8_ic_9_1212, %rtp8_wi_4_1852
+  %rtp8_nbb_4_9_1874 = v_cndmask_b32 %rtp8_nbb_3_9_1751, %rtp8_ninf_1057, %rtp8_isw_4_9_1873
+  %rtp8_isw_4_10_1875 = v_cmp_eq_i32 %rtp8_ic_10_1229, %rtp8_wi_4_1852
+  %rtp8_nbb_4_10_1876 = v_cndmask_b32 %rtp8_nbb_3_10_1753, %rtp8_ninf_1057, %rtp8_isw_4_10_1875
+  %rtp8_isw_4_11_1877 = v_cmp_eq_i32 %rtp8_ic_11_1246, %rtp8_wi_4_1852
+  %rtp8_nbb_4_11_1878 = v_cndmask_b32 %rtp8_nbb_3_11_1755, %rtp8_ninf_1057, %rtp8_isw_4_11_1877
+  %rtp8_gt_5_1_1879 = v_cmp_gt_f32 %rtp8_nbb_4_1_1858, %rtp8_nbb_4_0_1856
+  %rtp8_nbm_5_1_1880 = v_cndmask_b32 %rtp8_nbb_4_0_1856, %rtp8_nbb_4_1_1858, %rtp8_gt_5_1_1879
+  %rtp8_nbi_5_1_1881 = v_cndmask_b32 %rtp8_ic_0_1059, %rtp8_ic_1_1076, %rtp8_gt_5_1_1879
+  %rtp8_nbw_5_1_1882 = v_cndmask_b32 %rtp8_sg_0_1073, %rtp8_sg_1_1090, %rtp8_gt_5_1_1879
+  %rtp8_gt_5_2_1883 = v_cmp_gt_f32 %rtp8_nbb_4_2_1860, %rtp8_nbm_5_1_1880
+  %rtp8_nbm_5_2_1884 = v_cndmask_b32 %rtp8_nbm_5_1_1880, %rtp8_nbb_4_2_1860, %rtp8_gt_5_2_1883
+  %rtp8_nbi_5_2_1885 = v_cndmask_b32 %rtp8_nbi_5_1_1881, %rtp8_ic_2_1093, %rtp8_gt_5_2_1883
+  %rtp8_nbw_5_2_1886 = v_cndmask_b32 %rtp8_nbw_5_1_1882, %rtp8_sg_2_1107, %rtp8_gt_5_2_1883
+  %rtp8_gt_5_3_1887 = v_cmp_gt_f32 %rtp8_nbb_4_3_1862, %rtp8_nbm_5_2_1884
+  %rtp8_nbm_5_3_1888 = v_cndmask_b32 %rtp8_nbm_5_2_1884, %rtp8_nbb_4_3_1862, %rtp8_gt_5_3_1887
+  %rtp8_nbi_5_3_1889 = v_cndmask_b32 %rtp8_nbi_5_2_1885, %rtp8_ic_3_1110, %rtp8_gt_5_3_1887
+  %rtp8_nbw_5_3_1890 = v_cndmask_b32 %rtp8_nbw_5_2_1886, %rtp8_sg_3_1124, %rtp8_gt_5_3_1887
+  %rtp8_gt_5_4_1891 = v_cmp_gt_f32 %rtp8_nbb_4_4_1864, %rtp8_nbm_5_3_1888
+  %rtp8_nbm_5_4_1892 = v_cndmask_b32 %rtp8_nbm_5_3_1888, %rtp8_nbb_4_4_1864, %rtp8_gt_5_4_1891
+  %rtp8_nbi_5_4_1893 = v_cndmask_b32 %rtp8_nbi_5_3_1889, %rtp8_ic_4_1127, %rtp8_gt_5_4_1891
+  %rtp8_nbw_5_4_1894 = v_cndmask_b32 %rtp8_nbw_5_3_1890, %rtp8_sg_4_1141, %rtp8_gt_5_4_1891
+  %rtp8_gt_5_5_1895 = v_cmp_gt_f32 %rtp8_nbb_4_5_1866, %rtp8_nbm_5_4_1892
+  %rtp8_nbm_5_5_1896 = v_cndmask_b32 %rtp8_nbm_5_4_1892, %rtp8_nbb_4_5_1866, %rtp8_gt_5_5_1895
+  %rtp8_nbi_5_5_1897 = v_cndmask_b32 %rtp8_nbi_5_4_1893, %rtp8_ic_5_1144, %rtp8_gt_5_5_1895
+  %rtp8_nbw_5_5_1898 = v_cndmask_b32 %rtp8_nbw_5_4_1894, %rtp8_sg_5_1158, %rtp8_gt_5_5_1895
+  %rtp8_gt_5_6_1899 = v_cmp_gt_f32 %rtp8_nbb_4_6_1868, %rtp8_nbm_5_5_1896
+  %rtp8_nbm_5_6_1900 = v_cndmask_b32 %rtp8_nbm_5_5_1896, %rtp8_nbb_4_6_1868, %rtp8_gt_5_6_1899
+  %rtp8_nbi_5_6_1901 = v_cndmask_b32 %rtp8_nbi_5_5_1897, %rtp8_ic_6_1161, %rtp8_gt_5_6_1899
+  %rtp8_nbw_5_6_1902 = v_cndmask_b32 %rtp8_nbw_5_5_1898, %rtp8_sg_6_1175, %rtp8_gt_5_6_1899
+  %rtp8_gt_5_7_1903 = v_cmp_gt_f32 %rtp8_nbb_4_7_1870, %rtp8_nbm_5_6_1900
+  %rtp8_nbm_5_7_1904 = v_cndmask_b32 %rtp8_nbm_5_6_1900, %rtp8_nbb_4_7_1870, %rtp8_gt_5_7_1903
+  %rtp8_nbi_5_7_1905 = v_cndmask_b32 %rtp8_nbi_5_6_1901, %rtp8_ic_7_1178, %rtp8_gt_5_7_1903
+  %rtp8_nbw_5_7_1906 = v_cndmask_b32 %rtp8_nbw_5_6_1902, %rtp8_sg_7_1192, %rtp8_gt_5_7_1903
+  %rtp8_gt_5_8_1907 = v_cmp_gt_f32 %rtp8_nbb_4_8_1872, %rtp8_nbm_5_7_1904
+  %rtp8_nbm_5_8_1908 = v_cndmask_b32 %rtp8_nbm_5_7_1904, %rtp8_nbb_4_8_1872, %rtp8_gt_5_8_1907
+  %rtp8_nbi_5_8_1909 = v_cndmask_b32 %rtp8_nbi_5_7_1905, %rtp8_ic_8_1195, %rtp8_gt_5_8_1907
+  %rtp8_nbw_5_8_1910 = v_cndmask_b32 %rtp8_nbw_5_7_1906, %rtp8_sg_8_1209, %rtp8_gt_5_8_1907
+  %rtp8_gt_5_9_1911 = v_cmp_gt_f32 %rtp8_nbb_4_9_1874, %rtp8_nbm_5_8_1908
+  %rtp8_nbm_5_9_1912 = v_cndmask_b32 %rtp8_nbm_5_8_1908, %rtp8_nbb_4_9_1874, %rtp8_gt_5_9_1911
+  %rtp8_nbi_5_9_1913 = v_cndmask_b32 %rtp8_nbi_5_8_1909, %rtp8_ic_9_1212, %rtp8_gt_5_9_1911
+  %rtp8_nbw_5_9_1914 = v_cndmask_b32 %rtp8_nbw_5_8_1910, %rtp8_sg_9_1226, %rtp8_gt_5_9_1911
+  %rtp8_gt_5_10_1915 = v_cmp_gt_f32 %rtp8_nbb_4_10_1876, %rtp8_nbm_5_9_1912
+  %rtp8_nbm_5_10_1916 = v_cndmask_b32 %rtp8_nbm_5_9_1912, %rtp8_nbb_4_10_1876, %rtp8_gt_5_10_1915
+  %rtp8_nbi_5_10_1917 = v_cndmask_b32 %rtp8_nbi_5_9_1913, %rtp8_ic_10_1229, %rtp8_gt_5_10_1915
+  %rtp8_nbw_5_10_1918 = v_cndmask_b32 %rtp8_nbw_5_9_1914, %rtp8_sg_10_1243, %rtp8_gt_5_10_1915
+  %rtp8_gt_5_11_1919 = v_cmp_gt_f32 %rtp8_nbb_4_11_1878, %rtp8_nbm_5_10_1916
+  %rtp8_nbm_5_11_1920 = v_cndmask_b32 %rtp8_nbm_5_10_1916, %rtp8_nbb_4_11_1878, %rtp8_gt_5_11_1919
+  %rtp8_nbi_5_11_1921 = v_cndmask_b32 %rtp8_nbi_5_10_1917, %rtp8_ic_11_1246, %rtp8_gt_5_11_1919
+  %rtp8_nbw_5_11_1922 = v_cndmask_b32 %rtp8_nbw_5_10_1918, %rtp8_sg_11_1260, %rtp8_gt_5_11_1919
+  %rtp8_om_5_353_1923 = v_mov_b32_dpp16 %rtp8_nbm_5_11_1920 {dpp_ctrl = 353}
+  %rtp8_oi_5_353_1924 = v_mov_b32_dpp16 %rtp8_nbi_5_11_1921 {dpp_ctrl = 353}
+  %rtp8_ow_5_353_1925 = v_mov_b32_dpp16 %rtp8_nbw_5_11_1922 {dpp_ctrl = 353}
+  %rtp8_wg_5_353_1926 = v_cmp_gt_f32 %rtp8_om_5_353_1923, %rtp8_nbm_5_11_1920
+  %rtp8_we_5_353_1927 = v_cmp_eq_f32 %rtp8_om_5_353_1923, %rtp8_nbm_5_11_1920
+  %rtp8_wl_5_353_1928 = v_cmp_lt_i32 %rtp8_oi_5_353_1924, %rtp8_nbi_5_11_1921
+  %rtp8_wtl_5_353_1929 = s_and_b64 %rtp8_we_5_353_1927, %rtp8_wl_5_353_1928
+  %rtp8_wtk_5_353_1930 = s_or_b64 %rtp8_wg_5_353_1926, %rtp8_wtl_5_353_1929
+  %rtp8_wbm_5_353_1931 = v_cndmask_b32 %rtp8_nbm_5_11_1920, %rtp8_om_5_353_1923, %rtp8_wtk_5_353_1930
+  %rtp8_wbi_5_353_1932 = v_cndmask_b32 %rtp8_nbi_5_11_1921, %rtp8_oi_5_353_1924, %rtp8_wtk_5_353_1930
+  %rtp8_wbw_5_353_1933 = v_cndmask_b32 %rtp8_nbw_5_11_1922, %rtp8_ow_5_353_1925, %rtp8_wtk_5_353_1930
+  %rtp8_om_5_354_1934 = v_mov_b32_dpp16 %rtp8_wbm_5_353_1931 {dpp_ctrl = 354}
+  %rtp8_oi_5_354_1935 = v_mov_b32_dpp16 %rtp8_wbi_5_353_1932 {dpp_ctrl = 354}
+  %rtp8_ow_5_354_1936 = v_mov_b32_dpp16 %rtp8_wbw_5_353_1933 {dpp_ctrl = 354}
+  %rtp8_wg_5_354_1937 = v_cmp_gt_f32 %rtp8_om_5_354_1934, %rtp8_wbm_5_353_1931
+  %rtp8_we_5_354_1938 = v_cmp_eq_f32 %rtp8_om_5_354_1934, %rtp8_wbm_5_353_1931
+  %rtp8_wl_5_354_1939 = v_cmp_lt_i32 %rtp8_oi_5_354_1935, %rtp8_wbi_5_353_1932
+  %rtp8_wtl_5_354_1940 = s_and_b64 %rtp8_we_5_354_1938, %rtp8_wl_5_354_1939
+  %rtp8_wtk_5_354_1941 = s_or_b64 %rtp8_wg_5_354_1937, %rtp8_wtl_5_354_1940
+  %rtp8_wbm_5_354_1942 = v_cndmask_b32 %rtp8_wbm_5_353_1931, %rtp8_om_5_354_1934, %rtp8_wtk_5_354_1941
+  %rtp8_wbi_5_354_1943 = v_cndmask_b32 %rtp8_wbi_5_353_1932, %rtp8_oi_5_354_1935, %rtp8_wtk_5_354_1941
+  %rtp8_wbw_5_354_1944 = v_cndmask_b32 %rtp8_wbw_5_353_1933, %rtp8_ow_5_354_1936, %rtp8_wtk_5_354_1941
+  %rtp8_om_5_356_1945 = v_mov_b32_dpp16 %rtp8_wbm_5_354_1942 {dpp_ctrl = 356}
+  %rtp8_oi_5_356_1946 = v_mov_b32_dpp16 %rtp8_wbi_5_354_1943 {dpp_ctrl = 356}
+  %rtp8_ow_5_356_1947 = v_mov_b32_dpp16 %rtp8_wbw_5_354_1944 {dpp_ctrl = 356}
+  %rtp8_wg_5_356_1948 = v_cmp_gt_f32 %rtp8_om_5_356_1945, %rtp8_wbm_5_354_1942
+  %rtp8_we_5_356_1949 = v_cmp_eq_f32 %rtp8_om_5_356_1945, %rtp8_wbm_5_354_1942
+  %rtp8_wl_5_356_1950 = v_cmp_lt_i32 %rtp8_oi_5_356_1946, %rtp8_wbi_5_354_1943
+  %rtp8_wtl_5_356_1951 = s_and_b64 %rtp8_we_5_356_1949, %rtp8_wl_5_356_1950
+  %rtp8_wtk_5_356_1952 = s_or_b64 %rtp8_wg_5_356_1948, %rtp8_wtl_5_356_1951
+  %rtp8_wbm_5_356_1953 = v_cndmask_b32 %rtp8_wbm_5_354_1942, %rtp8_om_5_356_1945, %rtp8_wtk_5_356_1952
+  %rtp8_wbi_5_356_1954 = v_cndmask_b32 %rtp8_wbi_5_354_1943, %rtp8_oi_5_356_1946, %rtp8_wtk_5_356_1952
+  %rtp8_wbw_5_356_1955 = v_cndmask_b32 %rtp8_wbw_5_354_1944, %rtp8_ow_5_356_1947, %rtp8_wtk_5_356_1952
+  %rtp8_om_5_360_1956 = v_mov_b32_dpp16 %rtp8_wbm_5_356_1953 {dpp_ctrl = 360}
+  %rtp8_oi_5_360_1957 = v_mov_b32_dpp16 %rtp8_wbi_5_356_1954 {dpp_ctrl = 360}
+  %rtp8_ow_5_360_1958 = v_mov_b32_dpp16 %rtp8_wbw_5_356_1955 {dpp_ctrl = 360}
+  %rtp8_wg_5_360_1959 = v_cmp_gt_f32 %rtp8_om_5_360_1956, %rtp8_wbm_5_356_1953
+  %rtp8_we_5_360_1960 = v_cmp_eq_f32 %rtp8_om_5_360_1956, %rtp8_wbm_5_356_1953
+  %rtp8_wl_5_360_1961 = v_cmp_lt_i32 %rtp8_oi_5_360_1957, %rtp8_wbi_5_356_1954
+  %rtp8_wtl_5_360_1962 = s_and_b64 %rtp8_we_5_360_1960, %rtp8_wl_5_360_1961
+  %rtp8_wtk_5_360_1963 = s_or_b64 %rtp8_wg_5_360_1959, %rtp8_wtl_5_360_1962
+  %rtp8_wbm_5_360_1964 = v_cndmask_b32 %rtp8_wbm_5_356_1953, %rtp8_om_5_360_1956, %rtp8_wtk_5_360_1963
+  %rtp8_wbi_5_360_1965 = v_cndmask_b32 %rtp8_wbi_5_356_1954, %rtp8_oi_5_360_1957, %rtp8_wtk_5_360_1963
+  %rtp8_wbw_5_360_1966 = v_cndmask_b32 %rtp8_wbw_5_356_1955, %rtp8_ow_5_360_1958, %rtp8_wtk_5_360_1963
+  %rtp8_pxm_5_1967 = v_permlanex16_b32_src12_inline %rtp8_wbm_5_360_1964, 0, 0
+  %rtp8_pxi_5_1968 = v_permlanex16_b32_src12_inline %rtp8_wbi_5_360_1965, 0, 0
+  %rtp8_pxw_5_1969 = v_permlanex16_b32_src12_inline %rtp8_wbw_5_360_1966, 0, 0
+  %rtp8_pg_5_1970 = v_cmp_gt_f32 %rtp8_pxm_5_1967, %rtp8_wbm_5_360_1964
+  %rtp8_pe_5_1971 = v_cmp_eq_f32 %rtp8_pxm_5_1967, %rtp8_wbm_5_360_1964
+  %rtp8_pl_5_1972 = v_cmp_lt_i32 %rtp8_pxi_5_1968, %rtp8_wbi_5_360_1965
+  %rtp8_ptl_5_1973 = s_and_b64 %rtp8_pe_5_1971, %rtp8_pl_5_1972
+  %rtp8_ptk_5_1974 = s_or_b64 %rtp8_pg_5_1970, %rtp8_ptl_5_1973
+  %rtp8_wi_5_1975 = v_cndmask_b32 %rtp8_wbi_5_360_1965, %rtp8_pxi_5_1968, %rtp8_ptk_5_1974
+  %rtp8_ww_5_1976 = v_cndmask_b32 %rtp8_wbw_5_360_1966, %rtp8_pxw_5_1969, %rtp8_ptk_5_1974
+  %rtp8_nws_5_1977 = v_add_f32 %rtp8_nws_4_1854, %rtp8_ww_5_1976
+  %rtp8_isw_5_0_1978 = v_cmp_eq_i32 %rtp8_ic_0_1059, %rtp8_wi_5_1975
+  %rtp8_nbb_5_0_1979 = v_cndmask_b32 %rtp8_nbb_4_0_1856, %rtp8_ninf_1057, %rtp8_isw_5_0_1978
+  %rtp8_isw_5_1_1980 = v_cmp_eq_i32 %rtp8_ic_1_1076, %rtp8_wi_5_1975
+  %rtp8_nbb_5_1_1981 = v_cndmask_b32 %rtp8_nbb_4_1_1858, %rtp8_ninf_1057, %rtp8_isw_5_1_1980
+  %rtp8_isw_5_2_1982 = v_cmp_eq_i32 %rtp8_ic_2_1093, %rtp8_wi_5_1975
+  %rtp8_nbb_5_2_1983 = v_cndmask_b32 %rtp8_nbb_4_2_1860, %rtp8_ninf_1057, %rtp8_isw_5_2_1982
+  %rtp8_isw_5_3_1984 = v_cmp_eq_i32 %rtp8_ic_3_1110, %rtp8_wi_5_1975
+  %rtp8_nbb_5_3_1985 = v_cndmask_b32 %rtp8_nbb_4_3_1862, %rtp8_ninf_1057, %rtp8_isw_5_3_1984
+  %rtp8_isw_5_4_1986 = v_cmp_eq_i32 %rtp8_ic_4_1127, %rtp8_wi_5_1975
+  %rtp8_nbb_5_4_1987 = v_cndmask_b32 %rtp8_nbb_4_4_1864, %rtp8_ninf_1057, %rtp8_isw_5_4_1986
+  %rtp8_isw_5_5_1988 = v_cmp_eq_i32 %rtp8_ic_5_1144, %rtp8_wi_5_1975
+  %rtp8_nbb_5_5_1989 = v_cndmask_b32 %rtp8_nbb_4_5_1866, %rtp8_ninf_1057, %rtp8_isw_5_5_1988
+  %rtp8_isw_5_6_1990 = v_cmp_eq_i32 %rtp8_ic_6_1161, %rtp8_wi_5_1975
+  %rtp8_nbb_5_6_1991 = v_cndmask_b32 %rtp8_nbb_4_6_1868, %rtp8_ninf_1057, %rtp8_isw_5_6_1990
+  %rtp8_isw_5_7_1992 = v_cmp_eq_i32 %rtp8_ic_7_1178, %rtp8_wi_5_1975
+  %rtp8_nbb_5_7_1993 = v_cndmask_b32 %rtp8_nbb_4_7_1870, %rtp8_ninf_1057, %rtp8_isw_5_7_1992
+  %rtp8_isw_5_8_1994 = v_cmp_eq_i32 %rtp8_ic_8_1195, %rtp8_wi_5_1975
+  %rtp8_nbb_5_8_1995 = v_cndmask_b32 %rtp8_nbb_4_8_1872, %rtp8_ninf_1057, %rtp8_isw_5_8_1994
+  %rtp8_isw_5_9_1996 = v_cmp_eq_i32 %rtp8_ic_9_1212, %rtp8_wi_5_1975
+  %rtp8_nbb_5_9_1997 = v_cndmask_b32 %rtp8_nbb_4_9_1874, %rtp8_ninf_1057, %rtp8_isw_5_9_1996
+  %rtp8_isw_5_10_1998 = v_cmp_eq_i32 %rtp8_ic_10_1229, %rtp8_wi_5_1975
+  %rtp8_nbb_5_10_1999 = v_cndmask_b32 %rtp8_nbb_4_10_1876, %rtp8_ninf_1057, %rtp8_isw_5_10_1998
+  %rtp8_isw_5_11_2000 = v_cmp_eq_i32 %rtp8_ic_11_1246, %rtp8_wi_5_1975
+  %rtp8_nbb_5_11_2001 = v_cndmask_b32 %rtp8_nbb_4_11_1878, %rtp8_ninf_1057, %rtp8_isw_5_11_2000
+  %rtp8_isl0_2002 = v_cmp_eq_i32 %rtp8_ln_1026, %rtp8_zv_1058
+  %rtp8_eps_2003 = v_mov_b32 796917760
+  %rtp8_rsv_2006 = v_mov_b32_copy %route_scale_bits
+  %rtp8_den_2004 = v_max_f32 %rtp8_nws_5_1977, %rtp8_eps_2003
+  %rtp8_inv_2005 = v_rcp_f32 %rtp8_den_2004
+  %rtp8_sc_2007 = v_mul_f32 %rtp8_inv_2005, %rtp8_rsv_2006
+  %rtp8_kb4_2008 = s_lshl_b32 %K, %rtp8_s2_1020
+  %rtp8_tkb_2009 = s_mul_i32 %rtp8_tok_1043, %rtp8_kb4_2008
+  %rtp8_tkbv_2010 = v_mov_b32_copy %rtp8_tkb_2009
+  %rtp8_ex2_2011, %rtp8_exc2_2012 = s_and_saveexec_b64 %rtp8_isl0_2002
+  %rtp8_wf_0_2013 = v_mul_f32 %rtp8_ww_0_1361, %rtp8_sc_2007
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wi_0_1360, %topk_idx
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wf_0_2013, %topk_w
+  %rtp8_wf_1_2014 = v_mul_f32 %rtp8_ww_1_1484, %rtp8_sc_2007
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wi_1_1483, %topk_idx {offset = 4}
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wf_1_2014, %topk_w {offset = 4}
+  %rtp8_wf_2_2015 = v_mul_f32 %rtp8_ww_2_1607, %rtp8_sc_2007
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wi_2_1606, %topk_idx {offset = 8}
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wf_2_2015, %topk_w {offset = 8}
+  %rtp8_wf_3_2016 = v_mul_f32 %rtp8_ww_3_1730, %rtp8_sc_2007
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wi_3_1729, %topk_idx {offset = 12}
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wf_3_2016, %topk_w {offset = 12}
+  %rtp8_wf_4_2017 = v_mul_f32 %rtp8_ww_4_1853, %rtp8_sc_2007
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wi_4_1852, %topk_idx {offset = 16}
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wf_4_2017, %topk_w {offset = 16}
+  %rtp8_wf_5_2018 = v_mul_f32 %rtp8_ww_5_1976, %rtp8_sc_2007
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wi_5_1975, %topk_idx {offset = 20}
+  global_store_b32_saddr %rtp8_tkbv_2010, %rtp8_wf_5_2018, %topk_w {offset = 20}
+  s_mov_b64_exec %rtp8_ex2_2011
+  low.br ^rtp8_ex
+^rtp8_ex:
+  return
+}
+kernel.def export("htr_w11_router_topk_packed_t8") @htr_w11_router_topk_packed_t8(%gx: index) {
+  %one = index.constant 1 : index
+  %w256 = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %one, %one) workgroup_size(%w256, %one, %one) : index
+} launch(%topk_idx: buffer, %topk_w: buffer, %logits: buffer, %bias: buffer, %T: i32, %E: i32, %K: i32, %route_scale_bits: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_w11_router_topk_packed_t8(%tv, %bx32, %topk_idx, %topk_w, %logits, %bias, %T, %E, %K, %route_scale_bits)
+      : (vector<1xi32>, i32, buffer, buffer, buffer, buffer, i32, i32, i32, i32)
+  kernel.return
+}
+

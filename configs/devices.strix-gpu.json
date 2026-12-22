@@ -1,0 +1,10 @@
+{
+  "devices": {
+    "gpu": {"uri": "amdgpu://0"},
+    "cpu": {"uri": "task"}
+  },
+  "pools": {
+    "gpu_weights": {"devices": ["gpu"], "pool_backing": "fixed"},
+    "cpu_aux": {"devices": ["cpu"], "pool_backing": "fixed"}
+  }
+}

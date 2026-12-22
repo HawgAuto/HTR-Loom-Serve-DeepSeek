@@ -1,0 +1,13 @@
+{
+  "devices": {
+    "gpu": {"uri": "amdgpu://0"},
+    "npu": {"uri": "xdna://0"},
+    "cpu": {"uri": "task"}
+  },
+  "pools": {
+    "gpu_npu_shared": {"devices": ["gpu", "npu"], "pool_backing": "fixed"},
+    "gpu_only": {"devices": ["gpu"], "pool_backing": "fixed"},
+    "npu_only": {"devices": ["npu"], "pool_backing": "fixed"},
+    "cpu_aux": {"devices": ["cpu"], "pool_backing": "fixed"}
+  }
+}

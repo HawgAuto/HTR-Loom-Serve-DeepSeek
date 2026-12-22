@@ -1,0 +1,414 @@
+amdgpu.target<gfx1151> @htr_gfx1151 {subgroup_size = 32}
+
+// Parallel deterministic 4-tier compact worklist splitter (blk=512, 2 bar, 0 atomics)
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_w11_moe_plan_split_4tier(
+    %tid: reg<amdgpu.vgpr>,
+    %grp_e: reg<amdgpu.sgpr x2>, %grp_off: reg<amdgpu.sgpr x2>, %grp_cnt: reg<amdgpu.sgpr x2>, %num_grp: reg<amdgpu.sgpr x2>,
+    %t_grp_e: reg<amdgpu.sgpr x2>, %t_grp_off: reg<amdgpu.sgpr x2>, %t_grp_cnt: reg<amdgpu.sgpr x2>, %t_num_grp: reg<amdgpu.sgpr x2>,
+    %tier_cap: reg<amdgpu.sgpr>, %thr0: reg<amdgpu.sgpr>, %thr1: reg<amdgpu.sgpr>, %thr2: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 512} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %ln = v_and_b32_src0_inline %tid, 31
+  %s4ts0_1 = s_mov_b32 0
+  %s4ts1_2 = s_mov_b32 1
+  %s4ts2_3 = s_mov_b32 2
+  %s4ts16_4 = s_mov_b32 16
+  %s4tv0_5 = v_mov_b32 0
+  %s4tngv_6 = global_load_b32_saddr %s4tv0_5, %num_grp
+  %s4tngs_7 = v_readfirstlane_b32 %s4tngv_6
+  %s4ts15_12 = s_mov_b32 15
+  %s4ts31_13 = s_mov_b32 31
+  %s4tsn31_14 = s_mov_b32 4294967264
+  %s4tng15_8 = s_add_u32 %s4tngs_7, %s4ts15_12
+  %s4ts4_15 = s_mov_b32 4
+  %s4trawc_9 = s_lshr_b32 %s4tng15_8, %s4ts4_15
+  %s4tc31_10 = s_add_u32 %s4trawc_9, %s4ts31_13
+  %s4tchk_11 = s_and_b32 %s4tc31_10, %s4tsn31_14
+  %s4twlo_16 = s_mul_i32 %w_s, %s4tchk_11
+  %s4twhi0_17 = s_add_u32 %s4twlo_16, %s4tchk_11
+  %s4twhi_18 = s_min_u32 %s4twhi0_17, %s4tngs_7
+  %s4tngv2_19 = v_mov_b32_copy %s4tngs_7
+  %s4tt0v_20 = v_mov_b32_copy %thr0
+  %s4tt1v_21 = v_mov_b32_copy %thr1
+  %s4tt2v_22 = v_mov_b32_copy %thr2
+  low.br ^s4t_c1(%s4twlo_16: reg<amdgpu.sgpr>, %s4ts0_1: reg<amdgpu.sgpr>, %s4ts0_1: reg<amdgpu.sgpr>, %s4ts0_1: reg<amdgpu.sgpr>, %s4ts0_1: reg<amdgpu.sgpr>)
+^s4t_c1(%s4tb: reg<amdgpu.sgpr>, %s4tc0: reg<amdgpu.sgpr>, %s4tc1: reg<amdgpu.sgpr>, %s4tc2: reg<amdgpu.sgpr>, %s4tc3: reg<amdgpu.sgpr>):
+  %s4tok1_23 = s_cmp_lt_u32 %s4tb, %s4twhi_18
+  low.cond_br %s4tok1_23, ^s4t_c1b, ^s4t_c1d : reg<amdgpu.scc>
+^s4t_c1b:
+  %s4tbv1_24 = v_mov_b32_copy %s4tb
+  %s4tidx1_25 = v_add_u32 %s4tbv1_24, %ln
+  %s4tinr_64_29 = v_cmp_lt_u32 %s4tidx1_25, %s4tngv2_19
+  %s4tinr1_26 = slice %s4tinr_64_29[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tv1c1_30 = v_mov_b32 1
+  %s4tnm1_1_31 = v_sub_nc_u32 %s4tngv2_19, %s4tv1c1_30
+  %s4tidxc1_32 = v_min_u32 %s4tidx1_25, %s4tnm1_1_31
+  %s4tib1_27 = v_lshlrev_b32_src0_inline %s4tidxc1_32, 2
+  %s4tcv1_28 = global_load_b32_saddr %s4tib1_27, %grp_cnt
+  %s4tm64_t0_33 = v_cmp_le_u32 %s4tcv1_28, %s4tt0v_20
+  %s4tm_t0_34 = slice %s4tm64_t0_33[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tmb_t0_35 = s_and_b32 %s4tm_t0_34, %s4tinr1_26
+  %s4tbc_t0_36 = s_bcnt1_i32_b32 %s4tmb_t0_35
+  %s4tnx_t0_37 = s_add_u32 %s4tc0, %s4tbc_t0_36
+  %s4tgt0_64_41 = v_cmp_gt_u32 %s4tcv1_28, %s4tt0v_20
+  %s4tgt0_39 = slice %s4tgt0_64_41[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tle1_64_42 = v_cmp_le_u32 %s4tcv1_28, %s4tt1v_21
+  %s4tle1_38 = slice %s4tle1_64_42[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tm1r_40 = s_and_b32 %s4tgt0_39, %s4tle1_38
+  %s4tm1_43 = s_and_b32 %s4tm1r_40, %s4tinr1_26
+  %s4tbc1_44 = s_bcnt1_i32_b32 %s4tm1_43
+  %s4tn1_45 = s_add_u32 %s4tc1, %s4tbc1_44
+  %s4tgt1_64_49 = v_cmp_gt_u32 %s4tcv1_28, %s4tt1v_21
+  %s4tgt1_47 = slice %s4tgt1_64_49[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tle2_64_50 = v_cmp_le_u32 %s4tcv1_28, %s4tt2v_22
+  %s4tle2_46 = slice %s4tle2_64_50[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tm2r_48 = s_and_b32 %s4tgt1_47, %s4tle2_46
+  %s4tm2_51 = s_and_b32 %s4tm2r_48, %s4tinr1_26
+  %s4tbc2_52 = s_bcnt1_i32_b32 %s4tm2_51
+  %s4tn2_53 = s_add_u32 %s4tc2, %s4tbc2_52
+  %s4tm64_t3_54 = v_cmp_gt_u32 %s4tcv1_28, %s4tt2v_22
+  %s4tm_t3_55 = slice %s4tm64_t3_54[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tmb_t3_56 = s_and_b32 %s4tm_t3_55, %s4tinr1_26
+  %s4tbc_t3_57 = s_bcnt1_i32_b32 %s4tmb_t3_56
+  %s4tnx_t3_58 = s_add_u32 %s4tc3, %s4tbc_t3_57
+  %s4ts32_60 = s_mov_b32 32
+  %s4tbn1_59 = s_add_u32 %s4tb, %s4ts32_60
+  low.br ^s4t_c1(%s4tbn1_59: reg<amdgpu.sgpr>, %s4tnx_t0_37: reg<amdgpu.sgpr>, %s4tn1_45: reg<amdgpu.sgpr>, %s4tn2_53: reg<amdgpu.sgpr>, %s4tnx_t3_58: reg<amdgpu.sgpr>)
+^s4t_c1d:
+  %s4tws4_61 = s_lshl_b32 %w_s, %s4ts2_3
+  %s4tws4v_62 = v_mov_b32_copy %s4tws4_61
+  %s4tlwa_63 = v_add_u32 %lds_base, %s4tws4v_62
+  %s4tvc0_64 = v_mov_b32_copy %s4tc0
+  ds_write_b32 %s4tlwa_63, %s4tvc0_64
+  %s4tvc1_65 = v_mov_b32_copy %s4tc1
+  ds_write_b32 %s4tlwa_63, %s4tvc1_65 {offset = 128}
+  %s4tvc2_66 = v_mov_b32_copy %s4tc2
+  ds_write_b32 %s4tlwa_63, %s4tvc2_66 {offset = 256}
+  %s4tvc3_67 = v_mov_b32_copy %s4tc3
+  ds_write_b32 %s4tlwa_63, %s4tvc3_67 {offset = 384}
+  s_barrier
+  %s4tiw0_68 = s_cmp_eq_i32 %w_s, %s4ts0_1
+  low.cond_br %s4tiw0_68, ^s4t_ps, ^s4t_psd : reg<amdgpu.scc>
+^s4t_ps:
+  %s4tc16v_70 = v_mov_b32 16
+  %s4tis_l16_64_71 = v_cmp_lt_u32 %ln, %s4tc16v_70
+  %s4til16_69 = slice %s4tis_l16_64_71[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tl4_72 = v_lshlrev_b32_src0_inline %ln, 2
+  %s4tlra_73 = v_add_u32 %lds_base, %s4tl4_72
+  %s4tpsh_0_74 = ds_read_b32 %s4tlra_73
+  %s4tshv_0_1_80 = v_mov_b32 1
+  %s4tge_0_1_75 = v_cmp_ge_u32 %ln, %s4tshv_0_1_80
+  %s4tshv2_0_1_81 = v_mov_b32 1
+  %s4tsl_0_1_76 = v_sub_nc_u32 %ln, %s4tshv2_0_1_81
+  %s4tsb_0_1_77 = v_lshlrev_b32_src0_inline %s4tsl_0_1_76, 2
+  %s4tpv_0_1_78 = ds_bpermute_b32 %s4tsb_0_1_77, %s4tpsh_0_74
+  %s4tnv_0_1_79 = v_cndmask_b32 %s4tv0_5, %s4tpv_0_1_78, %s4tge_0_1_75
+  %s4tad_0_1_82 = v_add_u32 %s4tpsh_0_74, %s4tnv_0_1_79
+  %s4tshv_0_2_88 = v_mov_b32 2
+  %s4tge_0_2_83 = v_cmp_ge_u32 %ln, %s4tshv_0_2_88
+  %s4tshv2_0_2_89 = v_mov_b32 2
+  %s4tsl_0_2_84 = v_sub_nc_u32 %ln, %s4tshv2_0_2_89
+  %s4tsb_0_2_85 = v_lshlrev_b32_src0_inline %s4tsl_0_2_84, 2
+  %s4tpv_0_2_86 = ds_bpermute_b32 %s4tsb_0_2_85, %s4tad_0_1_82
+  %s4tnv_0_2_87 = v_cndmask_b32 %s4tv0_5, %s4tpv_0_2_86, %s4tge_0_2_83
+  %s4tad_0_2_90 = v_add_u32 %s4tad_0_1_82, %s4tnv_0_2_87
+  %s4tshv_0_4_96 = v_mov_b32 4
+  %s4tge_0_4_91 = v_cmp_ge_u32 %ln, %s4tshv_0_4_96
+  %s4tshv2_0_4_97 = v_mov_b32 4
+  %s4tsl_0_4_92 = v_sub_nc_u32 %ln, %s4tshv2_0_4_97
+  %s4tsb_0_4_93 = v_lshlrev_b32_src0_inline %s4tsl_0_4_92, 2
+  %s4tpv_0_4_94 = ds_bpermute_b32 %s4tsb_0_4_93, %s4tad_0_2_90
+  %s4tnv_0_4_95 = v_cndmask_b32 %s4tv0_5, %s4tpv_0_4_94, %s4tge_0_4_91
+  %s4tad_0_4_98 = v_add_u32 %s4tad_0_2_90, %s4tnv_0_4_95
+  %s4tshv_0_8_104 = v_mov_b32 8
+  %s4tge_0_8_99 = v_cmp_ge_u32 %ln, %s4tshv_0_8_104
+  %s4tshv2_0_8_105 = v_mov_b32 8
+  %s4tsl_0_8_100 = v_sub_nc_u32 %ln, %s4tshv2_0_8_105
+  %s4tsb_0_8_101 = v_lshlrev_b32_src0_inline %s4tsl_0_8_100, 2
+  %s4tpv_0_8_102 = ds_bpermute_b32 %s4tsb_0_8_101, %s4tad_0_4_98
+  %s4tnv_0_8_103 = v_cndmask_b32 %s4tv0_5, %s4tpv_0_8_102, %s4tge_0_8_99
+  %s4tad_0_8_106 = v_add_u32 %s4tad_0_4_98, %s4tnv_0_8_103
+  %s4tex_0_107 = v_sub_nc_u32 %s4tad_0_8_106, %s4tpsh_0_74
+  ds_write_b32 %s4tlra_73, %s4tex_0_107
+  %s4tc60_0_109 = v_mov_b32 60
+  %s4ttot_0_108 = ds_bpermute_b32 %s4tc60_0_109, %s4tad_0_8_106
+  global_store_b32_saddr %s4tv0_5, %s4ttot_0_108, %t_num_grp
+  %s4tpsh_1_110 = ds_read_b32 %s4tlra_73 {offset = 128}
+  %s4tshv_1_1_116 = v_mov_b32 1
+  %s4tge_1_1_111 = v_cmp_ge_u32 %ln, %s4tshv_1_1_116
+  %s4tshv2_1_1_117 = v_mov_b32 1
+  %s4tsl_1_1_112 = v_sub_nc_u32 %ln, %s4tshv2_1_1_117
+  %s4tsb_1_1_113 = v_lshlrev_b32_src0_inline %s4tsl_1_1_112, 2
+  %s4tpv_1_1_114 = ds_bpermute_b32 %s4tsb_1_1_113, %s4tpsh_1_110
+  %s4tnv_1_1_115 = v_cndmask_b32 %s4tv0_5, %s4tpv_1_1_114, %s4tge_1_1_111
+  %s4tad_1_1_118 = v_add_u32 %s4tpsh_1_110, %s4tnv_1_1_115
+  %s4tshv_1_2_124 = v_mov_b32 2
+  %s4tge_1_2_119 = v_cmp_ge_u32 %ln, %s4tshv_1_2_124
+  %s4tshv2_1_2_125 = v_mov_b32 2
+  %s4tsl_1_2_120 = v_sub_nc_u32 %ln, %s4tshv2_1_2_125
+  %s4tsb_1_2_121 = v_lshlrev_b32_src0_inline %s4tsl_1_2_120, 2
+  %s4tpv_1_2_122 = ds_bpermute_b32 %s4tsb_1_2_121, %s4tad_1_1_118
+  %s4tnv_1_2_123 = v_cndmask_b32 %s4tv0_5, %s4tpv_1_2_122, %s4tge_1_2_119
+  %s4tad_1_2_126 = v_add_u32 %s4tad_1_1_118, %s4tnv_1_2_123
+  %s4tshv_1_4_132 = v_mov_b32 4
+  %s4tge_1_4_127 = v_cmp_ge_u32 %ln, %s4tshv_1_4_132
+  %s4tshv2_1_4_133 = v_mov_b32 4
+  %s4tsl_1_4_128 = v_sub_nc_u32 %ln, %s4tshv2_1_4_133
+  %s4tsb_1_4_129 = v_lshlrev_b32_src0_inline %s4tsl_1_4_128, 2
+  %s4tpv_1_4_130 = ds_bpermute_b32 %s4tsb_1_4_129, %s4tad_1_2_126
+  %s4tnv_1_4_131 = v_cndmask_b32 %s4tv0_5, %s4tpv_1_4_130, %s4tge_1_4_127
+  %s4tad_1_4_134 = v_add_u32 %s4tad_1_2_126, %s4tnv_1_4_131
+  %s4tshv_1_8_140 = v_mov_b32 8
+  %s4tge_1_8_135 = v_cmp_ge_u32 %ln, %s4tshv_1_8_140
+  %s4tshv2_1_8_141 = v_mov_b32 8
+  %s4tsl_1_8_136 = v_sub_nc_u32 %ln, %s4tshv2_1_8_141
+  %s4tsb_1_8_137 = v_lshlrev_b32_src0_inline %s4tsl_1_8_136, 2
+  %s4tpv_1_8_138 = ds_bpermute_b32 %s4tsb_1_8_137, %s4tad_1_4_134
+  %s4tnv_1_8_139 = v_cndmask_b32 %s4tv0_5, %s4tpv_1_8_138, %s4tge_1_8_135
+  %s4tad_1_8_142 = v_add_u32 %s4tad_1_4_134, %s4tnv_1_8_139
+  %s4tex_1_143 = v_sub_nc_u32 %s4tad_1_8_142, %s4tpsh_1_110
+  ds_write_b32 %s4tlra_73, %s4tex_1_143 {offset = 128}
+  %s4tc60_1_145 = v_mov_b32 60
+  %s4ttot_1_144 = ds_bpermute_b32 %s4tc60_1_145, %s4tad_1_8_142
+  global_store_b32_saddr %s4tv0_5, %s4ttot_1_144, %t_num_grp {offset = 4}
+  %s4tpsh_2_146 = ds_read_b32 %s4tlra_73 {offset = 256}
+  %s4tshv_2_1_152 = v_mov_b32 1
+  %s4tge_2_1_147 = v_cmp_ge_u32 %ln, %s4tshv_2_1_152
+  %s4tshv2_2_1_153 = v_mov_b32 1
+  %s4tsl_2_1_148 = v_sub_nc_u32 %ln, %s4tshv2_2_1_153
+  %s4tsb_2_1_149 = v_lshlrev_b32_src0_inline %s4tsl_2_1_148, 2
+  %s4tpv_2_1_150 = ds_bpermute_b32 %s4tsb_2_1_149, %s4tpsh_2_146
+  %s4tnv_2_1_151 = v_cndmask_b32 %s4tv0_5, %s4tpv_2_1_150, %s4tge_2_1_147
+  %s4tad_2_1_154 = v_add_u32 %s4tpsh_2_146, %s4tnv_2_1_151
+  %s4tshv_2_2_160 = v_mov_b32 2
+  %s4tge_2_2_155 = v_cmp_ge_u32 %ln, %s4tshv_2_2_160
+  %s4tshv2_2_2_161 = v_mov_b32 2
+  %s4tsl_2_2_156 = v_sub_nc_u32 %ln, %s4tshv2_2_2_161
+  %s4tsb_2_2_157 = v_lshlrev_b32_src0_inline %s4tsl_2_2_156, 2
+  %s4tpv_2_2_158 = ds_bpermute_b32 %s4tsb_2_2_157, %s4tad_2_1_154
+  %s4tnv_2_2_159 = v_cndmask_b32 %s4tv0_5, %s4tpv_2_2_158, %s4tge_2_2_155
+  %s4tad_2_2_162 = v_add_u32 %s4tad_2_1_154, %s4tnv_2_2_159
+  %s4tshv_2_4_168 = v_mov_b32 4
+  %s4tge_2_4_163 = v_cmp_ge_u32 %ln, %s4tshv_2_4_168
+  %s4tshv2_2_4_169 = v_mov_b32 4
+  %s4tsl_2_4_164 = v_sub_nc_u32 %ln, %s4tshv2_2_4_169
+  %s4tsb_2_4_165 = v_lshlrev_b32_src0_inline %s4tsl_2_4_164, 2
+  %s4tpv_2_4_166 = ds_bpermute_b32 %s4tsb_2_4_165, %s4tad_2_2_162
+  %s4tnv_2_4_167 = v_cndmask_b32 %s4tv0_5, %s4tpv_2_4_166, %s4tge_2_4_163
+  %s4tad_2_4_170 = v_add_u32 %s4tad_2_2_162, %s4tnv_2_4_167
+  %s4tshv_2_8_176 = v_mov_b32 8
+  %s4tge_2_8_171 = v_cmp_ge_u32 %ln, %s4tshv_2_8_176
+  %s4tshv2_2_8_177 = v_mov_b32 8
+  %s4tsl_2_8_172 = v_sub_nc_u32 %ln, %s4tshv2_2_8_177
+  %s4tsb_2_8_173 = v_lshlrev_b32_src0_inline %s4tsl_2_8_172, 2
+  %s4tpv_2_8_174 = ds_bpermute_b32 %s4tsb_2_8_173, %s4tad_2_4_170
+  %s4tnv_2_8_175 = v_cndmask_b32 %s4tv0_5, %s4tpv_2_8_174, %s4tge_2_8_171
+  %s4tad_2_8_178 = v_add_u32 %s4tad_2_4_170, %s4tnv_2_8_175
+  %s4tex_2_179 = v_sub_nc_u32 %s4tad_2_8_178, %s4tpsh_2_146
+  ds_write_b32 %s4tlra_73, %s4tex_2_179 {offset = 256}
+  %s4tc60_2_181 = v_mov_b32 60
+  %s4ttot_2_180 = ds_bpermute_b32 %s4tc60_2_181, %s4tad_2_8_178
+  global_store_b32_saddr %s4tv0_5, %s4ttot_2_180, %t_num_grp {offset = 8}
+  %s4tpsh_3_182 = ds_read_b32 %s4tlra_73 {offset = 384}
+  %s4tshv_3_1_188 = v_mov_b32 1
+  %s4tge_3_1_183 = v_cmp_ge_u32 %ln, %s4tshv_3_1_188
+  %s4tshv2_3_1_189 = v_mov_b32 1
+  %s4tsl_3_1_184 = v_sub_nc_u32 %ln, %s4tshv2_3_1_189
+  %s4tsb_3_1_185 = v_lshlrev_b32_src0_inline %s4tsl_3_1_184, 2
+  %s4tpv_3_1_186 = ds_bpermute_b32 %s4tsb_3_1_185, %s4tpsh_3_182
+  %s4tnv_3_1_187 = v_cndmask_b32 %s4tv0_5, %s4tpv_3_1_186, %s4tge_3_1_183
+  %s4tad_3_1_190 = v_add_u32 %s4tpsh_3_182, %s4tnv_3_1_187
+  %s4tshv_3_2_196 = v_mov_b32 2
+  %s4tge_3_2_191 = v_cmp_ge_u32 %ln, %s4tshv_3_2_196
+  %s4tshv2_3_2_197 = v_mov_b32 2
+  %s4tsl_3_2_192 = v_sub_nc_u32 %ln, %s4tshv2_3_2_197
+  %s4tsb_3_2_193 = v_lshlrev_b32_src0_inline %s4tsl_3_2_192, 2
+  %s4tpv_3_2_194 = ds_bpermute_b32 %s4tsb_3_2_193, %s4tad_3_1_190
+  %s4tnv_3_2_195 = v_cndmask_b32 %s4tv0_5, %s4tpv_3_2_194, %s4tge_3_2_191
+  %s4tad_3_2_198 = v_add_u32 %s4tad_3_1_190, %s4tnv_3_2_195
+  %s4tshv_3_4_204 = v_mov_b32 4
+  %s4tge_3_4_199 = v_cmp_ge_u32 %ln, %s4tshv_3_4_204
+  %s4tshv2_3_4_205 = v_mov_b32 4
+  %s4tsl_3_4_200 = v_sub_nc_u32 %ln, %s4tshv2_3_4_205
+  %s4tsb_3_4_201 = v_lshlrev_b32_src0_inline %s4tsl_3_4_200, 2
+  %s4tpv_3_4_202 = ds_bpermute_b32 %s4tsb_3_4_201, %s4tad_3_2_198
+  %s4tnv_3_4_203 = v_cndmask_b32 %s4tv0_5, %s4tpv_3_4_202, %s4tge_3_4_199
+  %s4tad_3_4_206 = v_add_u32 %s4tad_3_2_198, %s4tnv_3_4_203
+  %s4tshv_3_8_212 = v_mov_b32 8
+  %s4tge_3_8_207 = v_cmp_ge_u32 %ln, %s4tshv_3_8_212
+  %s4tshv2_3_8_213 = v_mov_b32 8
+  %s4tsl_3_8_208 = v_sub_nc_u32 %ln, %s4tshv2_3_8_213
+  %s4tsb_3_8_209 = v_lshlrev_b32_src0_inline %s4tsl_3_8_208, 2
+  %s4tpv_3_8_210 = ds_bpermute_b32 %s4tsb_3_8_209, %s4tad_3_4_206
+  %s4tnv_3_8_211 = v_cndmask_b32 %s4tv0_5, %s4tpv_3_8_210, %s4tge_3_8_207
+  %s4tad_3_8_214 = v_add_u32 %s4tad_3_4_206, %s4tnv_3_8_211
+  %s4tex_3_215 = v_sub_nc_u32 %s4tad_3_8_214, %s4tpsh_3_182
+  ds_write_b32 %s4tlra_73, %s4tex_3_215 {offset = 384}
+  %s4tc60_3_217 = v_mov_b32 60
+  %s4ttot_3_216 = ds_bpermute_b32 %s4tc60_3_217, %s4tad_3_8_214
+  global_store_b32_saddr %s4tv0_5, %s4ttot_3_216, %t_num_grp {offset = 12}
+  low.br ^s4t_psd
+^s4t_psd:
+  s_barrier
+  %s4tpbv_0_218 = ds_read_b32 %s4tlwa_63
+  %s4tpbs_0_219 = v_readfirstlane_b32 %s4tpbv_0_218
+  %s4tpbv_1_220 = ds_read_b32 %s4tlwa_63 {offset = 128}
+  %s4tpbs_1_221 = v_readfirstlane_b32 %s4tpbv_1_220
+  %s4tpbv_2_222 = ds_read_b32 %s4tlwa_63 {offset = 256}
+  %s4tpbs_2_223 = v_readfirstlane_b32 %s4tpbv_2_222
+  %s4tpbv_3_224 = ds_read_b32 %s4tlwa_63 {offset = 384}
+  %s4tpbs_3_225 = v_readfirstlane_b32 %s4tpbv_3_224
+  %s4tcapb_226 = s_lshl_b32 %tier_cap, %s4ts2_3
+  %s4ttoffs_1_227 = s_add_u32 %s4ts0_1, %s4tcapb_226
+  %s4ttoffs_2_228 = s_add_u32 %s4ttoffs_1_227, %s4tcapb_226
+  %s4ttoffs_3_229 = s_add_u32 %s4ttoffs_2_228, %s4tcapb_226
+  low.br ^s4t_c2(%s4twlo_16: reg<amdgpu.sgpr>, %s4tpbs_0_219: reg<amdgpu.sgpr>, %s4tpbs_1_221: reg<amdgpu.sgpr>, %s4tpbs_2_223: reg<amdgpu.sgpr>, %s4tpbs_3_225: reg<amdgpu.sgpr>)
+^s4t_c2(%s4tb2: reg<amdgpu.sgpr>, %s4to0: reg<amdgpu.sgpr>, %s4to1: reg<amdgpu.sgpr>, %s4to2: reg<amdgpu.sgpr>, %s4to3: reg<amdgpu.sgpr>):
+  %s4tok2_230 = s_cmp_lt_u32 %s4tb2, %s4twhi_18
+  low.cond_br %s4tok2_230, ^s4t_c2b, ^s4t_done : reg<amdgpu.scc>
+^s4t_c2b:
+  %s4tbv2_231 = v_mov_b32_copy %s4tb2
+  %s4tidx2_232 = v_add_u32 %s4tbv2_231, %ln
+  %s4tinr2_64_238 = v_cmp_lt_u32 %s4tidx2_232, %s4tngv2_19
+  %s4tinr2_233 = slice %s4tinr2_64_238[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tv1c2_239 = v_mov_b32 1
+  %s4tnm1_2_240 = v_sub_nc_u32 %s4tngv2_19, %s4tv1c2_239
+  %s4tidxc2_241 = v_min_u32 %s4tidx2_232, %s4tnm1_2_240
+  %s4tib2_234 = v_lshlrev_b32_src0_inline %s4tidxc2_241, 2
+  %s4tev2_235 = global_load_b32_saddr %s4tib2_234, %grp_e
+  %s4tov2_236 = global_load_b32_saddr %s4tib2_234, %grp_off
+  %s4tcv2_237 = global_load_b32_saddr %s4tib2_234, %grp_cnt
+  %s4ts_le0_64_248 = v_cmp_le_u32 %s4tcv2_237, %s4tt0v_20
+  %s4tsle0_242 = slice %s4ts_le0_64_248[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4ts_gt0_64_249 = v_cmp_gt_u32 %s4tcv2_237, %s4tt0v_20
+  %s4tsgt0_243 = slice %s4ts_gt0_64_249[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4ts_le1_64_250 = v_cmp_le_u32 %s4tcv2_237, %s4tt1v_21
+  %s4tsle1_244 = slice %s4ts_le1_64_250[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4ts_gt1_64_251 = v_cmp_gt_u32 %s4tcv2_237, %s4tt1v_21
+  %s4tsgt1_245 = slice %s4ts_gt1_64_251[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4ts_le2_64_252 = v_cmp_le_u32 %s4tcv2_237, %s4tt2v_22
+  %s4tsle2_246 = slice %s4ts_le2_64_252[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4ts_gt2_64_253 = v_cmp_gt_u32 %s4tcv2_237, %s4tt2v_22
+  %s4tsgt2_247 = slice %s4ts_gt2_64_253[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %s4tsm1r_254 = s_and_b32 %s4tsgt0_243, %s4tsle1_244
+  %s4tsm2r_255 = s_and_b32 %s4tsgt1_245, %s4tsle2_246
+  %s4tsmm_0_256 = s_and_b32 %s4tsle0_242, %s4tinr2_233
+  low.br ^s4t_sc0(%s4tsmm_0_256: reg<amdgpu.sgpr>, %s4to0: reg<amdgpu.sgpr>)
+^s4t_sc0(%s4trm0: reg<amdgpu.sgpr>, %s4tro0: reg<amdgpu.sgpr>):
+  %s4tnz_0_257 = s_cmp_lg_i32 %s4trm0, %s4ts0_1
+  low.cond_br %s4tnz_0_257, ^s4t_sw0, ^s4t_sd0 : reg<amdgpu.scc>
+^s4t_sw0:
+  %s4tneg_0_258 = s_sub_u32 %s4ts0_1, %s4trm0
+  %s4tlsb_0_259 = s_and_b32 %s4trm0, %s4tneg_0_258
+  %s4tbel_0_260 = s_sub_u32 %s4tlsb_0_259, %s4ts1_2
+  %s4tfl_0_261 = s_bcnt1_i32_b32 %s4tbel_0_260
+  %s4tflbs_0_263 = s_lshl_b32 %s4tfl_0_261, %s4ts2_3
+  %s4tflb_0_262 = v_mov_b32_copy %s4tflbs_0_263
+  %s4tevs_0_264 = ds_bpermute_b32 %s4tflb_0_262, %s4tev2_235
+  %s4tovs_0_265 = ds_bpermute_b32 %s4tflb_0_262, %s4tov2_236
+  %s4tcvs_0_266 = ds_bpermute_b32 %s4tflb_0_262, %s4tcv2_237
+  %s4tobs_0_267 = s_lshl_b32 %s4tro0, %s4ts2_3
+  %s4tdsts_0_268 = s_add_u32 %s4ts0_1, %s4tobs_0_267
+  %s4tdstv_0_269 = v_mov_b32_copy %s4tdsts_0_268
+  global_store_b32_saddr %s4tdstv_0_269, %s4tevs_0_264, %t_grp_e
+  global_store_b32_saddr %s4tdstv_0_269, %s4tovs_0_265, %t_grp_off
+  global_store_b32_saddr %s4tdstv_0_269, %s4tcvs_0_266, %t_grp_cnt
+  %s4tnrm_0_270 = s_xor_b32 %s4trm0, %s4tlsb_0_259
+  %s4tnro_0_271 = s_add_u32 %s4tro0, %s4ts1_2
+  low.br ^s4t_sc0(%s4tnrm_0_270: reg<amdgpu.sgpr>, %s4tnro_0_271: reg<amdgpu.sgpr>)
+^s4t_sd0:
+  %s4tsmm_1_272 = s_and_b32 %s4tsm1r_254, %s4tinr2_233
+  low.br ^s4t_sc1(%s4tsmm_1_272: reg<amdgpu.sgpr>, %s4to1: reg<amdgpu.sgpr>)
+^s4t_sc1(%s4trm1: reg<amdgpu.sgpr>, %s4tro1: reg<amdgpu.sgpr>):
+  %s4tnz_1_273 = s_cmp_lg_i32 %s4trm1, %s4ts0_1
+  low.cond_br %s4tnz_1_273, ^s4t_sw1, ^s4t_sd1 : reg<amdgpu.scc>
+^s4t_sw1:
+  %s4tneg_1_274 = s_sub_u32 %s4ts0_1, %s4trm1
+  %s4tlsb_1_275 = s_and_b32 %s4trm1, %s4tneg_1_274
+  %s4tbel_1_276 = s_sub_u32 %s4tlsb_1_275, %s4ts1_2
+  %s4tfl_1_277 = s_bcnt1_i32_b32 %s4tbel_1_276
+  %s4tflbs_1_279 = s_lshl_b32 %s4tfl_1_277, %s4ts2_3
+  %s4tflb_1_278 = v_mov_b32_copy %s4tflbs_1_279
+  %s4tevs_1_280 = ds_bpermute_b32 %s4tflb_1_278, %s4tev2_235
+  %s4tovs_1_281 = ds_bpermute_b32 %s4tflb_1_278, %s4tov2_236
+  %s4tcvs_1_282 = ds_bpermute_b32 %s4tflb_1_278, %s4tcv2_237
+  %s4tobs_1_283 = s_lshl_b32 %s4tro1, %s4ts2_3
+  %s4tdsts_1_284 = s_add_u32 %s4ttoffs_1_227, %s4tobs_1_283
+  %s4tdstv_1_285 = v_mov_b32_copy %s4tdsts_1_284
+  global_store_b32_saddr %s4tdstv_1_285, %s4tevs_1_280, %t_grp_e
+  global_store_b32_saddr %s4tdstv_1_285, %s4tovs_1_281, %t_grp_off
+  global_store_b32_saddr %s4tdstv_1_285, %s4tcvs_1_282, %t_grp_cnt
+  %s4tnrm_1_286 = s_xor_b32 %s4trm1, %s4tlsb_1_275
+  %s4tnro_1_287 = s_add_u32 %s4tro1, %s4ts1_2
+  low.br ^s4t_sc1(%s4tnrm_1_286: reg<amdgpu.sgpr>, %s4tnro_1_287: reg<amdgpu.sgpr>)
+^s4t_sd1:
+  %s4tsmm_2_288 = s_and_b32 %s4tsm2r_255, %s4tinr2_233
+  low.br ^s4t_sc2(%s4tsmm_2_288: reg<amdgpu.sgpr>, %s4to2: reg<amdgpu.sgpr>)
+^s4t_sc2(%s4trm2: reg<amdgpu.sgpr>, %s4tro2: reg<amdgpu.sgpr>):
+  %s4tnz_2_289 = s_cmp_lg_i32 %s4trm2, %s4ts0_1
+  low.cond_br %s4tnz_2_289, ^s4t_sw2, ^s4t_sd2 : reg<amdgpu.scc>
+^s4t_sw2:
+  %s4tneg_2_290 = s_sub_u32 %s4ts0_1, %s4trm2
+  %s4tlsb_2_291 = s_and_b32 %s4trm2, %s4tneg_2_290
+  %s4tbel_2_292 = s_sub_u32 %s4tlsb_2_291, %s4ts1_2
+  %s4tfl_2_293 = s_bcnt1_i32_b32 %s4tbel_2_292
+  %s4tflbs_2_295 = s_lshl_b32 %s4tfl_2_293, %s4ts2_3
+  %s4tflb_2_294 = v_mov_b32_copy %s4tflbs_2_295
+  %s4tevs_2_296 = ds_bpermute_b32 %s4tflb_2_294, %s4tev2_235
+  %s4tovs_2_297 = ds_bpermute_b32 %s4tflb_2_294, %s4tov2_236
+  %s4tcvs_2_298 = ds_bpermute_b32 %s4tflb_2_294, %s4tcv2_237
+  %s4tobs_2_299 = s_lshl_b32 %s4tro2, %s4ts2_3
+  %s4tdsts_2_300 = s_add_u32 %s4ttoffs_2_228, %s4tobs_2_299
+  %s4tdstv_2_301 = v_mov_b32_copy %s4tdsts_2_300
+  global_store_b32_saddr %s4tdstv_2_301, %s4tevs_2_296, %t_grp_e
+  global_store_b32_saddr %s4tdstv_2_301, %s4tovs_2_297, %t_grp_off
+  global_store_b32_saddr %s4tdstv_2_301, %s4tcvs_2_298, %t_grp_cnt
+  %s4tnrm_2_302 = s_xor_b32 %s4trm2, %s4tlsb_2_291
+  %s4tnro_2_303 = s_add_u32 %s4tro2, %s4ts1_2
+  low.br ^s4t_sc2(%s4tnrm_2_302: reg<amdgpu.sgpr>, %s4tnro_2_303: reg<amdgpu.sgpr>)
+^s4t_sd2:
+  %s4tsmm_3_304 = s_and_b32 %s4tsgt2_247, %s4tinr2_233
+  low.br ^s4t_sc3(%s4tsmm_3_304: reg<amdgpu.sgpr>, %s4to3: reg<amdgpu.sgpr>)
+^s4t_sc3(%s4trm3: reg<amdgpu.sgpr>, %s4tro3: reg<amdgpu.sgpr>):
+  %s4tnz_3_305 = s_cmp_lg_i32 %s4trm3, %s4ts0_1
+  low.cond_br %s4tnz_3_305, ^s4t_sw3, ^s4t_sd3 : reg<amdgpu.scc>
+^s4t_sw3:
+  %s4tneg_3_306 = s_sub_u32 %s4ts0_1, %s4trm3
+  %s4tlsb_3_307 = s_and_b32 %s4trm3, %s4tneg_3_306
+  %s4tbel_3_308 = s_sub_u32 %s4tlsb_3_307, %s4ts1_2
+  %s4tfl_3_309 = s_bcnt1_i32_b32 %s4tbel_3_308
+  %s4tflbs_3_311 = s_lshl_b32 %s4tfl_3_309, %s4ts2_3
+  %s4tflb_3_310 = v_mov_b32_copy %s4tflbs_3_311
+  %s4tevs_3_312 = ds_bpermute_b32 %s4tflb_3_310, %s4tev2_235
+  %s4tovs_3_313 = ds_bpermute_b32 %s4tflb_3_310, %s4tov2_236
+  %s4tcvs_3_314 = ds_bpermute_b32 %s4tflb_3_310, %s4tcv2_237
+  %s4tobs_3_315 = s_lshl_b32 %s4tro3, %s4ts2_3
+  %s4tdsts_3_316 = s_add_u32 %s4ttoffs_3_229, %s4tobs_3_315
+  %s4tdstv_3_317 = v_mov_b32_copy %s4tdsts_3_316
+  global_store_b32_saddr %s4tdstv_3_317, %s4tevs_3_312, %t_grp_e
+  global_store_b32_saddr %s4tdstv_3_317, %s4tovs_3_313, %t_grp_off
+  global_store_b32_saddr %s4tdstv_3_317, %s4tcvs_3_314, %t_grp_cnt
+  %s4tnrm_3_318 = s_xor_b32 %s4trm3, %s4tlsb_3_307
+  %s4tnro_3_319 = s_add_u32 %s4tro3, %s4ts1_2
+  low.br ^s4t_sc3(%s4tnrm_3_318: reg<amdgpu.sgpr>, %s4tnro_3_319: reg<amdgpu.sgpr>)
+^s4t_sd3:
+  %s4ts32b_321 = s_mov_b32 32
+  %s4tbn2_320 = s_add_u32 %s4tb2, %s4ts32b_321
+  low.br ^s4t_c2(%s4tbn2_320: reg<amdgpu.sgpr>, %s4tro0: reg<amdgpu.sgpr>, %s4tro1: reg<amdgpu.sgpr>, %s4tro2: reg<amdgpu.sgpr>, %s4tro3: reg<amdgpu.sgpr>)
+^s4t_done:
+  return
+}
+kernel.def export("htr_w11_moe_plan_split_4tier") @htr_w11_moe_plan_split_4tier() {
+  %one = index.constant 1 : index
+  %w512 = index.constant 512 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%w512, %one, %one) : index
+} launch(%grp_e: buffer, %grp_off: buffer, %grp_cnt: buffer, %num_grp: buffer, %t_grp_e: buffer, %t_grp_off: buffer, %t_grp_cnt: buffer, %t_num_grp: buffer, %tier_cap: i32, %thr0: i32, %thr1: i32, %thr2: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %t32 = index.cast %tid : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_w11_moe_plan_split_4tier(%tv, %grp_e, %grp_off, %grp_cnt, %num_grp, %t_grp_e, %t_grp_off, %t_grp_cnt, %t_num_grp, %tier_cap, %thr0, %thr1, %thr2)
+      : (vector<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32)
+  kernel.return
+}

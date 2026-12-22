@@ -1,0 +1,1784 @@
+#include "dsv41_scheduler.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <random>
+#include <type_traits>
+#include <unordered_map>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
+namespace dsv41 {
+
+namespace {
+
+// C++20 optional capability detectors so scheduler compiles cleanly both before and after
+// coordinator merges engine/dspark/sampler patches.
+template <typename E>
+concept HasVerifyBatch = requires(E& e, const int* slots, const int32_t* const* toks,
+                                  const int* lens, int B, float* out_logits) {
+  e.verify_batch(slots, toks, lens, B, out_logits);
+};
+
+template <typename E>
+concept HasStepMixedYoco = requires(E& e, const int* pf_slots, const int32_t* const* pf_toks,
+                                    const int* pf_pos, const int* pf_lens, const int* pf_is_last,
+                                    int n_pf, float* out_pf_logits,
+                                    const int* dec_slots, const int32_t* dec_toks, int n_dec,
+                                    float* out_dec_logits) {
+  e.step_mixed_yoco(pf_slots, pf_toks, pf_pos, pf_lens, pf_is_last, n_pf, out_pf_logits,
+                    dec_slots, dec_toks, n_dec, out_dec_logits);
+};
+
+template <typename E>
+concept HasDsparkNoteTok = requires(E& e, int slot, int32_t tok) {
+  e.dspark_note_emitted_token(slot, tok);
+};
+
+template <typename E>
+concept HasDsparkDiceBranch = requires(E& e, int slot, int32_t last_tok, int K,
+                                       const htr::SamplingParams& sp,
+                                       uint32_t seed_lo, uint32_t seed_hi, uint32_t draft_pos0,
+                                       htr::SparseProbs& probs, htr::SamplerScratch& scratch,
+                                       int32_t* draft_toks, float* draft_conf, uint32_t branch_id) {
+  e.dspark_draft_slot_dice(slot, last_tok, K, sp, seed_lo, seed_hi, draft_pos0,
+                           probs, scratch, draft_toks, draft_conf, branch_id);
+};
+
+template <typename E>
+concept HasPostVerifySeed = requires(E& e, int slot, int accepted_plus_1) {
+  e.dspark_seed_after_verify(slot, accepted_plus_1);
+};
+
+template <typename F>
+concept HasDsmlProposeZeroAlloc = requires(const F& f, int max_draft, std::vector<int32_t>& out) {
+  { f.propose(max_draft, out) } -> std::convertible_to<int>;
+};
+
+template <typename S>
+concept HasSamplerPenalties = requires(S& s) {
+  s.min_p;
+  s.repetition_penalty;
+  s.frequency_penalty;
+  s.presence_penalty;
+  s.disable_tool_calls;
+  s.logit_bias;
+};
+
+template <typename E>
+inline void call_step_mixed_yoco(E& eng, const int* pf_slots, const int32_t* const* pf_toks,
+                                 const int* pf_pos, const int* pf_lens, const int* pf_is_last,
+                                 int n_pf, float* out_pf_logits,
+                                 const int* dec_slots, const int32_t* dec_toks, int n_dec,
+                                 float* out_dec_logits) {
+  if constexpr (HasStepMixedYoco<E>) {
+    eng.step_mixed_yoco(pf_slots, pf_toks, pf_pos, pf_lens, pf_is_last, n_pf, out_pf_logits,
+                        dec_slots, dec_toks, n_dec, out_dec_logits);
+  }
+}
+
+template <typename E>
+inline void call_verify_batch(E& eng, const int* slots, const int32_t* const* toks,
+                              const int* lens, int B, float* out_logits) {
+  if constexpr (HasVerifyBatch<E>) {
+    eng.verify_batch(slots, toks, lens, B, out_logits);
+  }
+}
+
+template <typename E>
+inline void maybe_note_dspark_tok(E& eng, int slot, int32_t tok) {
+  if constexpr (HasDsparkNoteTok<E>) {
+    eng.dspark_note_emitted_token(slot, tok);
+  }
+}
+
+template <typename E>
+inline void maybe_seed_after_verify(E& eng, int slot, int accepted_plus_1) {
+  if constexpr (HasPostVerifySeed<E>) {
+    eng.dspark_seed_after_verify(slot, accepted_plus_1);
+  }
+}
+
+template <typename E>
+inline int call_dspark_dice(E& eng, int slot, int32_t last_tok, int k_req,
+                            const htr::SamplingParams& sp,
+                            uint32_t seed_lo, uint32_t seed_hi, uint32_t pos0,
+                            htr::SparseProbs& probs, htr::SamplerScratch& scratch,
+                            int32_t* dtoks, float* dconf, uint32_t branch_id) {
+  if constexpr (HasDsparkDiceBranch<E>) {
+    return eng.dspark_draft_slot_dice(slot, last_tok, k_req, sp, seed_lo, seed_hi, pos0,
+                                      probs, scratch, dtoks, dconf, branch_id);
+  } else {
+    (void)branch_id;
+    return eng.dspark_draft_slot_dice(slot, last_tok, k_req, sp, seed_lo, seed_hi, pos0,
+                                      probs, scratch, dtoks, dconf);
+  }
+}
+
+int32_t argmax_f32(const float* logits, int V) {
+  if (V <= 0) return 0;
+  int i = 1;
+  int32_t best_id = 0;
+  float best_val = std::isfinite(logits[0]) ? logits[0] : -std::numeric_limits<float>::infinity();
+#if defined(__AVX512F__)
+  if (V >= 32) {
+    const __m512i vstep = _mm512_set1_epi32(16);
+    const __m512i vstep2 = _mm512_set1_epi32(32);
+    const __m512i vbase = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512 vneginf = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+    __m512 vmax0 = _mm512_loadu_ps(logits);
+    vmax0 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(vmax0, vmax0, _CMP_UNORD_Q), vmax0, vneginf);
+    __m512i vidx0 = vbase;
+    __m512 vmax1 = _mm512_loadu_ps(logits + 16);
+    vmax1 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(vmax1, vmax1, _CMP_UNORD_Q), vmax1, vneginf);
+    __m512i vidx1 = _mm512_add_epi32(vbase, vstep);
+    __m512i cur0 = _mm512_add_epi32(vidx1, vstep);
+    i = 32;
+    for (; i + 32 <= V; i += 32) {
+      const __m512 v0 = _mm512_loadu_ps(logits + i);
+      const __m512 v1 = _mm512_loadu_ps(logits + i + 16);
+      const __mmask16 m0 = _mm512_cmp_ps_mask(v0, vmax0, _CMP_GT_OQ);
+      const __mmask16 m1 = _mm512_cmp_ps_mask(v1, vmax1, _CMP_GT_OQ);
+      vmax0 = _mm512_mask_blend_ps(m0, vmax0, v0);
+      vidx0 = _mm512_mask_blend_epi32(m0, vidx0, cur0);
+      const __m512i cur1 = _mm512_add_epi32(cur0, vstep);
+      vmax1 = _mm512_mask_blend_ps(m1, vmax1, v1);
+      vidx1 = _mm512_mask_blend_epi32(m1, vidx1, cur1);
+      cur0 = _mm512_add_epi32(cur0, vstep2);
+    }
+    const __mmask16 mg = _mm512_cmp_ps_mask(vmax1, vmax0, _CMP_GT_OQ);
+    const __mmask16 me = _mm512_cmp_ps_mask(vmax1, vmax0, _CMP_EQ_OQ);
+    const __mmask16 mlt = _mm512_cmp_epi32_mask(vidx1, vidx0, _MM_CMPINT_LT);
+    const __mmask16 take1 = mg | (me & mlt);
+    vmax0 = _mm512_mask_blend_ps(take1, vmax0, vmax1);
+    vidx0 = _mm512_mask_blend_epi32(take1, vidx0, vidx1);
+    alignas(64) float vals[16];
+    alignas(64) int32_t idxs[16];
+    _mm512_store_ps(vals, vmax0);
+    _mm512_store_si512(idxs, vidx0);
+    best_val = vals[0];
+    best_id = idxs[0];
+    for (int k = 1; k < 16; ++k) {
+      if (vals[k] > best_val || (vals[k] == best_val && idxs[k] < best_id)) {
+        best_val = vals[k];
+        best_id = idxs[k];
+      }
+    }
+  }
+#endif
+  for (; i < V; ++i) {
+    if (logits[i] > best_val) {
+      best_val = logits[i];
+      best_id = i;
+    }
+  }
+  return best_id;
+}
+
+// 50-bin Pool-Adjacent-Violators (PAV) isotonic calibrator + AdaptiveSpecController.
+// Replaces static conf pruning (which hurt greedy Fibonacci 30.54 -> 26.98 tok/s).
+class AdaptiveSpecController {
+ public:
+  static constexpr int kBins = 50;
+  static constexpr float kDecay = 0.995f;
+
+  AdaptiveSpecController() {
+    hits_.fill(0.0f);
+    totals_.fill(0.0f);
+    p_hat_.fill(0.5f);
+  }
+
+  void record(const float* confs, int k_prop, int n_acc) {
+    if (!confs || k_prop <= 0) return;
+    for (int b = 0; b < kBins; ++b) {
+      hits_[static_cast<size_t>(b)] *= kDecay;
+      totals_[static_cast<size_t>(b)] *= kDecay;
+    }
+    for (int i = 0; i < k_prop; ++i) {
+      if (!std::isfinite(confs[i])) continue;
+      const int bin = std::clamp(static_cast<int>(confs[i] * kBins), 0, kBins - 1);
+      totals_[static_cast<size_t>(bin)] += 1.0f;
+      if (i < n_acc) hits_[static_cast<size_t>(bin)] += 1.0f;
+    }
+    total_obs_ += static_cast<uint64_t>(k_prop);
+    refit_pav();
+  }
+
+  int prune(int got, const float* dconf, float static_thresh, bool pav_enabled, float min_prob) const {
+    if (got <= 0 || !dconf) return got;
+    if (static_thresh > -1e8f) {
+      for (int i = 0; i < got; ++i) {
+        if (!std::isfinite(dconf[i]) || dconf[i] < static_thresh) return i;
+      }
+      return got;
+    }
+    if (!pav_enabled || total_obs_ < 64) return got;
+    float cum = 1.0f;
+    for (int i = 0; i < got; ++i) {
+      if (!std::isfinite(dconf[i])) return i;
+      const int bin = std::clamp(static_cast<int>(dconf[i] * kBins), 0, kBins - 1);
+      cum *= p_hat_[static_cast<size_t>(bin)];
+      if (i >= 1 && cum < min_prob) return i;
+    }
+    return got;
+  }
+
+  uint64_t observations() const { return total_obs_; }
+
+ private:
+  void refit_pav() {
+    struct Block {
+      float sum_h = 0.0f;
+      float sum_t = 0.0f;
+      int lo = 0;
+      int hi = 0;
+    };
+    Block st[kBins];
+    int sp = 0;
+    for (int b = 0; b < kBins; ++b) {
+      const float t = totals_[static_cast<size_t>(b)];
+      if (t <= 1e-6f) continue;
+      st[sp++] = Block{hits_[static_cast<size_t>(b)], t, b, b};
+      while (sp >= 2) {
+        const float p0 = st[sp - 2].sum_h / st[sp - 2].sum_t;
+        const float p1 = st[sp - 1].sum_h / st[sp - 1].sum_t;
+        if (p0 <= p1) break;
+        st[sp - 2].sum_h += st[sp - 1].sum_h;
+        st[sp - 2].sum_t += st[sp - 1].sum_t;
+        st[sp - 2].hi = st[sp - 1].hi;
+        --sp;
+      }
+    }
+    if (sp == 0) {
+      p_hat_.fill(0.5f);
+      return;
+    }
+    int cur = 0;
+    for (int b = 0; b < kBins; ++b) {
+      while (cur + 1 < sp && b > st[cur].hi) ++cur;
+      p_hat_[static_cast<size_t>(b)] =
+          std::clamp(st[cur].sum_h / std::max(1e-6f, st[cur].sum_t), 0.01f, 0.99f);
+    }
+  }
+
+  std::array<float, kBins> hits_{};
+  std::array<float, kBins> totals_{};
+  std::array<float, kBins> p_hat_{};
+  uint64_t total_obs_ = 0;
+};
+
+// Deep-SAM dynamic escalation (lossless 0-TV / bit-exact):
+int propose_deep_sam_b1(htr::SuffixDraftMatcher* sam, int k_base, int room,
+                        int streak, std::vector<int32_t>& out_draft) {
+  if (!sam || room < 2) return 0;
+  const int max_k = std::min(47, room);
+  int mlen = 0;
+  const int min_match = (streak >= 1) ? 4 : 6;
+  const int n_sam = sam->propose(max_k, min_match, out_draft, &mlen);
+  if (n_sam < 2) return 0;
+
+  if (n_sam <= k_base) {
+    out_draft.resize(static_cast<size_t>(n_sam));
+    return n_sam;
+  }
+
+  int k_want = std::max(k_base, 2);
+  if (streak >= 2 && n_sam >= 47)                      k_want = 47;
+  else if ((streak >= 1 || mlen >= 10) && n_sam >= 31) k_want = 31;
+  else if ((streak >= 1 || mlen >= 8) && n_sam >= 23)  k_want = 23;
+  else if ((streak >= 1 || mlen >= 7) && n_sam >= 15)  k_want = 15;
+  else if (mlen >= 6 && n_sam >= 11)                   k_want = 11;
+
+  const int cap = std::min({k_want, n_sam, max_k});
+  int k_snap = std::min(n_sam, std::max(k_base, 2));
+  for (int rung : {47, 31, 23, 15, 11}) {
+    if (rung <= cap && rung > k_snap) {
+      k_snap = rung;
+      break;
+    }
+  }
+  k_snap = std::min(k_snap, max_k);
+  out_draft.resize(static_cast<size_t>(k_snap));
+  return k_snap;
+}
+
+inline void update_deep_sam_state(bool used_sam, int k_eff, int n_acc, int& streak, int& cooldown) {
+  if (used_sam) {
+    if (n_acc >= 5 || (n_acc == k_eff && k_eff >= 4)) {
+      streak = std::min(streak + 1, 4);
+    } else if (n_acc >= 2) {
+      streak = 0;
+    } else {
+      streak = 0;
+      cooldown = (k_eff >= 11) ? 3 : 2;
+    }
+  } else {
+    streak = 0;
+    if (cooldown > 0) --cooldown;
+  }
+}
+
+std::atomic<float> g_dspark_conf_thresh{-1e9f};  // disabled by default; PAV handles pruning
+std::atomic<bool> g_pav_enabled{true};
+std::atomic<float> g_pav_min_prob{0.22f};
+std::atomic<int> g_dspark_max_batch{4};           // B=4, K=3 -> T=16 sweet spot!
+std::atomic<int> g_admit_coalesce_ms{5};
+std::atomic<int> g_admit_coalesce_max_ms{30};
+
+int read_env_int(const char* name, int def_val, int lo, int hi) {
+  if (const char* ev = std::getenv(name); ev && *ev) {
+    char* end = nullptr;
+    const long v = std::strtol(ev, &end, 10);
+    if (end != ev) {
+      return static_cast<int>(std::clamp<long>(v, lo, hi));
+    }
+  }
+  return def_val;
+}
+
+float read_env_float(const char* name, float def_val) {
+  if (const char* ev = std::getenv(name); ev && *ev) {
+    char* end = nullptr;
+    const float v = std::strtof(ev, &end);
+    if (end != ev && std::isfinite(v)) return v;
+  }
+  return def_val;
+}
+
+inline bool dice_enabled() {
+  static const bool on = []() {
+    const char* e = std::getenv("DSV41_NO_DICE");
+    return !(e && *e && std::atoi(e) != 0);
+  }();
+  return on;
+}
+
+inline uint64_t fresh_random_seed() {
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t s = seq.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t t = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  std::random_device rd;
+  const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+  uint64_t x = r ^ t ^ (s * 0x9E3779B97F4A7C15ULL);
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ULL;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBULL;
+  x ^= x >> 31;
+  return x;
+}
+
+}  // namespace
+
+Dsv41Scheduler::Dsv41Scheduler(Dsv41Engine& engine, const Dsv41Tokenizer& tok, int max_seqs)
+    : eng_(engine),
+      tok_(tok),
+      max_seqs_(std::clamp(max_seqs, 1, std::min(48, std::max(1, engine.max_seqs())))) {
+  if (const char* ev = std::getenv("DSV41_DEEP_SAM")) {
+    deep_sam_enabled_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
+  }
+  g_dspark_conf_thresh.store(read_env_float("DSV41_DSPARK_CONF_THRESH", -1e9f),
+                             std::memory_order_relaxed);
+  g_pav_enabled.store(read_env_int("DSV41_PAV_PRUNE", 1, 0, 1) != 0, std::memory_order_relaxed);
+  g_pav_min_prob.store(read_env_float("DSV41_PAV_MIN_PROB", 0.22f), std::memory_order_relaxed);
+  g_dspark_max_batch.store(read_env_int("DSV41_DSPARK_MAX_BATCH", 4, 0, 48),
+                           std::memory_order_relaxed);
+  const int coalesce_ms = read_env_int("DSV41_ADMIT_COALESCE_MS", 5, 0, 1000);
+  g_admit_coalesce_ms.store(coalesce_ms, std::memory_order_relaxed);
+  g_admit_coalesce_max_ms.store(
+      read_env_int("DSV41_ADMIT_COALESCE_MAX_MS", std::max(30, coalesce_ms), 0, 1000),
+      std::memory_order_relaxed);
+  prefill_chunk_t_.store(read_env_int("DSV41_PREFILL_CHUNK_T", 512, 64, 4096),
+                         std::memory_order_relaxed);
+}
+
+Dsv41Scheduler::~Dsv41Scheduler() { stop(); }
+
+void Dsv41Scheduler::start() {
+  if (running_.exchange(true)) return;
+  worker_ = std::thread(&Dsv41Scheduler::worker_loop, this);
+}
+
+void Dsv41Scheduler::stop() {
+  if (!running_.exchange(false)) return;
+  q_cv_.notify_all();
+  if (worker_.joinable()) worker_.join();
+}
+
+int Dsv41Scheduler::effective_k_for_batch(int B) const {
+  const int ov = dspark_k_override_.load(std::memory_order_relaxed);
+  const int cfg_k = (ov >= 0) ? ov : eng_.options().dspark_k;
+  const int max_batch = g_dspark_max_batch.load(std::memory_order_relaxed);
+  if (cfg_k <= 0 || !eng_.dspark_ready() || B > max_batch) return 0;
+  if (B <= 1) return std::min(cfg_k, 5);
+  if (B <= 4) return std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary!
+  if (B <= 8) return std::min(cfg_k, 2);
+  return std::min(cfg_k, 1);
+}
+
+HealthSnapshot Dsv41Scheduler::health() const {
+  auto& sm = htr::ServeMetrics::get();
+  HealthSnapshot h;
+  h.active = sm.active.load(std::memory_order_relaxed);
+  h.queued = sm.queued.load(std::memory_order_relaxed);
+  h.max_seqs = max_seqs_;
+  h.max_seq_len = eng_.max_seq_len();
+  h.dspark_k = effective_k_for_batch(1);
+  h.dspark_ready = eng_.dspark_ready();
+  h.graph_enabled = eng_.graph_enabled();
+  h.engram_ready = eng_.engram_ready();
+  return h;
+}
+
+GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const TokenEmitFn& emit) {
+  struct AsyncEmitState {
+    std::vector<int32_t> pending;
+    std::atomic<bool> aborted{false};
+  };
+
+  auto job = std::make_shared<Job>();
+  auto emit_state = std::make_shared<AsyncEmitState>();
+  emit_state->pending.reserve(64);
+  job->req = req;
+  job->emit = [job_raw = job.get(), emit_state](int32_t tok) -> bool {
+    if (emit_state->aborted.load(std::memory_order_acquire)) return false;
+    if (job_raw->req.cancelled && job_raw->req.cancelled->load(std::memory_order_acquire)) {
+      emit_state->aborted.store(true, std::memory_order_release);
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lk(job_raw->mu);
+      emit_state->pending.push_back(tok);
+    }
+    job_raw->cv.notify_one();
+    return true;
+  };
+  job->stats.prompt_tokens = static_cast<int>(req.prompt_ids.size());
+  job->sp.temperature = req.temperature;
+  job->sp.top_p = req.top_p;
+  job->sp.top_k = req.top_k;
+  job->sp.seed = req.seed;
+
+  // Wave 5.5 P1: Fix seed==0 collision via explicit has_seed bool!
+  const uint64_t eff_seed = req.has_seed ? req.seed : fresh_random_seed();
+  job->rng = htr::SamplerRng(eff_seed);
+  job->dice_lo = static_cast<uint32_t>(eff_seed & 0xFFFFFFFFULL);
+  job->dice_hi = static_cast<uint32_t>(eff_seed >> 32);
+  job->branch_id = next_branch_id_.fetch_add(1u, std::memory_order_relaxed);
+
+  // Copy extended Wave 5.5 sampling fields when present in SamplerParams.
+  if constexpr (HasSamplerPenalties<htr::SamplingParams>) {
+    job->sp.min_p = req.min_p;
+    job->sp.repetition_penalty = req.repetition_penalty;
+    job->sp.frequency_penalty = req.frequency_penalty;
+    job->sp.presence_penalty = req.presence_penalty;
+    job->sp.disable_tool_calls = (req.tool_choice == 1);  // None => mask <|DSML|> (128825)
+    job->sp.logit_bias = req.logit_bias;
+  }
+  job->has_penalties = (std::fabs(req.repetition_penalty - 1.0f) > 1e-6f) ||
+                       (std::fabs(req.frequency_penalty) > 1e-6f) ||
+                       (std::fabs(req.presence_penalty) > 1e-6f) ||
+                       !req.logit_bias.empty() || (req.tool_choice == 1) ||
+                       (req.min_tokens > 0) || req.ignore_eos;
+
+  // Tool choice prefix forcing (2=Required, 3=Named)
+  if (req.tool_choice == 2) {
+    job->forced_tool_prefix_ids = {
+        DsmlTagDispatchFSM::kTokLt,
+        DsmlTagDispatchFSM::kTokDsml,
+        DsmlTagDispatchFSM::kTokCalls,
+        DsmlTagDispatchFSM::kTokGtNl,
+        DsmlTagDispatchFSM::kTokLt,
+        DsmlTagDispatchFSM::kTokDsml,
+        DsmlTagDispatchFSM::kTokInvoke,
+        DsmlTagDispatchFSM::kTokName,
+        DsmlTagDispatchFSM::kTokEqQuote,
+    };
+    job->need_tool_prefix_force = true;
+  } else if (req.tool_choice == 3 && !req.forced_tool_name.empty()) {
+    job->forced_tool_prefix_ids = {
+        DsmlTagDispatchFSM::kTokLt,
+        DsmlTagDispatchFSM::kTokDsml,
+        DsmlTagDispatchFSM::kTokCalls,
+        DsmlTagDispatchFSM::kTokGtNl,
+        DsmlTagDispatchFSM::kTokLt,
+        DsmlTagDispatchFSM::kTokDsml,
+        DsmlTagDispatchFSM::kTokInvoke,
+        DsmlTagDispatchFSM::kTokName,
+        DsmlTagDispatchFSM::kTokEqQuote,
+    };
+    auto name_ids = tok_.encode(req.forced_tool_name, false);
+    job->forced_tool_prefix_ids.insert(job->forced_tool_prefix_ids.end(),
+                                       name_ids.begin(), name_ids.end());
+    job->forced_tool_prefix_ids.push_back(DsmlTagDispatchFSM::kTokQuoteGtNl);
+    job->need_tool_prefix_force = true;
+  }
+  if (req.tool_choice != 1) {
+    job->dsml_fsm = std::make_unique<DsmlTagDispatchFSM>();
+  }
+
+  for (const auto& s : req.stop_strings) {
+    if (s.size() > job->max_stop_len) job->max_stop_len = s.size();
+  }
+
+  {
+    auto& sm = htr::ServeMetrics::get();
+    sm.requests_total.fetch_add(1, std::memory_order_relaxed);
+    sm.queued.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(q_mu_);
+    pending_.push(job);
+  }
+  q_cv_.notify_one();
+
+  std::vector<int32_t> local_toks;
+  local_toks.reserve(64);
+  while (true) {
+    bool done_now = false;
+    {
+      std::unique_lock<std::mutex> lk(job->mu);
+      job->cv.wait(lk, [&]() { return !emit_state->pending.empty() || job->done; });
+      local_toks.clear();
+      local_toks.swap(emit_state->pending);
+      done_now = job->done;
+    }
+    if (!emit_state->aborted.load(std::memory_order_relaxed)) {
+      for (int32_t tok : local_toks) {
+        if (!emit(tok)) {
+          emit_state->aborted.store(true, std::memory_order_release);
+          break;
+        }
+      }
+    }
+    if (done_now) break;
+  }
+  return job->stats;
+}
+
+bool Dsv41Scheduler::is_cancelled(const std::shared_ptr<Job>& job) const {
+  return job->req.cancelled && job->req.cancelled->load(std::memory_order_acquire);
+}
+
+void Dsv41Scheduler::finish_job(const std::shared_ptr<Job>& job, const char* reason) {
+  if (std::string(reason) != "stop" && std::string(reason) != "abort") {
+    flush_holdback(job);
+  }
+  auto t_end = std::chrono::steady_clock::now();
+  if (job->t_decode_start.time_since_epoch().count() != 0) {
+    job->stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - job->t_decode_start).count();
+  }
+  job->stats.reasoning_tokens = job->think_used;
+  job->stats.finish_reason = reason;
+  {
+    auto& sm = htr::ServeMetrics::get();
+    sm.active.fetch_sub(1, std::memory_order_relaxed);
+    const std::string r(reason);
+    if (r == "stop") {
+      sm.requests_finished_stop.fetch_add(1, std::memory_order_relaxed);
+    } else if (r == "length") {
+      sm.requests_finished_length.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      sm.requests_finished_abort.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(job->mu);
+    job->done = true;
+  }
+  job->cv.notify_one();
+}
+
+bool Dsv41Scheduler::is_stop_id(const std::shared_ptr<Job>& job, int32_t tok) const {
+  if (job->req.ignore_eos) return false;
+  if (job->stats.completion_tokens < job->req.min_tokens) return false;
+  if (tok == Config::EOS_TOKEN_ID || tok_.is_stop_token(tok)) return true;
+  for (int32_t s : job->req.stop_token_ids) {
+    if (tok == s) return true;
+  }
+  return false;
+}
+
+void Dsv41Scheduler::flush_holdback(const std::shared_ptr<Job>& job) {
+  if (job->holdback_toks.empty()) return;
+  for (int32_t ht : job->holdback_toks) {
+    if (!job->emit(ht)) break;
+    ++job->stats.completion_tokens;
+  }
+  job->holdback_toks.clear();
+  job->holdback_text.clear();
+}
+
+void Dsv41Scheduler::note_penalty_token(const std::shared_ptr<Job>& job, int32_t tok) {
+  if (!job->has_penalties) return;
+  for (auto& kv : job->penalty_counts) {
+    if (kv.first == tok) {
+      ++kv.second;
+      return;
+    }
+  }
+  job->penalty_counts.emplace_back(tok, 1);
+}
+
+void Dsv41Scheduler::apply_job_logit_modifiers(const std::shared_ptr<Job>& job, float* logits, int V) const {
+  if (!logits || V <= 0) return;
+  // Tool choice = None: hard mask <|DSML|> token 128825
+  if (job->req.tool_choice == 1 && DsmlTagDispatchFSM::kTokDsml < V) {
+    logits[DsmlTagDispatchFSM::kTokDsml] = -std::numeric_limits<float>::infinity();
+  }
+  // Suppress parallel tool calls once 1 invoke has already closed
+  if (!job->req.parallel_tool_calls && job->dsml_invoke_count >= 1 &&
+      DsmlTagDispatchFSM::kTokInvoke < V) {
+    logits[DsmlTagDispatchFSM::kTokInvoke] = -std::numeric_limits<float>::infinity();
+  }
+  // Honor min_tokens / ignore_eos by masking EOS/stop tokens
+  if (job->req.ignore_eos || job->stats.completion_tokens < job->req.min_tokens) {
+    if (Config::EOS_TOKEN_ID < V) {
+      logits[Config::EOS_TOKEN_ID] = -std::numeric_limits<float>::infinity();
+    }
+    for (int32_t s : job->req.stop_token_ids) {
+      if (s >= 0 && s < V) logits[s] = -std::numeric_limits<float>::infinity();
+    }
+  }
+  // Logit bias
+  for (const auto& lb : job->req.logit_bias) {
+    if (lb.first >= 0 && lb.first < V) logits[lb.first] += lb.second;
+  }
+  // Repetition / frequency / presence penalties
+  const float rep = job->req.repetition_penalty;
+  const float freq = job->req.frequency_penalty;
+  const float pres = job->req.presence_penalty;
+  const bool do_rep = std::fabs(rep - 1.0f) > 1e-6f;
+  const bool do_freq = std::fabs(freq) > 1e-6f;
+  const bool do_pres = std::fabs(pres) > 1e-6f;
+  if (do_rep || do_freq || do_pres) {
+    for (const auto& kv : job->penalty_counts) {
+      if (kv.first < 0 || kv.first >= V) continue;
+      float& z = logits[kv.first];
+      if (do_rep) z = (z > 0.0f) ? (z / rep) : (z * rep);
+      if (do_freq) z -= freq * static_cast<float>(kv.second);
+      if (do_pres) z -= pres;
+    }
+  }
+}
+
+bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
+  if (is_cancelled(job)) {
+    finish_job(job, "abort");
+    return false;
+  }
+  if (is_stop_id(job, tok)) {
+    flush_holdback(job);
+    finish_job(job, "stop");
+    return false;
+  }
+
+  // Wave 5.5 P1: Suppress stop_strings BEFORE emitting so matched stop suffix never leaks!
+  if (job->max_stop_len > 0) {
+    const std::string piece = tok_.decode_token_bytes(tok, false);
+    const std::string combined = job->holdback_text + piece;
+    for (const auto& s : job->req.stop_strings) {
+      if (!s.empty() && (job->tail_text + combined).find(s) != std::string::npos) {
+        job->holdback_toks.clear();
+        job->holdback_text.clear();
+        finish_job(job, "stop");
+        return false;
+      }
+    }
+    job->holdback_text = combined;
+    job->holdback_toks.push_back(tok);
+    // Emit only tokens that cannot be part of a future stop_string prefix match.
+    if (job->holdback_text.size() >= job->max_stop_len) {
+      for (int32_t ht : job->holdback_toks) {
+        if (!job->emit(ht)) {
+          finish_job(job, "abort");
+          return false;
+        }
+        ++job->stats.completion_tokens;
+        note_penalty_token(job, ht);
+        maybe_note_dspark_tok(eng_, job->slot, ht);
+      }
+      job->tail_text += job->holdback_text;
+      const size_t keep = job->max_stop_len * 2 + 16;
+      if (job->tail_text.size() > keep) {
+        job->tail_text.erase(0, job->tail_text.size() - keep);
+      }
+      job->holdback_text.clear();
+      job->holdback_toks.clear();
+    }
+  } else {
+    if (!job->emit(tok)) {
+      finish_job(job, "abort");
+      return false;
+    }
+    ++job->stats.completion_tokens;
+    note_penalty_token(job, tok);
+    maybe_note_dspark_tok(eng_, job->slot, tok);
+  }
+
+  if (job->in_think) {
+    if (tok == tok_.think_end_id()) {
+      job->in_think = false;
+    } else {
+      ++job->think_used;
+      job->stats.reasoning_tokens = job->think_used;
+    }
+  }
+  if (tok == DsmlTagDispatchFSM::kTokInvoke) {
+    ++job->dsml_invoke_count;
+  }
+  if (job->dsml_fsm) {
+    job->dsml_fsm->observe(tok);
+  }
+
+  {
+    auto& sm = htr::ServeMetrics::get();
+    const auto now = std::chrono::steady_clock::now();
+    sm.output_tokens.fetch_add(1, std::memory_order_relaxed);
+    if (job->t_last_emit.time_since_epoch().count() != 0) {
+      sm.decode_ns.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(now - job->t_last_emit).count()),
+          std::memory_order_relaxed);
+    }
+    job->t_last_emit = now;
+  }
+
+  if (job->stats.completion_tokens >= job->req.max_tokens) {
+    finish_job(job, "length");
+    return false;
+  }
+  return true;
+}
+
+int32_t Dsv41Scheduler::sample_one(const std::shared_ptr<Job>& job, float* logits, int V,
+                                   htr::SparseProbs& probs, htr::SamplerScratch& scratch,
+                                   uint32_t dice_pos) const {
+  if (job->has_penalties || !job->req.parallel_tool_calls) {
+    apply_job_logit_modifiers(job, logits, V);
+  }
+  if (!job->is_prob()) return argmax_f32(logits, V);
+  (void)htr::compute_filtered_probs_sparse(logits, V, job->sp, probs, scratch);
+  if (dice_enabled()) {
+    return htr::sample_gumbel_max_sparse(probs, job->dice_lo, job->dice_hi, dice_pos, job->branch_id);
+  }
+  return htr::sample_from_sparse_probs(probs, job->rng);
+}
+
+bool Dsv41Scheduler::maybe_force_close_think(const std::shared_ptr<Job>& job,
+                                             std::vector<float>& logits_buf,
+                                             htr::SparseProbs& probs,
+                                             htr::SamplerScratch& scratch) {
+  if (!job->in_think || job->think_limit <= 0 || job->think_used < job->think_limit ||
+      job->forced_close_ids.empty()) {
+    return true;
+  }
+  const int f_len = static_cast<int>(job->forced_close_ids.size());
+  const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
+  const int rem_ctx = eng_.max_seq_len() - job->cur_pos;
+  // Wave 5.5 P0 fix: check capacity BEFORE clearing job->in_think = false!
+  if (rem_tok <= f_len || rem_ctx <= f_len + 1) return true;
+  job->in_think = false;
+
+  constexpr int V = Config::VOCAB_SIZE;
+  std::vector<int32_t> forced_seq;
+  forced_seq.reserve(static_cast<size_t>(f_len + 1));
+  forced_seq.push_back(job->next_tok);
+  forced_seq.insert(forced_seq.end(), job->forced_close_ids.begin(), job->forced_close_ids.end());
+
+  const int k1 = static_cast<int>(forced_seq.size());
+  logits_buf.resize(static_cast<size_t>(k1) * V);
+  eng_.verify_slot(job->slot, forced_seq.data(), k1, logits_buf.data());
+
+  int32_t post_tok = sample_one(job, logits_buf.data() + static_cast<size_t>(k1 - 1) * V,
+                                V, probs, scratch, static_cast<uint32_t>(job->cur_pos + k1));
+
+  for (int32_t ft : job->forced_close_ids) {
+    if (!emit_token(job, ft)) return false;
+  }
+  if (!emit_token(job, post_tok)) return false;
+
+  job->cur_pos += k1;
+  job->next_tok = post_tok;
+  if (job->sam) {
+    for (int32_t ft : job->forced_close_ids) job->sam->push(ft);
+    job->sam->push(post_tok);
+  }
+  return true;
+}
+
+bool Dsv41Scheduler::maybe_force_tool_prefix(const std::shared_ptr<Job>& job,
+                                             std::vector<float>& logits_buf,
+                                             htr::SparseProbs& probs,
+                                             htr::SamplerScratch& scratch) {
+  if (!job->need_tool_prefix_force || job->in_think || job->forced_tool_prefix_ids.empty()) {
+    return true;
+  }
+  const int f_len = static_cast<int>(job->forced_tool_prefix_ids.size());
+  const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
+  const int rem_ctx = eng_.max_seq_len() - job->cur_pos;
+  if (rem_tok <= f_len || rem_ctx <= f_len + 1 || f_len + 1 > 48) {
+    job->need_tool_prefix_force = false;
+    return true;
+  }
+  job->need_tool_prefix_force = false;
+
+  constexpr int V = Config::VOCAB_SIZE;
+  std::vector<int32_t> forced_seq;
+  forced_seq.reserve(static_cast<size_t>(f_len + 1));
+  forced_seq.push_back(job->next_tok);
+  forced_seq.insert(forced_seq.end(),
+                    job->forced_tool_prefix_ids.begin(),
+                    job->forced_tool_prefix_ids.end());
+
+  const int k1 = static_cast<int>(forced_seq.size());
+  logits_buf.resize(static_cast<size_t>(k1) * V);
+  eng_.verify_slot(job->slot, forced_seq.data(), k1, logits_buf.data());
+
+  int32_t post_tok = sample_one(job, logits_buf.data() + static_cast<size_t>(k1 - 1) * V,
+                                V, probs, scratch, static_cast<uint32_t>(job->cur_pos + k1));
+  for (int32_t ft : job->forced_tool_prefix_ids) {
+    if (!emit_token(job, ft)) return false;
+  }
+  if (!emit_token(job, post_tok)) return false;
+  job->cur_pos += k1;
+  job->next_tok = post_tok;
+  if (job->sam) {
+    for (int32_t ft : job->forced_tool_prefix_ids) job->sam->push(ft);
+    job->sam->push(post_tok);
+  }
+  return true;
+}
+
+bool Dsv41Scheduler::run_spec_verify(const std::shared_ptr<Job>& job,
+                                     const std::vector<int32_t>& drafts,
+                                     const std::vector<float>& dconf,
+                                     bool used_sam,
+                                     bool used_dsml,
+                                     std::vector<float>& logits_k1,
+                                     htr::SparseProbs& probs,
+                                     htr::SamplerScratch& scratch) {
+  constexpr int V = Config::VOCAB_SIZE;
+  const int K_eff = static_cast<int>(drafts.size());
+  const int K_plus_1 = K_eff + 1;
+
+  int32_t stack_vin[48];
+  std::vector<int32_t> heap_vin;
+  int32_t* vin = stack_vin;
+  if (K_plus_1 > 48) {
+    heap_vin.resize(static_cast<size_t>(K_plus_1));
+    vin = heap_vin.data();
+  }
+  vin[0] = job->next_tok;
+  for (int i = 0; i < K_eff; ++i) vin[i + 1] = drafts[static_cast<size_t>(i)];
+
+  logits_k1.resize(static_cast<size_t>(K_plus_1) * V);
+  eng_.verify_slot(job->slot, vin, K_plus_1, logits_k1.data());
+
+  int n_acc = 0;
+  bool mismatched = false;
+
+  for (int i = 0; i < K_eff; ++i) {
+    float* row = logits_k1.data() + static_cast<size_t>(i) * V;
+    if (job->has_penalties || !job->req.parallel_tool_calls) {
+      apply_job_logit_modifiers(job, row, V);
+    }
+    const int32_t d_tok = drafts[static_cast<size_t>(i)];
+
+    int32_t pred = 0;
+    bool accept = false;
+    if (!job->is_prob()) {
+      pred = argmax_f32(row, V);
+      accept = (pred == d_tok);
+    } else if (dice_enabled()) {
+      (void)htr::compute_filtered_probs_sparse(row, V, job->sp, probs, scratch);
+      pred = htr::sample_gumbel_max_sparse(
+          probs, job->dice_lo, job->dice_hi,
+          static_cast<uint32_t>(job->cur_pos + 1 + i), job->branch_id);
+      accept = (pred == d_tok);
+    } else {
+      (void)htr::compute_filtered_probs_sparse(row, V, job->sp, probs, scratch);
+      const float p_accept = probs.prob_of(d_tok);
+      if (job->rng.next_f32() < p_accept) {
+        accept = true;
+      } else {
+        pred = htr::sample_excluding_sparse_probs(probs, d_tok, job->rng);
+      }
+    }
+
+    if (accept) {
+      ++n_acc;
+      if (!emit_token(job, d_tok)) {
+        job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
+        job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
+        htr::ServeMetrics::get().note_draft(K_eff, n_acc);
+        return false;
+      }
+      if (job->sam) job->sam->push(d_tok);
+      if (job->in_think && job->think_limit > 0 && job->think_used >= job->think_limit) {
+        eng_.rollback_slot(job->slot, K_plus_1 - 1 - i);
+        maybe_seed_after_verify(eng_, job->slot, i + 1);
+        job->cur_pos += (i + 1);
+        job->next_tok = d_tok;
+        mismatched = true;
+        break;
+      }
+    } else {
+      eng_.rollback_slot(job->slot, K_plus_1 - 1 - i);
+      maybe_seed_after_verify(eng_, job->slot, i + 1);
+      mismatched = true;
+      if (!emit_token(job, pred)) {
+        job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
+        job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
+        htr::ServeMetrics::get().note_draft(K_eff, n_acc);
+        return false;
+      }
+      if (job->sam) job->sam->push(pred);
+      job->cur_pos += (i + 1);
+      job->next_tok = pred;
+      break;
+    }
+  }
+
+  if (!mismatched) {
+    float* bonus_row = logits_k1.data() + static_cast<size_t>(K_eff) * V;
+    const int32_t bonus = sample_one(job, bonus_row, V, probs, scratch,
+                                     static_cast<uint32_t>(job->cur_pos + 1 + K_eff));
+    maybe_seed_after_verify(eng_, job->slot, K_plus_1);
+    if (!emit_token(job, bonus)) {
+      job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
+      job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
+      htr::ServeMetrics::get().note_draft(K_eff, n_acc);
+      return false;
+    }
+    if (job->sam) job->sam->push(bonus);
+    job->cur_pos += K_plus_1;
+    job->next_tok = bonus;
+  }
+
+  (void)dconf;
+  (void)used_dsml;
+  job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
+  job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
+  htr::ServeMetrics::get().note_draft(K_eff, n_acc);
+  update_deep_sam_state(used_sam, K_eff, n_acc, job->sam_streak, job->sam_cooldown);
+  return true;
+}
+
+void Dsv41Scheduler::worker_loop() {
+  constexpr int V = Config::VOCAB_SIZE;
+  std::vector<int> free_slots;
+  free_slots.reserve(static_cast<size_t>(max_seqs_));
+  for (int i = max_seqs_ - 1; i >= 0; --i) free_slots.push_back(i);
+
+  std::vector<std::shared_ptr<Job>> active;
+  std::vector<std::shared_ptr<Job>> pf_jobs;
+  std::vector<std::shared_ptr<Job>> dec_jobs;
+  std::vector<std::shared_ptr<Job>> w_batch;
+  std::vector<std::shared_ptr<Job>> w_still_active;
+  active.reserve(static_cast<size_t>(max_seqs_));
+  pf_jobs.reserve(static_cast<size_t>(max_seqs_));
+  dec_jobs.reserve(static_cast<size_t>(max_seqs_));
+  w_batch.reserve(static_cast<size_t>(max_seqs_));
+  w_still_active.reserve(static_cast<size_t>(max_seqs_));
+
+  std::vector<float> w_logits;
+  std::vector<float> w_logits_batch;
+  std::vector<int> w_slots;
+  std::vector<int32_t> w_toks;
+  std::vector<int32_t> w_argmax_ids;
+  std::vector<std::shared_ptr<Job>> w_admit;
+  std::vector<int> w_admit_slots;
+  std::vector<const int32_t*> w_admit_toks;
+  std::vector<int> w_admit_lens;
+  w_slots.reserve(static_cast<size_t>(max_seqs_));
+  w_toks.reserve(static_cast<size_t>(max_seqs_));
+  w_argmax_ids.reserve(static_cast<size_t>(max_seqs_));
+  const char* no_gpu_argmax_env = std::getenv("DSV41_NO_GPU_BATCH_ARGMAX");
+  const bool gpu_batch_argmax_enabled = !(no_gpu_argmax_env && std::atoi(no_gpu_argmax_env) != 0);
+  w_admit.reserve(static_cast<size_t>(max_seqs_));
+  w_admit_slots.reserve(static_cast<size_t>(max_seqs_));
+  w_admit_toks.reserve(static_cast<size_t>(max_seqs_));
+  w_admit_lens.reserve(static_cast<size_t>(max_seqs_));
+
+  std::vector<int32_t> w_drafts;
+  std::vector<float> w_dconf;
+  w_drafts.reserve(48);
+  w_dconf.reserve(48);
+  htr::SparseProbs w_probs;
+  htr::SamplerScratch w_scratch;
+  AdaptiveSpecController spec_ctrl;
+
+  std::unordered_map<const Job*, std::vector<int32_t>> deferred_sam_gen;
+  deferred_sam_gen.reserve(static_cast<size_t>(max_seqs_));
+
+  auto ensure_sam = [&](const std::shared_ptr<Job>& job) {
+    if (job->sam || !deep_sam_enabled_.load(std::memory_order_relaxed)) return;
+    job->sam = std::make_unique<htr::SuffixDraftMatcher>();
+    job->sam->push_many(job->req.prompt_ids.data(), job->req.prompt_ids.size());
+    if (auto it = deferred_sam_gen.find(job.get()); it != deferred_sam_gen.end()) {
+      job->sam->push_many(it->second.data(), it->second.size());
+      deferred_sam_gen.erase(it);
+    }
+  };
+  auto record_sam_tok = [&](const std::shared_ptr<Job>& job, int32_t tok) {
+    if (job->sam) {
+      job->sam->push(tok);
+    } else if (deep_sam_enabled_.load(std::memory_order_relaxed)) {
+      deferred_sam_gen[job.get()].push_back(tok);
+    }
+  };
+  auto drop_deferred_sam = [&](const std::shared_ptr<Job>& job) {
+    deferred_sam_gen.erase(job.get());
+  };
+
+  auto finalize_admitted = [&](std::shared_ptr<Job>& job, int prompt_n,
+                               std::chrono::steady_clock::time_point t_pf1,
+                               float* logits_row, bool defer_sam) {
+    const bool start_in_think = job->req.enable_thinking &&
+                                !job->req.prompt_ids.empty() &&
+                                job->req.prompt_ids.back() == tok_.think_start_id();
+    const int cfg_budget = (job->req.think_budget != 0)
+                               ? job->req.think_budget
+                               : default_think_budget_.load(std::memory_order_relaxed);
+    job->in_think = start_in_think;
+    job->think_limit = compute_think_budget_limit(start_in_think, cfg_budget, job->req.max_tokens);
+    job->think_used = 0;
+    if (job->think_limit > 0 && tok_.think_end_id() >= 0) {
+      job->forced_close_ids = {tok_.think_end_id()};
+    }
+
+    job->phase = JobPhase::DECODE;
+    job->t_decode_start = t_pf1;
+    job->t_last_emit = t_pf1;
+    job->cur_pos = prompt_n;
+
+    const int32_t first_tok = sample_one(job, logits_row, V, w_probs, w_scratch,
+                                         static_cast<uint32_t>(job->cur_pos));
+    if (!emit_token(job, first_tok)) {
+      eng_.reset_slot(job->slot);
+      free_slots.push_back(job->slot);
+      return;
+    }
+    job->next_tok = first_tok;
+    job->has_next_tok = true;
+    if (!defer_sam && deep_sam_enabled_.load(std::memory_order_relaxed)) {
+      ensure_sam(job);
+    }
+    record_sam_tok(job, first_tok);
+    active.push_back(std::move(job));
+  };
+
+  while (true) {
+    // 1) Admit pending requests into free slots.
+    w_admit.clear();
+    {
+      std::unique_lock<std::mutex> lk(q_mu_);
+      if (active.empty()) {
+        q_cv_.wait(lk, [&]() { return !pending_.empty() || !running_.load(); });
+      }
+      if (!running_.load() && active.empty() && pending_.empty()) break;
+
+      while (!pending_.empty() && !free_slots.empty()) {
+        auto job = pending_.front();
+        pending_.pop();
+        auto min_it = std::min_element(free_slots.begin(), free_slots.end());
+        job->slot = *min_it;
+        free_slots.erase(min_it);
+        w_admit.push_back(std::move(job));
+      }
+      const int coalesce_ms = g_admit_coalesce_ms.load(std::memory_order_relaxed);
+      const int coalesce_max_ms = g_admit_coalesce_max_ms.load(std::memory_order_relaxed);
+      if (active.empty() && coalesce_ms > 0 && coalesce_max_ms > 0 && !w_admit.empty() &&
+          !free_slots.empty() && running_.load()) {
+        const auto t_start = std::chrono::steady_clock::now();
+        const auto max_deadline = t_start + std::chrono::milliseconds(coalesce_max_ms);
+        auto deadline = std::min(t_start + std::chrono::milliseconds(coalesce_ms), max_deadline);
+        while (!free_slots.empty() && running_.load()) {
+          const size_t q_before = pending_.size();
+          q_cv_.wait_until(lk, deadline, [&]() {
+            return pending_.size() > q_before || !running_.load();
+          });
+          if (!running_.load()) break;
+          bool admitted_any = false;
+          while (!pending_.empty() && !free_slots.empty()) {
+            auto job = pending_.front();
+            pending_.pop();
+            auto min_it = std::min_element(free_slots.begin(), free_slots.end());
+            job->slot = *min_it;
+            free_slots.erase(min_it);
+            w_admit.push_back(std::move(job));
+            admitted_any = true;
+          }
+          const auto now = std::chrono::steady_clock::now();
+          if (admitted_any && now < max_deadline) {
+            deadline = std::min(now + std::chrono::milliseconds(coalesce_ms), max_deadline);
+          } else if (now >= deadline) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (!w_admit.empty()) {
+      auto& sm = htr::ServeMetrics::get();
+      const int max_seq = eng_.max_seq_len();
+      const int chunk_t = prefill_chunk_t_.load(std::memory_order_relaxed);
+      w_admit_slots.clear();
+      w_admit_toks.clear();
+      w_admit_lens.clear();
+
+      bool has_active_decode = false;
+      for (const auto& j : active) {
+        if (j->phase == JobPhase::DECODE) { has_active_decode = true; break; }
+      }
+
+      size_t keep_n = 0;
+      for (size_t i = 0; i < w_admit.size(); ++i) {
+        auto& job = w_admit[i];
+        sm.queued.fetch_sub(1, std::memory_order_relaxed);
+        sm.active.fetch_add(1, std::memory_order_relaxed);
+
+        if (is_cancelled(job)) {
+          eng_.reset_slot(job->slot);
+          finish_job(job, "abort");
+          free_slots.push_back(job->slot);
+          continue;
+        }
+        const int prompt_n = static_cast<int>(job->req.prompt_ids.size());
+        if (prompt_n <= 0 || prompt_n >= max_seq || job->req.max_tokens <= 0) {
+          eng_.reset_slot(job->slot);
+          finish_job(job, (prompt_n >= max_seq) ? "context_length_exceeded" : "length");
+          free_slots.push_back(job->slot);
+          continue;
+        }
+
+        // YOCO-Split chunked prefill: enqueue as PREFILL instead of blocking active decode!
+        if constexpr (HasStepMixedYoco<Dsv41Engine>) {
+          if (has_active_decode && prompt_n > chunk_t) {
+            eng_.reset_slot(job->slot);
+            job->phase = JobPhase::PREFILL;
+            job->pf_pos = 0;
+            job->t_decode_start = std::chrono::steady_clock::now();
+            active.push_back(std::move(job));
+            continue;
+          }
+        }
+
+        w_admit_slots.push_back(job->slot);
+        w_admit_toks.push_back(job->req.prompt_ids.data());
+        w_admit_lens.push_back(prompt_n);
+        if (keep_n != i) {
+          w_admit[keep_n] = std::move(job);
+        }
+        ++keep_n;
+      }
+      w_admit.resize(keep_n);
+
+      const int n_admit = static_cast<int>(w_admit.size());
+      if (n_admit == 1) {
+        auto& job = w_admit[0];
+        const int prompt_n = w_admit_lens[0];
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        eng_.reset_slot(job->slot);
+        w_logits.resize(V);
+        eng_.prefill_slot(job->slot, job->req.prompt_ids.data(), prompt_n, w_logits.data());
+        const auto t_pf1 = std::chrono::steady_clock::now();
+
+        job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+        sm.input_tokens.fetch_add(static_cast<uint64_t>(prompt_n), std::memory_order_relaxed);
+        sm.prefill_computed.fetch_add(static_cast<uint64_t>(prompt_n), std::memory_order_relaxed);
+        sm.prefill_ns.fetch_add(
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t_pf1 - t_pf0).count()),
+            std::memory_order_relaxed);
+
+        finalize_admitted(job, prompt_n, t_pf1, w_logits.data(), !active.empty());
+      } else if (n_admit >= 2) {
+        uint64_t total_prompt_tokens = 0;
+        for (int len : w_admit_lens) total_prompt_tokens += static_cast<uint64_t>(len);
+        w_logits_batch.resize(static_cast<size_t>(n_admit) * V);
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        eng_.prefill_batch_slots(w_admit_slots.data(), w_admit_toks.data(), w_admit_lens.data(),
+                                 n_admit, w_logits_batch.data());
+        const auto t_pf1 = std::chrono::steady_clock::now();
+
+        const double batch_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+        const uint64_t batch_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_pf1 - t_pf0).count());
+        sm.input_tokens.fetch_add(total_prompt_tokens, std::memory_order_relaxed);
+        sm.prefill_computed.fetch_add(total_prompt_tokens, std::memory_order_relaxed);
+        sm.prefill_ns.fetch_add(batch_ns, std::memory_order_relaxed);
+
+        for (int i = 0; i < n_admit; ++i) {
+          auto& job = w_admit[static_cast<size_t>(i)];
+          job->stats.prefill_ms = batch_ms;
+          float* row = w_logits_batch.data() + static_cast<size_t>(i) * V;
+          finalize_admitted(job, w_admit_lens[static_cast<size_t>(i)], t_pf1, row, true);
+        }
+      }
+      w_admit.clear();
+    }
+
+    if (active.empty()) continue;
+
+    // 1b) Partition active jobs into PREFILL (chunked YOCO) vs DECODE.
+    pf_jobs.clear();
+    dec_jobs.clear();
+    for (auto& job : active) {
+      if (is_cancelled(job)) {
+        drop_deferred_sam(job);
+        eng_.reset_slot(job->slot);
+        free_slots.push_back(job->slot);
+        finish_job(job, "abort");
+        continue;
+      }
+      if (job->phase == JobPhase::PREFILL) pf_jobs.push_back(std::move(job));
+      else dec_jobs.push_back(std::move(job));
+    }
+    active.clear();
+
+    // Sarathi YOCO-Split piggyback step: L00..L19 runs [chunk_t | B_dec], L20..L39 runs B_dec (+ final ced_tail)!
+    if constexpr (HasStepMixedYoco<Dsv41Engine>) {
+      if (!pf_jobs.empty()) {
+        const int chunk_t = prefill_chunk_t_.load(std::memory_order_relaxed);
+        // Process 1 active chunked prefill job at a time (keeps CED stash at 5.0 MiB exact!).
+        auto& pf = pf_jobs[0];
+        const int prompt_n = static_cast<int>(pf->req.prompt_ids.size());
+        const int take_t = std::min(chunk_t, prompt_n - pf->pf_pos);
+        const int is_last = (pf->pf_pos + take_t >= prompt_n) ? 1 : 0;
+
+        const int n_dec = static_cast<int>(dec_jobs.size());
+        int pf_slot = pf->slot;
+        const int32_t* pf_tok_ptr = pf->req.prompt_ids.data() + pf->pf_pos;
+        int pf_pos0 = pf->pf_pos;
+        int pf_len = take_t;
+        w_slots.resize(static_cast<size_t>(n_dec));
+        w_toks.resize(static_cast<size_t>(n_dec));
+        for (int i = 0; i < n_dec; ++i) {
+          w_slots[static_cast<size_t>(i)] = dec_jobs[static_cast<size_t>(i)]->slot;
+          w_toks[static_cast<size_t>(i)] = dec_jobs[static_cast<size_t>(i)]->next_tok;
+        }
+        w_logits.resize(is_last ? static_cast<size_t>(V) : 0u);
+        w_logits_batch.resize(static_cast<size_t>(n_dec) * V);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        call_step_mixed_yoco(eng_, &pf_slot, &pf_tok_ptr, &pf_pos0, &pf_len, &is_last, 1,
+                             is_last ? w_logits.data() : nullptr,
+                             w_slots.data(), w_toks.data(), n_dec,
+                             (n_dec > 0) ? w_logits_batch.data() : nullptr);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        pf->stats.prefill_ms += step_ms;
+        pf->pf_pos += take_t;
+
+        auto& sm = htr::ServeMetrics::get();
+        sm.input_tokens.fetch_add(static_cast<uint64_t>(take_t), std::memory_order_relaxed);
+        sm.prefill_computed.fetch_add(static_cast<uint64_t>(take_t), std::memory_order_relaxed);
+        sm.prefill_ns.fetch_add(
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
+            std::memory_order_relaxed);
+
+        // Emit all piggybacked decode tokens immediately!
+        for (int i = 0; i < n_dec; ++i) {
+          auto& dj = dec_jobs[static_cast<size_t>(i)];
+          dj->cur_pos += 1;
+          const int32_t nt = sample_one(dj, w_logits_batch.data() + static_cast<size_t>(i) * V,
+                                        V, w_probs, w_scratch, static_cast<uint32_t>(dj->cur_pos));
+          if (emit_token(dj, nt)) {
+            dj->next_tok = nt;
+            record_sam_tok(dj, nt);
+            active.push_back(std::move(dj));
+          } else {
+            drop_deferred_sam(dj);
+            eng_.reset_slot(dj->slot);
+            free_slots.push_back(dj->slot);
+          }
+        }
+        if (is_last) {
+          finalize_admitted(pf, prompt_n, t1, w_logits.data(), !active.empty());
+        } else {
+          active.push_back(std::move(pf));
+        }
+        for (size_t i = 1; i < pf_jobs.size(); ++i) {
+          active.push_back(std::move(pf_jobs[i]));
+        }
+        continue;
+      }
+    }
+
+    active.swap(dec_jobs);
+    if (active.empty()) continue;
+
+    const int B = static_cast<int>(active.size());
+    const int k_tier = effective_k_for_batch(B);
+
+    // 2) Single-stream fast path (B == 1):
+    //    Tier-1 DsmlTagDispatchFSM (0.00 ms) -> Tier-2 Deep-SAM (T<=48) -> Tier-3 DSpark (K<=5).
+    if (B == 1) {
+      auto& job = active[0];
+      const int max_seq = eng_.max_seq_len();
+      if (job->cur_pos >= max_seq - 1) {
+        drop_deferred_sam(job);
+        eng_.reset_slot(job->slot);
+        free_slots.push_back(job->slot);
+        finish_job(job, "length");
+        active.clear();
+        continue;
+      }
+
+      if (deep_sam_enabled_.load(std::memory_order_relaxed)) ensure_sam(job);
+
+      if (!maybe_force_close_think(job, w_logits, w_probs, w_scratch) ||
+          !maybe_force_tool_prefix(job, w_logits, w_probs, w_scratch)) {
+        drop_deferred_sam(job);
+        eng_.reset_slot(job->slot);
+        free_slots.push_back(job->slot);
+        active.clear();
+        continue;
+      }
+
+      const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
+      const int rem_ctx = max_seq - job->cur_pos - 1;
+      const int room = std::min({47, rem_tok - 1, rem_ctx});
+
+      bool did_spec = false;
+      bool used_sam = false;
+      bool used_dsml = false;
+      w_drafts.clear();
+      w_dconf.clear();
+
+      // Tier-1: zero-cost |DSML| FSM structural drafter (TVD = 0.000000)
+      if (room >= 1 && job->dsml_fsm && !job->in_think) {
+        if constexpr (HasDsmlProposeZeroAlloc<DsmlTagDispatchFSM>) {
+          const int n_fsm = job->dsml_fsm->propose(std::min(room, 8), w_drafts);
+          if (n_fsm >= 1) {
+            used_dsml = true;
+            did_spec = true;
+          }
+        }
+      }
+      // Tier-2: Deep-SAM verbatim suffix matcher
+      if (!did_spec && room >= 2 && deep_sam_enabled_.load(std::memory_order_relaxed) &&
+          job->sam && job->sam_cooldown == 0) {
+        const int n_sam = propose_deep_sam_b1(job->sam.get(), k_tier, room, job->sam_streak, w_drafts);
+        if (n_sam >= 2) {
+          used_sam = true;
+          did_spec = true;
+        }
+      }
+      // Tier-3: DSpark-5 (FrSpec-16K Q4 GL2 Markov + zero-copy lm_head + Adaptive PAV)
+      if (!did_spec && k_tier > 0 && room >= 1 && eng_.dspark_ready()) {
+        const int k_req = std::min(k_tier, room);
+        w_drafts.resize(static_cast<size_t>(k_req));
+        w_dconf.resize(static_cast<size_t>(k_req));
+        const float conf_thresh = g_dspark_conf_thresh.load(std::memory_order_relaxed);
+        int got = (job->is_prob() && dice_enabled())
+            ? call_dspark_dice(eng_, job->slot, job->next_tok, k_req, job->sp,
+                               job->dice_lo, job->dice_hi,
+                               static_cast<uint32_t>(job->cur_pos + 1),
+                               w_probs, w_scratch, w_drafts.data(), w_dconf.data(), job->branch_id)
+            : eng_.dspark_draft_slot(job->slot, job->next_tok, k_req,
+                                     w_drafts.data(), w_dconf.data());
+        got = spec_ctrl.prune(got, w_dconf.data(), conf_thresh,
+                              g_pav_enabled.load(std::memory_order_relaxed),
+                              g_pav_min_prob.load(std::memory_order_relaxed));
+        if (got > 0) {
+          w_drafts.resize(static_cast<size_t>(got));
+          w_dconf.resize(static_cast<size_t>(got));
+          did_spec = true;
+        }
+      }
+
+      if (did_spec) {
+        const uint64_t acc_before = job->stats.draft_accepted;
+        const bool alive = run_spec_verify(job, w_drafts, w_dconf, used_sam, used_dsml,
+                                           w_logits, w_probs, w_scratch);
+        if (!used_sam && !used_dsml && !w_dconf.empty()) {
+          const int n_acc = static_cast<int>(job->stats.draft_accepted - acc_before);
+          spec_ctrl.record(w_dconf.data(), static_cast<int>(w_dconf.size()), n_acc);
+        }
+        if (!alive) {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+          active.clear();
+        }
+      } else {
+        int slot_arr[1] = {job->slot};
+        int32_t tok_arr[1] = {job->next_tok};
+        w_logits.resize(V);
+        eng_.decode_batch(slot_arr, tok_arr, 1, w_logits.data());
+        job->cur_pos += 1;
+        const int32_t nt = sample_one(job, w_logits.data(), V, w_probs, w_scratch,
+                                      static_cast<uint32_t>(job->cur_pos));
+        if (!emit_token(job, nt)) {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+          active.clear();
+        } else {
+          job->next_tok = nt;
+          record_sam_tok(job, nt);
+          update_deep_sam_state(false, 0, 0, job->sam_streak, job->sam_cooldown);
+        }
+      }
+      continue;
+    }
+
+    // 3) Multi-slot continuous batching (B >= 2):
+    //    When verify_batch is available and B <= max_batch (e.g. B=4, K=3 -> T=16 sweet spot!),
+    //    draft per slot then verify ALL B*(1+K) tokens in ONE batched forward pass!
+    if constexpr (HasVerifyBatch<Dsv41Engine>) {
+      if (k_tier > 0 && eng_.dspark_ready()) {
+        std::vector<std::vector<int32_t>> b_drafts(static_cast<size_t>(B));
+        std::vector<std::vector<float>> b_dconf(static_cast<size_t>(B));
+        std::vector<std::vector<int32_t>> b_vin(static_cast<size_t>(B));
+        std::vector<int> v_slots;
+        std::vector<const int32_t*> v_ptrs;
+        std::vector<int> v_lens;
+        v_slots.reserve(static_cast<size_t>(B));
+        v_ptrs.reserve(static_cast<size_t>(B));
+        v_lens.reserve(static_cast<size_t>(B));
+
+        const float conf_thresh = g_dspark_conf_thresh.load(std::memory_order_relaxed);
+        const bool pav_on = g_pav_enabled.load(std::memory_order_relaxed);
+        const float pav_min = g_pav_min_prob.load(std::memory_order_relaxed);
+        const int max_seq = eng_.max_seq_len();
+        int total_v = 0;
+
+        auto& still_active = w_still_active;
+        still_active.clear();
+        std::vector<std::shared_ptr<Job>> v_jobs;
+        v_jobs.reserve(static_cast<size_t>(B));
+
+        for (int bi = 0; bi < B; ++bi) {
+          auto& job = active[static_cast<size_t>(bi)];
+          if (job->cur_pos >= max_seq - 1) {
+            drop_deferred_sam(job);
+            eng_.reset_slot(job->slot);
+            free_slots.push_back(job->slot);
+            finish_job(job, "length");
+            continue;
+          }
+          if (!maybe_force_close_think(job, w_logits, w_probs, w_scratch) ||
+              !maybe_force_tool_prefix(job, w_logits, w_probs, w_scratch)) {
+            drop_deferred_sam(job);
+            eng_.reset_slot(job->slot);
+            free_slots.push_back(job->slot);
+            continue;
+          }
+          const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
+          const int rem_ctx = max_seq - job->cur_pos - 1;
+          const int k_req = std::min({k_tier, rem_tok - 1, rem_ctx});
+          int got = 0;
+          if (k_req >= 1) {
+            auto& d = b_drafts[static_cast<size_t>(bi)];
+            auto& c = b_dconf[static_cast<size_t>(bi)];
+            d.resize(static_cast<size_t>(k_req));
+            c.resize(static_cast<size_t>(k_req));
+            got = (job->is_prob() && dice_enabled())
+                ? call_dspark_dice(eng_, job->slot, job->next_tok, k_req, job->sp,
+                                   job->dice_lo, job->dice_hi,
+                                   static_cast<uint32_t>(job->cur_pos + 1),
+                                   w_probs, w_scratch, d.data(), c.data(), job->branch_id)
+                : eng_.dspark_draft_slot(job->slot, job->next_tok, k_req, d.data(), c.data());
+            got = spec_ctrl.prune(got, c.data(), conf_thresh, pav_on, pav_min);
+            d.resize(static_cast<size_t>(got));
+            c.resize(static_cast<size_t>(got));
+          }
+          auto& vin = b_vin[static_cast<size_t>(bi)];
+          vin.resize(static_cast<size_t>(got + 1));
+          vin[0] = job->next_tok;
+          for (int i = 0; i < got; ++i) vin[static_cast<size_t>(i + 1)] = b_drafts[static_cast<size_t>(bi)][static_cast<size_t>(i)];
+
+          v_slots.push_back(job->slot);
+          v_ptrs.push_back(vin.data());
+          v_lens.push_back(got + 1);
+          v_jobs.push_back(std::move(job));
+          total_v += (got + 1);
+        }
+
+        if (!v_jobs.empty()) {
+          w_logits_batch.resize(static_cast<size_t>(total_v) * V);
+          call_verify_batch(eng_, v_slots.data(), v_ptrs.data(), v_lens.data(),
+                            static_cast<int>(v_jobs.size()), w_logits_batch.data());
+
+          int row_off = 0;
+          for (size_t vi = 0; vi < v_jobs.size(); ++vi) {
+            auto& job = v_jobs[vi];
+            const int K_plus_1 = v_lens[vi];
+            const int K_eff = K_plus_1 - 1;
+            const int32_t* drafts = v_ptrs[vi] + 1;
+            bool alive = true;
+            int n_acc = 0;
+            bool mismatched = false;
+
+            for (int i = 0; i < K_eff; ++i) {
+              float* row = w_logits_batch.data() + static_cast<size_t>(row_off + i) * V;
+              if (job->has_penalties || !job->req.parallel_tool_calls) {
+                apply_job_logit_modifiers(job, row, V);
+              }
+              const int32_t d_tok = drafts[i];
+              int32_t pred = 0;
+              bool accept = false;
+              if (!job->is_prob()) {
+                pred = argmax_f32(row, V);
+                accept = (pred == d_tok);
+              } else if (dice_enabled()) {
+                (void)htr::compute_filtered_probs_sparse(row, V, job->sp, w_probs, w_scratch);
+                pred = htr::sample_gumbel_max_sparse(
+                    w_probs, job->dice_lo, job->dice_hi,
+                    static_cast<uint32_t>(job->cur_pos + 1 + i), job->branch_id);
+                accept = (pred == d_tok);
+              } else {
+                (void)htr::compute_filtered_probs_sparse(row, V, job->sp, w_probs, w_scratch);
+                if (job->rng.next_f32() < w_probs.prob_of(d_tok)) accept = true;
+                else pred = htr::sample_excluding_sparse_probs(w_probs, d_tok, job->rng);
+              }
+              if (accept) {
+                ++n_acc;
+                alive = emit_token(job, d_tok);
+                if (!alive) break;
+                record_sam_tok(job, d_tok);
+                if (job->in_think && job->think_limit > 0 && job->think_used >= job->think_limit) {
+                  eng_.rollback_slot(job->slot, K_plus_1 - 1 - i);
+                  maybe_seed_after_verify(eng_, job->slot, i + 1);
+                  job->cur_pos += (i + 1);
+                  job->next_tok = d_tok;
+                  mismatched = true;
+                  break;
+                }
+              } else {
+                eng_.rollback_slot(job->slot, K_plus_1 - 1 - i);
+                maybe_seed_after_verify(eng_, job->slot, i + 1);
+                mismatched = true;
+                alive = emit_token(job, pred);
+                if (alive) {
+                  record_sam_tok(job, pred);
+                  job->cur_pos += (i + 1);
+                  job->next_tok = pred;
+                }
+                break;
+              }
+            }
+            if (alive && !mismatched) {
+              float* bonus_row = w_logits_batch.data() + static_cast<size_t>(row_off + K_eff) * V;
+              const int32_t bonus = sample_one(job, bonus_row, V, w_probs, w_scratch,
+                                               static_cast<uint32_t>(job->cur_pos + K_plus_1));
+              maybe_seed_after_verify(eng_, job->slot, K_plus_1);
+              alive = emit_token(job, bonus);
+              if (alive) {
+                record_sam_tok(job, bonus);
+                job->cur_pos += K_plus_1;
+                job->next_tok = bonus;
+              }
+            }
+            job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
+            job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
+            htr::ServeMetrics::get().note_draft(K_eff, n_acc);
+            row_off += K_plus_1;
+
+            if (alive) still_active.push_back(std::move(job));
+            else {
+              drop_deferred_sam(job);
+              eng_.reset_slot(job->slot);
+              free_slots.push_back(job->slot);
+            }
+          }
+        }
+        active.swap(still_active);
+        still_active.clear();
+        continue;
+      }
+    }
+
+    // Fallback: sequential per-slot draft+verify (when verify_batch not yet linked in engine)
+    // or pure batched decode_batch / decode_batch_argmax.
+    if (k_tier > 0 && eng_.dspark_ready()) {
+      auto& still_active = w_still_active;
+      still_active.clear();
+      for (auto& job : active) {
+        const int max_seq = eng_.max_seq_len();
+        if (job->cur_pos >= max_seq - 1) {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+          finish_job(job, "length");
+          continue;
+        }
+        if (deep_sam_enabled_.load(std::memory_order_relaxed)) ensure_sam(job);
+        if (!maybe_force_close_think(job, w_logits, w_probs, w_scratch) ||
+            !maybe_force_tool_prefix(job, w_logits, w_probs, w_scratch)) {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+          continue;
+        }
+        const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
+        const int rem_ctx = max_seq - job->cur_pos - 1;
+        const int k_req = std::min({k_tier, rem_tok - 1, rem_ctx});
+        bool alive = true;
+        if (k_req >= 1) {
+          w_drafts.resize(static_cast<size_t>(k_req));
+          w_dconf.resize(static_cast<size_t>(k_req));
+          const float conf_thresh = g_dspark_conf_thresh.load(std::memory_order_relaxed);
+          int got = (job->is_prob() && dice_enabled())
+              ? call_dspark_dice(eng_, job->slot, job->next_tok, k_req, job->sp,
+                                 job->dice_lo, job->dice_hi,
+                                 static_cast<uint32_t>(job->cur_pos + 1),
+                                 w_probs, w_scratch, w_drafts.data(), w_dconf.data(), job->branch_id)
+              : eng_.dspark_draft_slot(job->slot, job->next_tok, k_req,
+                                       w_drafts.data(), w_dconf.data());
+          got = spec_ctrl.prune(got, w_dconf.data(), conf_thresh,
+                                g_pav_enabled.load(std::memory_order_relaxed),
+                                g_pav_min_prob.load(std::memory_order_relaxed));
+          if (got > 0) {
+            w_drafts.resize(static_cast<size_t>(got));
+            w_dconf.resize(static_cast<size_t>(got));
+            const uint64_t acc_before = job->stats.draft_accepted;
+            alive = run_spec_verify(job, w_drafts, w_dconf, false, false,
+                                    w_logits, w_probs, w_scratch);
+            spec_ctrl.record(w_dconf.data(), got,
+                             static_cast<int>(job->stats.draft_accepted - acc_before));
+          } else {
+            int s1 = job->slot;
+            int32_t t1 = job->next_tok;
+            w_logits.resize(V);
+            eng_.decode_batch(&s1, &t1, 1, w_logits.data());
+            job->cur_pos += 1;
+            const int32_t nt = sample_one(job, w_logits.data(), V, w_probs, w_scratch,
+                                          static_cast<uint32_t>(job->cur_pos));
+            alive = emit_token(job, nt);
+            if (alive) {
+              job->next_tok = nt;
+              if (job->sam) job->sam->push(nt);
+            }
+          }
+        } else {
+          int s1 = job->slot;
+          int32_t t1 = job->next_tok;
+          w_logits.resize(V);
+          eng_.decode_batch(&s1, &t1, 1, w_logits.data());
+          job->cur_pos += 1;
+          const int32_t nt = sample_one(job, w_logits.data(), V, w_probs, w_scratch,
+                                        static_cast<uint32_t>(job->cur_pos));
+          alive = emit_token(job, nt);
+          if (alive) {
+            job->next_tok = nt;
+            if (job->sam) job->sam->push(nt);
+          }
+        }
+        if (alive) still_active.push_back(std::move(job));
+        else {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+        }
+      }
+      active.swap(still_active);
+      still_active.clear();
+    } else {
+      auto& batch = w_batch;
+      batch.clear();
+      for (auto& job : active) {
+        if (job->cur_pos >= eng_.max_seq_len() - 1) {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+          finish_job(job, "length");
+          continue;
+        }
+        if (job->in_think && job->think_limit > 0 && job->think_used >= job->think_limit &&
+            !job->forced_close_ids.empty() && deep_sam_enabled_.load(std::memory_order_relaxed)) {
+          ensure_sam(job);
+        }
+        if (!maybe_force_close_think(job, w_logits, w_probs, w_scratch) ||
+            !maybe_force_tool_prefix(job, w_logits, w_probs, w_scratch)) {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+          continue;
+        }
+        batch.push_back(std::move(job));
+      }
+      if (batch.empty()) {
+        active.clear();
+        continue;
+      }
+
+      const int cur_b = static_cast<int>(batch.size());
+      w_slots.resize(static_cast<size_t>(cur_b));
+      w_toks.resize(static_cast<size_t>(cur_b));
+      bool all_greedy = true;
+      for (int i = 0; i < cur_b; ++i) {
+        const auto& job = batch[static_cast<size_t>(i)];
+        w_slots[static_cast<size_t>(i)] = job->slot;
+        w_toks[static_cast<size_t>(i)] = job->next_tok;
+        if (job->is_prob() || job->has_penalties || !job->req.parallel_tool_calls) {
+          all_greedy = false;
+        }
+      }
+      bool all_gpu_gumbel = eng_.has_batch_gumbel() && dice_enabled() && !all_greedy;
+      if (all_gpu_gumbel) {
+        for (int i = 0; i < cur_b; ++i) {
+          const auto& job = batch[static_cast<size_t>(i)];
+          if (job->has_penalties || !job->req.parallel_tool_calls ||
+              (job->is_prob() && !htr::can_direct_gumbel_logits(job->sp, V))) {
+            all_gpu_gumbel = false;
+            break;
+          }
+        }
+      }
+      const bool use_gpu_argmax = all_greedy && gpu_batch_argmax_enabled;
+      const bool use_gpu_gumbel = !use_gpu_argmax && all_gpu_gumbel && gpu_batch_argmax_enabled;
+      if (use_gpu_argmax) {
+        w_argmax_ids.resize(static_cast<size_t>(cur_b));
+        eng_.decode_batch_argmax(w_slots.data(), w_toks.data(), cur_b, w_argmax_ids.data());
+      } else if (use_gpu_gumbel) {
+        std::vector<HtrW11Kernels::GumbelArgmaxParams> gparams(static_cast<size_t>(cur_b));
+        for (int i = 0; i < cur_b; ++i) {
+          const auto& job = batch[static_cast<size_t>(i)];
+          gparams[static_cast<size_t>(i)] = {
+              job->is_prob() ? (1.0f / job->sp.temperature) : 0.0f,
+              job->dice_lo, job->dice_hi,
+              static_cast<uint32_t>(job->cur_pos + 1), job->branch_id, 0u, 0u, 0u};
+        }
+        w_argmax_ids.resize(static_cast<size_t>(cur_b));
+        eng_.decode_batch_gumbel(w_slots.data(), w_toks.data(), gparams.data(), cur_b, w_argmax_ids.data());
+      } else {
+        w_logits_batch.resize(static_cast<size_t>(cur_b) * V);
+        eng_.decode_batch(w_slots.data(), w_toks.data(), cur_b, w_logits_batch.data());
+      }
+
+      auto& still_active = w_still_active;
+      still_active.clear();
+      for (int i = 0; i < cur_b; ++i) {
+        auto& job = batch[static_cast<size_t>(i)];
+        job->cur_pos += 1;
+        const int32_t nt = (use_gpu_argmax || use_gpu_gumbel)
+            ? w_argmax_ids[static_cast<size_t>(i)]
+            : sample_one(job, w_logits_batch.data() + static_cast<size_t>(i) * V,
+                         V, w_probs, w_scratch, static_cast<uint32_t>(job->cur_pos));
+        if (emit_token(job, nt)) {
+          job->next_tok = nt;
+          record_sam_tok(job, nt);
+          still_active.push_back(std::move(job));
+        } else {
+          drop_deferred_sam(job);
+          eng_.reset_slot(job->slot);
+          free_slots.push_back(job->slot);
+        }
+      }
+      active.swap(still_active);
+      still_active.clear();
+    }
+  }
+}
+
+}  // namespace dsv41

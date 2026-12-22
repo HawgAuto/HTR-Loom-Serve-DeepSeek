@@ -1,0 +1,13 @@
+build/
+*.o
+*.d
+*.hsaco
+*.xdna
+*.co
+*.bundle
+*.log
+*.bak
+*.orig
+__pycache__/
+*.pyc
+.DS_Store

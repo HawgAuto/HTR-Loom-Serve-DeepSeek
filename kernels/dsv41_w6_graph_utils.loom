@@ -1,0 +1,66 @@
+// Pure-Loom Wave 6 graph utility kernel (gfx1151): kills B1/B2 ctx_->sync() + CPU cids fill.
+// Branchless safe clamp on tail lanes: jbase < comp_len guarantees >=1 valid lane; OOB lanes
+// rewrite col (comp_len-1) with its exact value (0 extra memory, 0 divergence, 0 v_div).
+amdgpu.target<gfx1151> @w6_gfx1151 {subgroup_size = 32}
+
+low.func.def target<amdgpu.rdna3_5.core>(@w6_gfx1151) @w_dsv41_fill_causal_cids_loom(
+    %tid: reg<amdgpu.vgpr>,
+    %bx: reg<amdgpu.sgpr>,
+    %by: reg<amdgpu.sgpr>,
+    %out_i32: reg<amdgpu.sgpr x2>,
+    %tail_t: reg<amdgpu.sgpr>,
+    %tail_start: reg<amdgpu.sgpr>,
+    %comp_len: reg<amdgpu.sgpr>,
+    %cr: reg<amdgpu.sgpr>) asm {
+  %in_t = s_cmp_lt_i32 %by, %tail_t
+  low.cond_br %in_t, ^body, ^exit : reg<amdgpu.scc>
+^body:
+  %c0 = s_mov_b32 0
+  %c1 = s_mov_b32 1
+  %c2 = s_mov_b32 2
+  %c8 = s_mov_b32 8
+  %jbase = s_lshl_b32 %bx, %c8
+  %jb_ok = s_cmp_lt_i32 %jbase, %comp_len
+  low.cond_br %jb_ok, ^do_store, ^exit : reg<amdgpu.scc>
+^do_store:
+  %jbase_v = v_mov_b32_copy %jbase
+  %jv_raw = v_add_u32 %jbase_v, %tid
+  %last_s = s_sub_u32 %comp_len, %c1
+  %last_v = v_mov_b32_copy %last_s
+  %jv = v_min_i32 %jv_raw, %last_v
+  %is_cr2 = s_cmp_eq_i32 %cr, %c2
+  %sh = s_cselect_b32 %c1, %c0, %is_cr2
+  %pos = s_add_u32 %tail_start, %by
+  %pdiv = s_lshr_b32 %pos, %sh
+  %clen_raw = s_add_u32 %pdiv, %c1
+  %clen = s_min_i32 %clen_raw, %comp_len
+  %clen_v = v_mov_b32_copy %clen
+  %valid = v_cmp_lt_i32 %jv, %clen_v
+  %cm1 = v_mov_b32 4294967295
+  %val = v_cndmask_b32 %cm1, %jv, %valid
+  %row_off = s_mul_i32 %by, %comp_len
+  %row_v = v_mov_b32_copy %row_off
+  %idx = v_add_u32 %row_v, %jv
+  %boff = v_lshlrev_b32_src0_inline %idx, 2
+  global_store_b32_saddr %boff, %val, %out_i32
+  low.br ^exit
+^exit:
+  return
+}
+
+kernel.def export("dsv41_fill_causal_cids_loom") @dsv41_fill_causal_cids_loom(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %w256 = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%w256, %one, %one) : index
+} launch(%out_i32: buffer, %tail_t: i32, %tail_start: i32, %comp_len: i32, %cr: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_dsv41_fill_causal_cids_loom(%tv, %bx32, %by32, %out_i32, %tail_t, %tail_start, %comp_len, %cr)
+      : (vector<1xi32>, i32, i32, buffer, i32, i32, i32, i32)
+  kernel.return
+}

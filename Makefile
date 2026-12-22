@@ -1,0 +1,161 @@
+# Bare-host native C++20 HTR-Loom-Serve-DeepSeek build
+# Targets AMD Strix Halo (gfx1151 RDNA 3.5 GPU + optional XDNA2 AIE2P NPU)
+# Runtime links only libhrx.so (from ROCm/hrx-system) + libc/libstdc++/libpthread/libm.
+
+HRX_ROOT    ?= ../hrx-system
+HRX_INC     := $(HRX_ROOT)/libhrx/include
+HRX_LIB     := $(HRX_ROOT)/bazel-bin/libhrx/src/libhrx
+LOOM_COMP   ?= $(shell command -v loom-compile 2>/dev/null || echo loom-compile)
+HIPCC       ?= $(shell command -v hipcc 2>/dev/null || echo hipcc)
+BUNDLER     ?= $(shell command -v clang-offload-bundler 2>/dev/null || ls /opt/rocm/lib/llvm/bin/clang-offload-bundler /opt/rocm/llvm/bin/clang-offload-bundler 2>/dev/null | head -n 1)
+PYTHON      ?= python3
+GPU_ARCH    ?= gfx1151
+XDNA_TARGET ?= amd.xdna.aie2p:amd.xdna.strix_halo.17f0_11
+AUDIT_ISA   ?= 1
+
+BUILD       := build
+CXX         := g++
+CXXFLAGS    := -O3 -std=c++20 -Wall -Wextra -march=native -I$(HRX_INC) -Isrc
+LDFLAGS     := -L$(HRX_LIB) -Wl,-rpath,$(HRX_LIB) -lhrx -lpthread -lm
+HIP_FLAGS   := --offload-arch=$(GPU_ARCH) -O3 -std=c++20 --genco -Isrc -Ikernels
+
+LOOM_SRCS := \
+	kernels/htr_w11_rht128.loom \
+	kernels/htr_w11_dense.loom \
+	kernels/htr_w11_moe.loom \
+	kernels/dsv41_prefill.loom \
+	kernels/dsv41_fullbox_sh.loom \
+	kernels/dsv41_idx_loom.loom \
+	kernels/b1_fusions_w6.loom \
+	kernels/b1_ring4_stream.loom \
+	kernels/dsv41_attn_b1.loom \
+	kernels/dsv41_attn_b2_ragged.loom \
+	kernels/dsv41_dspark_fast.loom \
+	kernels/dsv41_mqa_short_t1k.loom \
+	kernels/dsv41_w6_graph_utils.loom \
+	kernels/f2_w6.loom \
+	kernels/htr_w11_gumbel_argmax.loom \
+	kernels/plan_split_4tier.loom \
+	kernels/router_topk_packed.loom \
+	kernels/t64_soa.loom \
+	kernels/w13_c64_i8epi.loom
+
+LOOM_HSACOS := $(patsubst kernels/%.loom,$(BUILD)/%.hsaco,$(LOOM_SRCS))
+HIP_HSACOS  := $(BUILD)/dsv41_ops.hsaco $(BUILD)/dsv41_attn_opt.hsaco
+ALL_HSACOS  := $(LOOM_HSACOS) $(HIP_HSACOS)
+
+XDNA_SRCS   := \
+	kernels/xdna/i8_pf512_128_5120x5120.loom \
+	kernels/xdna/i8_pf512_128_5120x2304.loom
+XDNA_BINS   := $(patsubst kernels/xdna/%.loom,$(BUILD)/%.xdna,$(XDNA_SRCS))
+
+RT_OBJS := \
+	$(BUILD)/hrx_ctx.o \
+	$(BUILD)/safetensors.o \
+	$(BUILD)/engram.o \
+	$(BUILD)/htr_w11_kernels.o \
+	$(BUILD)/dsv41_ops_hrx.o \
+	$(BUILD)/sampler.o \
+	$(BUILD)/dsv41_weights.o \
+	$(BUILD)/dsv41_dspark.o \
+	$(BUILD)/dsv41_npu_shared.o \
+	$(BUILD)/dsv41_engine.o
+
+SRV_OBJS := \
+	$(BUILD)/dsv41_tokenizer.o \
+	$(BUILD)/prefix_cache.o \
+	$(BUILD)/dsv41_scheduler.o \
+	$(BUILD)/dsv41_http_server.o
+
+.PHONY: all hsaco loom-hsaco hip-hsaco xdna server tools tests clean
+
+all: hsaco server
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/%.o: src/%.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/%.hsaco: kernels/%.loom | $(BUILD)
+	$(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $< --output=$@
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
+
+$(BUILD)/dsv41_ops.hsaco: kernels/dsv41_kernels_ops.hip | $(BUILD)
+	$(HIPCC) $(HIP_FLAGS) -o $@.bundle $<
+	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$@.bundle -output=$@ -unbundle
+	rm -f $@.bundle
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
+
+$(BUILD)/dsv41_attn_opt.hsaco: kernels/dsv41_attn_opt.hip | $(BUILD)
+	$(HIPCC) $(HIP_FLAGS) -o $@.bundle $<
+	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$@.bundle -output=$@ -unbundle
+	rm -f $@.bundle
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
+
+$(BUILD)/%.xdna: kernels/xdna/%.loom | $(BUILD)
+	$(LOOM_COMP) --target=$(XDNA_TARGET) $< --output=$@
+
+loom-hsaco: $(LOOM_HSACOS)
+hip-hsaco: $(HIP_HSACOS)
+hsaco: $(ALL_HSACOS)
+xdna: $(XDNA_BINS)
+server: $(BUILD)/dsv41-loom-serve
+tools: $(BUILD)/convert_engram_fp8_to_lm4
+
+tests: \
+	$(BUILD)/test_hrx_ops_abi \
+	$(BUILD)/test_engram_lm4 \
+	$(BUILD)/test_htr_w11_fp64 \
+	$(BUILD)/test_htr_w11_perf \
+	$(BUILD)/test_dsv41_e2e_phase1 \
+	$(BUILD)/test_dsv41_batch_graph \
+	$(BUILD)/test_dsv41_server \
+	$(BUILD)/bench_prefill_depths
+
+$(BUILD)/dsv41-loom-serve: $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(SRV_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_hrx_ops_abi: tests/test_hrx_ops_abi.cpp $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_engram_lm4: tests/test_engram_lm4.cpp $(BUILD)/engram.o $(BUILD)/safetensors.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/engram.o $(BUILD)/safetensors.o -lpthread -lm -o $@
+
+$(BUILD)/test_htr_w11_fp64: tests/test_htr_w11_fp64.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_htr_w11_perf: tests/test_htr_w11_perf.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_e2e_phase1: tests/test_dsv41_e2e_phase1.cpp $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_batch_graph: tests/test_dsv41_batch_graph.cpp $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_server: tests/test_dsv41_server.cpp $(SRV_OBJS) $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(SRV_OBJS) $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/convert_engram_fp8_to_lm4: tools/convert_engram_fp8_to_lm4.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -lpthread -lm -o $@
+
+$(BUILD)/bench_prefill_depths: tests/bench_prefill_depths.cpp $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_prefill_ops: tests/test_dsv41_prefill_ops.cpp $(BUILD)/hrx_ctx.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_npu_shared: tests/test_dsv41_npu_shared.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_weights.o $(BUILD)/dsv41_npu_shared.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_weights.o $(BUILD)/dsv41_npu_shared.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_prefill_batch_repro: tests/test_prefill_batch_repro.cpp $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_decode_attn_win_base: tests/test_decode_attn_win_base.cpp $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o $(LDFLAGS) -o $@
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(wildcard $(BUILD)/*.d)
