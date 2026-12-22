@@ -104,13 +104,18 @@ class EngramReader {
   void set_strict_odirect(bool strict) { ple_strict_odirect_ = strict; }
   bool strict_odirect() const { return ple_strict_odirect_; }
   size_t lru_cap_rows(int li) const { return (li >= 0 && li < 2) ? static_cast<size_t>(lru_[li].cap) : 0; }
+  size_t lru_win_cap_rows(int li) const { return (li >= 0 && li < 2) ? static_cast<size_t>(lru_[li].win_cap) : 0; }
+  size_t lru_row_bytes(int li) const { return (li >= 0 && li < 2) ? lru_[li].row_bytes : 0; }
+  bool lru_is_packed_lm4(int li) const { return (li >= 0 && li < 2) ? lru_[li].packed_lm4 : false; }
+  bool lru_is_wtinylfu(int li) const { return (li >= 0 && li < 2) ? lru_[li].use_wtinylfu : false; }
   size_t lru_data_bytes(int li) const { return (li >= 0 && li < 2) ? lru_[li].data_bytes : 0; }
   size_t lru_total_bytes(int li) const {
     if (li < 0 || li >= 2) return 0;
     const auto& l = lru_[li];
     return l.data_bytes + l.keys.size() * sizeof(uint64_t) +
            l.prev.size() * sizeof(uint32_t) + l.next.size() * sizeof(uint32_t) +
-           l.ht_slot.size() * sizeof(uint32_t);
+           l.ht_slot.size() * sizeof(uint32_t) + l.in_win.size() * sizeof(uint8_t) +
+           l.cms.size() * sizeof(uint8_t);
   }
   size_t bounce_slot_bytes() const { return bounce_slot_bytes_; }
   size_t stage_capacity_elems(int li) const { return (li >= 0 && li < 2) ? stage_bf16_[li].capacity() : 0; }
@@ -118,6 +123,8 @@ class EngramReader {
   uint64_t lru_hits() const { return stat_hits_.load(std::memory_order_acquire); }
   uint64_t lru_misses() const { return stat_misses_.load(std::memory_order_acquire); }
   uint64_t batch_dedups() const { return stat_dedups_.load(std::memory_order_acquire); }
+  uint64_t wtinylfu_promotes() const { return stat_wtinylfu_promotes_.load(std::memory_order_acquire); }
+  uint64_t wtinylfu_rejects() const { return stat_wtinylfu_rejects_.load(std::memory_order_acquire); }
 
  private:
   static constexpr uint32_t kNil = 0xffffffffu;
@@ -154,17 +161,31 @@ class EngramReader {
   };
 
   struct LayerLru {
+    static constexpr int kCmsDepth = 4;
     uint32_t cap = 0;
     uint32_t used = 0;
-    uint32_t head = kNil; // MRU
-    uint32_t tail = kNil; // LRU
+    uint32_t head = kNil; // Main MRU (or sole LRU MRU when !use_wtinylfu)
+    uint32_t tail = kNil; // Main LRU
+    uint32_t win_cap = 0;
+    uint32_t win_used = 0;
+    uint32_t win_head = kNil; // Window MRU (W-TinyLFU)
+    uint32_t win_tail = kNil; // Window LRU (W-TinyLFU)
     uint32_t ht_mask = 0;
-    uint16_t* data = nullptr; // [cap * 256] BF16 (mmap + MADV_NOHUGEPAGE)
+    size_t row_bytes = 0; // 144 B (packed LM4) or 512 B (BF16)
+    bool packed_lm4 = false;
+    bool use_wtinylfu = false;
+    uint8_t* data = nullptr; // [cap * row_bytes] (mmap + MADV_NOHUGEPAGE)
     size_t data_bytes = 0;
     std::vector<uint64_t> keys;
     std::vector<uint32_t> prev;
     std::vector<uint32_t> next;
     std::vector<uint32_t> ht_slot; // open-addressed table: kNil = empty
+    std::vector<uint8_t> in_win;   // 1 = slot in Window list, 0 = slot in Main list
+    // 4-bit Count-Min Sketch (4 rows x W nibbles packed 2/byte) for W-TinyLFU admission
+    uint32_t cms_mask = 0;
+    uint64_t cms_ops = 0;
+    uint64_t cms_reset_at = 0;
+    std::vector<uint8_t> cms;
   };
 
   bool load_meta_and_start(const std::string& meta_bin_path, size_t lru_cache_mib);
@@ -173,15 +194,17 @@ class EngramReader {
   void close_owned_fds();
 
   void init_luts();
-  void init_layer_lru(int li, size_t max_bytes);
+  void init_layer_lru(int li, size_t max_bytes, bool packed_lm4, bool use_wtinylfu, int win_pct);
   void free_layer_lru(int li);
   void init_lru(size_t cache_mib);
   void free_lru();
   void init_uring(int li);
   void free_uring(int li);
 
-  const uint16_t* lru_lookup_touch(int li, uint64_t key);
-  uint16_t* lru_insert(int li, uint64_t key);
+  void cms_inc(int li, uint64_t key);
+  uint8_t cms_est(int li, uint64_t key) const;
+  const uint8_t* lru_lookup_touch(int li, uint64_t key);
+  uint8_t* lru_insert(int li, uint64_t key);
 
   void read_layer_rows(int li, int n, int hist_len, bool batch_mode, bool solo, bool prefetch_only = false);
   void worker_loop(int li);
@@ -256,6 +279,8 @@ class EngramReader {
   std::atomic<uint64_t> stat_dedups_{0};
   std::atomic<uint64_t> stat_nowait_{0};
   std::atomic<uint64_t> stat_uring_{0};
+  std::atomic<uint64_t> stat_wtinylfu_promotes_{0};
+  std::atomic<uint64_t> stat_wtinylfu_rejects_{0};
 
   // Multi-ring parallel cold SSD I/O + LM4 decode pool (DeepInfer #5 / Pillar 4D).
   static constexpr int kMaxIoSub = 8;
@@ -269,7 +294,7 @@ class EngramReader {
   void free_uring_ctx(UringCtx& u);
   struct HitCopy {
     size_t dst_pos;
-    const uint16_t* src;
+    const uint8_t* src;
   };
   void register_fixed_ring(UringCtx& u, uint8_t* bounce_buf, size_t bounce_bytes,
                            bool& fixed_ok, int& fixed_fd0, int& fixed_fd1);
@@ -283,7 +308,7 @@ class EngramReader {
   void run_sub_parallel(int n_active, int mode, bool is_direct, const ReadOp* ops, size_t n_ops,
                         const uint8_t* raw_w, const uint64_t* first_pos,
                         uint16_t* const* slot_ptrs, uint16_t* stage,
-                        const HitCopy* hits, size_t nm);
+                        const HitCopy* hits, size_t nm, bool packed_lm4_hits = false);
 
   static constexpr size_t kDirectBounceSlots = 256;
   static constexpr size_t kDirectBounceSlotBytesCoal = 16384;
@@ -310,8 +335,9 @@ class EngramReader {
   uint64_t sub_gen_ = 0;
   int sub_done_cnt_ = 0;
   int sub_active_ = 0;
-  int sub_mode_ = 0; // 0=read, 1=decode_lm4(slots+optional out), 2=copy_hits
+  int sub_mode_ = 0; // 0=read, 1=decode_lm4(slots+optional out), 2=copy_or_decode_hits
   bool sub_is_direct_ = false;
+  bool sub_packed_lm4_hits_ = false;
   const ReadOp* sub_ops_ = nullptr;
   size_t sub_n_ops_ = 0;
   const uint8_t* sub_raw_w_ = nullptr;
