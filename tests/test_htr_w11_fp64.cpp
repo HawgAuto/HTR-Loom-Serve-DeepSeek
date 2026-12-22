@@ -23,7 +23,7 @@ constexpr uint32_t kGenB = 0x34983;
 inline std::string default_test_model_dir() {
   if (const char* e = std::getenv("DSV41_MODEL_DIR"); e && *e) return e;
   if (const char* e = std::getenv("HTR_MODEL_DIR"); e && *e) return e;
-  return "models/DeepSeek-V4.1-Flash-1214-HTR-W1.1";
+  return "models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW";
 }
 #define kModelDir (default_test_model_dir().c_str())
 

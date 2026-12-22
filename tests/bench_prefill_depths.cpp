@@ -90,7 +90,7 @@ static LogitCmp compare_logits_fp64(const float* ref, const float* got, int n) {
 
 int main(int argc, char** argv) {
   dsv41::Dsv41EngineOptions opts;
-  if (opts.model_dir.empty()) opts.model_dir = "models/DeepSeek-V4.1-Flash-1214-HTR-W1.1";
+  if (opts.model_dir.empty()) opts.model_dir = "models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW";
   opts.engram_dir = ""; // auto-load LM4_G32_FP16 from <model_dir>/engram_ssd/
   opts.kernel_dir = "build";
   opts.engram_meta_bin = "build/engram_meta.bin";

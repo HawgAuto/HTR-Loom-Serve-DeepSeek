@@ -19,7 +19,7 @@ No Docker, no PyTorch, no Python runtime in the serving path. The server binary 
 
 ## Measured Performance
 
-Measured on AMD Strix Halo (`gfx1151`, 40 CU, 128 GB LPDDR5X-8000, GMKtec EVO-X2, host default `dpm=auto` + `EPP=balance_performance`) on `DeepSeek-V4.1-Flash-1214-HTR-W1.1`:
+Measured on AMD Strix Halo (`gfx1151`, 40 CU, 128 GB LPDDR5X-8000, GMKtec EVO-X2, host default `dpm=auto` + `EPP=balance_performance`) on `DeepSeek-V4.1-Flash-1214-HTR-1.55BPW`:
 
 ### Live HTTP Server (`B = 1`, Engram ON + Deep-SAM + DSpark-5 + Adaptive PAV + 0-TV DICE)
 
@@ -86,15 +86,15 @@ Set `AUDIT_ISA=0` if `llvm-objdump`/`llvm-readelf` are not installed on the buil
 Download an HTR-W1.1 checkpoint of DeepSeek-V4.1-Flash-1214 (see [`HawgAuto/Deepseek-1214-HTR-vs-EXL3`](https://github.com/HawgAuto/Deepseek-1214-HTR-vs-EXL3) for KLD4 quality benchmarks across bitrates):
 
 ```bash
-hf download hstolte/DeepSeek-V4.1-Flash-1214-HTR-W1.1 \
-  --local-dir models/DeepSeek-V4.1-Flash-1214-HTR-W1.1
+hf download hstolte/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW \
+  --local-dir models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW
 ```
 
 If using Engram conditional memory, generate `build/engram_meta.bin` once from the model's `tokenizer.json`:
 
 ```bash
 python3 tools/gen_engram_meta.py \
-  --tokenizer models/DeepSeek-V4.1-Flash-1214-HTR-W1.1/tokenizer.json \
+  --tokenizer models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW/tokenizer.json \
   --out build/engram_meta.bin
 ```
 
@@ -102,9 +102,9 @@ Start the OpenAI-compatible server:
 
 ```bash
 build/dsv41-loom-serve \
-  --model models/DeepSeek-V4.1-Flash-1214-HTR-W1.1 \
+  --model models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW \
   --kernels build \
-  --engram-dir models/DeepSeek-V4.1-Flash-1214-HTR-W1.1 \
+  --engram-dir models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW \
   --engram-meta build/engram_meta.bin \
   --max-seqs 16 \
   --max-seq-len 32768 \
@@ -139,7 +139,7 @@ sudo ./tools/strix-halo-power.sh auto   # restore dpm=auto + EPP=balance_perform
 Set `DSV41_MODEL_DIR` to your checkpoint directory before running model-backed tests:
 
 ```bash
-export DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214-HTR-W1.1
+export DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW
 build/test_dsv41_server "$DSV41_MODEL_DIR"        # CPU-only tokenizer, DSML FSM, sampler, suffix matcher
 build/test_hrx_ops_abi                             # GPU kernel ABI + op smoke
 build/test_dsv41_batch_graph --no-engram --dspark-k 5

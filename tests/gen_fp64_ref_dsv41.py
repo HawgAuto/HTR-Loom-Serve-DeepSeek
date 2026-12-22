@@ -16,7 +16,7 @@ Dumps FP32 binary tensors + manifest.json for requested layers (default: 0,1,2,2
 
 Usage:
   python3 tests/gen_fp64_ref_dsv41.py \
-      --model-dir models/DeepSeek-V4.1-Flash-1214-HTR-W1.1 \
+      --model-dir models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW \
       --out-dir build/fp64_ref_dsv41 \
       --max-layers 21 \
       --dump-layers 0,1,2,20
@@ -344,7 +344,7 @@ def kv_source_idx(layer):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", default=os.environ.get("DSV41_MODEL_DIR", os.environ.get("HTR_MODEL_DIR", "models/DeepSeek-V4.1-Flash-1214-HTR-W1.1")))
+    ap.add_argument("--model-dir", default=os.environ.get("DSV41_MODEL_DIR", os.environ.get("HTR_MODEL_DIR", "models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW")))
     ap.add_argument("--out-dir", default="build/fp64_ref_dsv41")
     ap.add_argument("--tokens", default="0,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500")
     ap.add_argument("--max-layers", type=int, default=3)

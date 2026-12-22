@@ -355,7 +355,7 @@ void test_openai_anthropic_http(const dsv41::Dsv41Tokenizer& tok) {
 int main(int argc, char** argv) {
   const char* env_m = std::getenv("DSV41_MODEL_DIR");
   if (!env_m || !*env_m) env_m = std::getenv("HTR_MODEL_DIR");
-  std::string model_dir = (argc > 1) ? argv[1] : ((env_m && *env_m) ? env_m : "models/DeepSeek-V4.1-Flash-1214-HTR-W1.1");
+  std::string model_dir = (argc > 1) ? argv[1] : ((env_m && *env_m) ? env_m : "models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW");
   std::string ref_json = (argc > 2) ? argv[2] : "tests/tok_ref_cases.json";
 
   std::printf("=== test_dsv41_server (CPU-only) ===\n");

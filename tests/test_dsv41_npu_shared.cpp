@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const char* env_m = std::getenv("DSV41_MODEL_DIR");
   if (!env_m || !*env_m) env_m = std::getenv("HTR_MODEL_DIR");
-  std::string model_dir = (env_m && *env_m) ? env_m : "models/DeepSeek-V4.1-Flash-1214-HTR-W1.1";
+  std::string model_dir = (env_m && *env_m) ? env_m : "models/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW";
   std::string kernel_dir = "build";
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
