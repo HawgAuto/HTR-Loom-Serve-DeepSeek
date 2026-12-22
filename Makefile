@@ -41,7 +41,7 @@ LOOM_SRCS := \
 	kernels/w13_c64_i8epi.loom
 
 LOOM_HSACOS := $(patsubst kernels/%.loom,$(BUILD)/%.hsaco,$(LOOM_SRCS))
-HIP_HSACOS  := $(BUILD)/dsv41_ops.hsaco $(BUILD)/dsv41_attn_opt.hsaco
+HIP_HSACOS  := $(BUILD)/dsv41_ops.hsaco $(BUILD)/dsv41_attn_opt.hsaco $(BUILD)/dsv41_tree_attn.hsaco
 ALL_HSACOS  := $(LOOM_HSACOS) $(HIP_HSACOS)
 
 XDNA_SRCS   := \
@@ -88,6 +88,12 @@ $(BUILD)/dsv41_ops.hsaco: kernels/dsv41_kernels_ops.hip | $(BUILD)
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
 
 $(BUILD)/dsv41_attn_opt.hsaco: kernels/dsv41_attn_opt.hip | $(BUILD)
+	$(HIPCC) $(HIP_FLAGS) -o $@.bundle $<
+	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$@.bundle -output=$@ -unbundle
+	rm -f $@.bundle
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
+
+$(BUILD)/dsv41_tree_attn.hsaco: kernels/dsv41_tree_attn.hip | $(BUILD)
 	$(HIPCC) $(HIP_FLAGS) -o $@.bundle $<
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$@.bundle -output=$@ -unbundle
 	rm -f $@.bundle

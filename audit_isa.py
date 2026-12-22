@@ -56,11 +56,15 @@ for ei, off in enumerate(offs):
     # Estimate size until next __CLANG_OFFLOAD_BUNDLE__ or EOF
     nxt = data.find(b"__CLANG_OFFLOAD_BUNDLE__", off + 4)
     chunk = data[off:nxt] if nxt > 0 else data[off:]
-    tmp = f"/tmp/dev_elf_{ei}.hsaco"
-    with open(tmp, "wb") as tf:
+    with tempfile.NamedTemporaryFile(prefix=f"dev_elf_{ei}_", suffix=".hsaco", delete=False) as tf:
         tf.write(chunk)
-    note = subprocess.check_output([readelf, "-n", tmp], text=True, errors="ignore")
-    out = subprocess.check_output([objdump, "-d", "--mcpu=gfx1151", tmp], text=True, errors="ignore")
+        tmp = tf.name
+    try:
+        note = subprocess.check_output([readelf, "-n", tmp], text=True, errors="ignore")
+        out = subprocess.check_output([objdump, "-d", "--mcpu=gfx1151", tmp], text=True, errors="ignore")
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     bad_scr += out.count("scratch_")
     bad_div += out.count("v_div_")
     if dump_pat == "--summary":
@@ -126,5 +130,4 @@ for ei, off in enumerate(offs):
                     if cnt < 160:
                         print(line)
                     cnt += 1
-    os.remove(tmp)
 print(f"AUDIT_SUMMARY: kernels={tot_k} w64={bad_w} spills={bad_sp} priv={bad_priv} scratch_ops={bad_scr} v_div_ops={bad_div}")

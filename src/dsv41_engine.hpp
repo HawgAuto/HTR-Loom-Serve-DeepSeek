@@ -127,6 +127,12 @@ class Dsv41Engine {
   // Writes out_logits_k1[i * VOCAB_SIZE .. (i+1) * VOCAB_SIZE) for all i in [0..K_plus_1).
   void verify_slot(int slot, const int32_t* tokens, int K_plus_1, float* out_logits_k1);
 
+  // Exact WMMA tree verification for T in [1..16] nodes (node 0 = root at depth 0, parents[0] = -1).
+  // Does not mutate KV/engram/cur_pos until commit_tree_path() is called with winning path [0..L-1].
+  void verify_tree_slot(int slot, const int32_t* tokens, const int32_t* parents,
+                        const int32_t* depths, int T, float* out_logits_t);
+  void commit_tree_path(int slot, const int32_t* tokens, const int32_t* path_nodes, int L);
+
   // Propose up to `K` (1..5) draft tokens + confidences using DSpark-5 (returns actual count proposed).
   int dspark_draft_slot(int slot, int32_t last_tok, int K,
                         int32_t* draft_toks, float* draft_conf);
@@ -162,6 +168,7 @@ class Dsv41Engine {
   int max_seq_len() const { return opts_.max_seq_len; }
   bool engram_ready() const { return engram_.ready(); }
   bool dspark_ready() const;
+  Dsv41DSpark* dspark_raw() { return dspark_.get(); }
   bool npu_shared_ready() const;
   bool graph_enabled() const { return opts_.use_graph; }
   const Dsv41Weights& weights() const { return weights_; }

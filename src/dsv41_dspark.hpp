@@ -48,6 +48,31 @@ class Dsv41DSpark {
   int active_layers() const { return active_layers_; }
   int max_seqs() const { return max_seqs_; }
   uint64_t runtime_bytes() const { return runtime_bytes_; }
+  void set_frspec_disabled(bool v) { frspec_disabled_ = v; }
+  bool frspec_disabled() const { return frspec_disabled_; }
+  void set_prediction_carry(const uint16_t* carry_bf16_4xD, float alpha) {
+    carry_bf16_ = carry_bf16_4xD;
+    carry_alpha_ = alpha;
+  }
+  const float* last_mtp_logits() const {
+    return static_cast<const float*>(b_mtp_logits_.host_ptr());
+  }
+  const uint16_t* last_sub_bf16() const {
+    return static_cast<const uint16_t*>(b_sub_.host_ptr());
+  }
+  const uint16_t* last_x_bf16() const {
+    return static_cast<const uint16_t*>(b_x_.host_ptr());
+  }
+  htr::HrxBuffer& main_hiddens_buf_mut() { return b_main_hiddens_; }
+  bool draft_backbone_only(const htr::HrxContext& ctx,
+                           const Dsv41OpsHrx& ops,
+                           const HtrW11Kernels& htr,
+                           const Dsv41Weights& weights,
+                           int slot, int32_t last_tok, int main_pos, int K,
+                           const htr::HrxBuffer& cos0);
+  void dispatch_markov_add_gpu(const htr::HrxContext& ctx,
+                               const Dsv41Weights& weights,
+                               int step, int32_t prev_tok);
 
   // Async/invariant reset & rollback (no host std::memset stall on win_kv_ by default).
   void reset_slot(int slot);
@@ -109,7 +134,10 @@ class Dsv41DSpark {
   bool frspec_ready_ = false;
   bool frspec_contiguous_ = false;
   bool host_memset_fallback_ = false;
-  bool frspec_disabled_ = false;
+  bool frspec_disabled_ = true;  // Default FullVocab BF16 (avoids FrSpec-16K 23% OOV penalty)
+  float draft_tau_ = 0.80f;      // Draft logit sharpening for T>0 DICE/tree (DSV41_DSPARK_TAU)
+  const uint16_t* carry_bf16_ = nullptr;
+  float carry_alpha_ = 0.0f;
   int active_layers_ = Config::NUM_DRAFT_LAYERS;
   int max_seqs_ = 1;
   int max_mh_rows_ = Config::SLIDING_WINDOW;

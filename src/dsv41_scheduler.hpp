@@ -248,6 +248,13 @@ class Dsv41Scheduler {
                        std::vector<float>& logits_k1,
                        htr::SparseProbs& probs,
                        htr::SamplerScratch& scratch);
+  bool run_tree_verify(const std::shared_ptr<Job>& job,
+                       int max_depth,
+                       int budget,
+                       std::vector<float>& tree_base_backup,
+                       std::vector<float>& logits_t,
+                       htr::SparseProbs& probs,
+                       htr::SamplerScratch& scratch);
 
   Dsv41Engine& eng_;
   const Dsv41Tokenizer& tok_;

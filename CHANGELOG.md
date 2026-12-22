@@ -2,6 +2,17 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
+## 0.0.1 — 2026-12-22
+
+Speculative decoding & serving throughput release (+21% to +27% live decode speedup on AMD Strix Halo `gfx1151`, zero weight mutation):
+
+- **WMMA Tree Sparse Attention kernel (`kernels/dsv41_tree_attn.hip` -> `build/dsv41_tree_attn.hsaco`):** New RDNA 3.5 `B_K=32` WMMA MQA sparse tree attention kernel (`k_sparse_attn_mqa_wmma_tree`) sharing every SWA BF16 + NVFP4 K load across all 64 heads in LDS with fused in-register forward Q-RoPE (`w64=0`, `spills=0`, `priv=0`, `scratch_ops=0`; 160/160 exact greedy parity vs pure `T=1` autoregressive across the `WIN=128` sliding-window boundary).
+- **1M-context tree verify support:** Added a compact 4 KiB per-step tree RoPE cos/sin table in `verify_tree_slot` so tree speculative verification works cleanly with table-free FP64-turns RoPE (`DSV41_ROPE_CW=1`) at full `1,048,576`-token context.
+- **B=1 Tier-3 Post-Markov Adaptive Tree (`T=6`, escalating to `T=8` on uncertain forks):** New `Dsv41Scheduler::run_tree_verify` wired directly below Tier-2 Deep-SAM, expanding exact post-Markov token-conditioned tree frontiers (`DSV41_TREE_BUDGET=6`, `DSV41_ADAPTIVE_TREE=1`, `DSV41_ADAPTIVE_LOW_P=0.55`). Matches exact target `top_p`/`top_k`/`min_p` support during `0-TV` Philox-Gumbel DICE drafting.
+- **Full-vocabulary BF16 DSpark drafting + draft temperature sharpening by default:** Eliminates the FrSpec-16K 23% OOV penalty by default (`DSV41_FRSPEC=1` to opt back in) and sharpens probabilistic draft proposals (`DSV41_DSPARK_TAU=0.75` tree / `0.80` linear) while preserving exact `0-TV` target distribution under `T > 0`.
+- **Engram 60/40 L1/L14 LRU budget split (`src/engram.cpp`):** Splits `--engram-cache-mib` 60% L1 / 40% L14 by default (`DSV41_ENGRAM_L14_PCT`, default `40`), preventing sustained serving decode stalls on DRAM-less HMB NVMe SSDs where uncached L14 reads exceed the L0–L13 overlap window.
+- **Parallel build fix (`audit_isa.py`):** Use per-process temporary files via `tempfile.NamedTemporaryFile` instead of a shared `/tmp/dev_elf_0.hsaco` path so `make -j8 all` is race-free.
+
 ## 0.0.0 — 2026-12-22
 
 First explicitly versioned release of HTR-Loom-Serve-DeepSeek, the bare-host C++20 OpenAI-compatible serving engine for DeepSeek-V4.1-Flash-1214 HTR-W1.1 on AMD Strix Halo (`gfx1151`):

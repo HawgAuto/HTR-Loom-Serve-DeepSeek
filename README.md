@@ -1,12 +1,18 @@
 # HTR Loom Serve — DeepSeek
 
-**Version `0.0.0`** · [Releases](https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases) · [Changelog](CHANGELOG.md)
+**Version `0.0.1`** · [Releases](https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases) · [Changelog](CHANGELOG.md)
 
 Bare-host, native C++20 OpenAI-compatible serving engine for **DeepSeek-V4.1-Flash-1214 (HTR-W1.1 trellis-quantized)** on **AMD Strix Halo** (`gfx1151` RDNA 3.5 GPU + optional `XDNA2` `AIE2P` NPU + Zen 5 CPU, unified LPDDR5X).
 
-No Docker, no PyTorch, no Python runtime in the serving path. The server binary links only `libhrx.so` (from [`ROCm/hrx-system`](https://github.com/ROCm/hrx-system)) plus `libc`/`libstdc++`/`libpthread`/`libm`. Core HTR-W1.1 trellis GEMV/WMMA, MoE, RHT-128, sparse attention, indexer, DSpark, and Gumbel-argmax GPU kernels are written in Loom Low-IR (`kernels/*.loom`) and compiled to `gfx1151` code objects with `loom-compile`, alongside two HIP utility modules (`kernels/dsv41_kernels_ops.hip` and `kernels/dsv41_attn_opt.hip`) compiled via `hipcc --genco`.
+No Docker, no PyTorch, no Python runtime in the serving path. The server binary links only `libhrx.so` (from [`ROCm/hrx-system`](https://github.com/ROCm/hrx-system)) plus `libc`/`libstdc++`/`libpthread`/`libm`. Core HTR-W1.1 trellis GEMV/WMMA, MoE, RHT-128, sparse attention, indexer, DSpark, and Gumbel-argmax GPU kernels are written in Loom Low-IR (`kernels/*.loom`) and compiled to `gfx1151` code objects with `loom-compile`, alongside three HIP modules (`kernels/dsv41_kernels_ops.hip`, `kernels/dsv41_attn_opt.hip`, and `kernels/dsv41_tree_attn.hip`) compiled via `hipcc --genco`.
 
 > Sibling engine to [`HawgAuto/HTR-Loom-Serve`](https://github.com/HawgAuto/HTR-Loom-Serve) (ERNIE-5.5) and [`HawgAuto/DeepStrix`](https://github.com/HawgAuto/DeepStrix) (unquantized NVMe-streaming DeepSeek-V4.1-Flash-1214).
+
+## What's New in `v0.0.1`
+
+- **WMMA Post-Markov Adaptive Tree speculative decoding (`T=6`, escalating to `T=8` on uncertain depth-0 forks):** New `k_sparse_attn_mqa_wmma_tree` RDNA 3.5 WMMA MQA sparse tree attention kernel (`kernels/dsv41_tree_attn.hip`) plus full-vocabulary BF16 DSpark drafting and draft sharpening (`DSV41_DSPARK_TAU=0.75`) — boosting controlled 9-prompt Engram-ON decode by **`+27.4%` Greedy** (`33.69 → 42.93 tok/s`, AL `3.03 → 3.85`) and **`+21.0%` at official DeepSeek `T=1.0`** (`31.17 → 37.70 tok/s`, AL `2.79 → 3.46`), and live HTTP Python code generation to **`46.90 tok/s` wall / `48.56 tok/s` decode** (`39.92–44.13 tok/s` wall at `T=1.0`).
+- **Engram 60/40 L1/L14 LRU split (`DSV41_ENGRAM_L14_PCT=40`):** Eliminates sustained-serving L14 NVMe miss stalls on DRAM-less HMB SSDs.
+- **Race-free parallel `make -j8 all` (`audit_isa.py`):** Per-process temp files remove the `/tmp/dev_elf_0.hsaco` collision during parallel ISA audits.
 
 ## Highlights
 
@@ -14,7 +20,7 @@ No Docker, no PyTorch, no Python runtime in the serving path. The server binary 
 - **1M-context default serving profile:** Ships out of the box with `1,048,576`-token context (`--max-seq-len 1048576`), `2` concurrent slots (`--max-seqs 2`), `2 GiB` Engram/PLE LRU cache (`--engram-cache-mib 2048`), `2 GiB` Block-128 RAM KV prefix cache (`--prefix-cache-mib 2048`) backed by a **`32 GiB` NVMe Tier-2 `O_DIRECT` + `io_uring` persistent KV cache** (`--kv-cache-dir`, default `$XDG_CACHE_HOME/dsv41-kv` or `~/.cache/dsv41-kv`, `--kv-cache-gb 32`), `DSpark-5 + Deep-SAM`, automatic table-free FP64-turns RoPE (`>= 128K`), strip-chunked indexer (`b_idx_scores <= 128 MiB`), and [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) recommended sampling (`temperature=1.0`, `top_p=1.0`, uncapped `max_tokens` up to remaining context).
 - **Full DeepSeek-V4.1 architecture support:** Multi-head Latent / Compressed KV (`cr=2` carry ring + sliding window), DeepSeek Sparse Attention (DSA) with Loom BF16 WMMA indexer + BMW block pruning, Sinkhorn-20 Manifold-Constrained Hyper-Connections (`mHC`), 384-expert top-6 MoE (`HTR-W1.1`), and SSD-backed `LM4_G32_FP16` **Engram** conditional memory via `io_uring` + LRU cache.
 - **Continuous batching & HrxGraph decode:** 3-segment SuperGraph capture up to `B=32` (`max_seqs` up to 48) with on-GPU argmax and Philox-Gumbel sampling.
-- **DSpark-5 speculative decoding + Dual-SAM suffix matcher:** 3-layer MTP draft model (`--dspark-k 5` by default; `0` to disable) with Adaptive PAV pruning, `T=6` graphed verify, exact KV rollback, and `0-TV` Dual-SAM suffix matching.
+- **DSpark-5 WMMA Adaptive Tree speculative decoding + Dual-SAM suffix matcher:** 3-layer MTP draft model (`--dspark-k 5` by default; `0` to disable) with full-vocabulary BF16 drafting, post-Markov adaptive tree verify (`T=6`, escalating to `T=8` on uncertain forks via `k_sparse_attn_mqa_wmma_tree`), exact `top_p`/`top_k`-matched `0-TV` Philox-Gumbel DICE coupling, exact KV rollback, and `0-TV` Dual-SAM suffix matching.
 - **OpenAI- & Anthropic-compatible HTTP server:** `/v1/chat/completions`, `/v1/messages`, `/v1/completions`, `/v1/responses`, `/v1/models`, `/health`, `/metrics` (Prometheus), DSML tool-call FSM, `--think-budget`, and Block-128 BLAKE3 KV prefix caching with bounded `WinKv` boundary LRU.
 - **Zero hidden privilege escalation:** The engine never invokes `sudo` or writes `/sys` power/DPM/EPP knobs. Optional host-level clock/EPP tuning is provided separately in `tools/strix-halo-power.sh`.
 
@@ -22,17 +28,39 @@ No Docker, no PyTorch, no Python runtime in the serving path. The server binary 
 
 Measured on AMD Strix Halo (`gfx1151`, 40 CU, 128 GB LPDDR5X-8000, GMKtec EVO-X2, host default `dpm=auto` + `EPP=balance_performance`) on `DeepSeek-V4.1-Flash-1214-HTR-1.55BPW`:
 
-### Live HTTP Server (`B = 1`, Engram ON + Deep-SAM + DSpark-5 + Adaptive PAV + 0-TV DICE)
+### Live HTTP Server (`v0.0.1`, `B = 1`, 1M ctx default, Engram ON + Deep-SAM + WMMA Adaptive Tree `T=6/T=8` + `0-TV` DICE)
 
-End-to-end `/v1/chat/completions` requests through `dsv41-loom-serve` with the full 3-tier speculative stack active (Tier-1 `|DSML|` FSM → Tier-2 Deep-SAM suffix matcher up to `K=47` → Tier-3 DSpark-5 `K=5` + Adaptive PAV + `0-TV` DICE) and NVMe `lm4` Engram enabled (`--engram-dir <model_dir> --engram-meta build/engram_meta.bin --dspark-k 5`):
+End-to-end `/v1/chat/completions` SSE requests through `dsv41-loom-serve 0.0.1` at the shipped default 1M-context profile (`--max-seq-len 1048576 --max-seqs 2 --engram-dir <model_dir> --engram-meta build/engram_meta.bin --engram-cache-mib 2048 --dspark-k 5`, `--prefix-cache-mib 0 --no-kv-cache` for cold-prefill honesty) with the full 3-tier speculative stack active (Tier-1 `|DSML|` FSM → Tier-2 Deep-SAM suffix matcher up to `K=47` → Tier-3 DSpark-5 FullVocab BF16 WMMA Post-Markov Adaptive Tree `T=6/T=8` + `0-TV` DICE):
 
-| Workload (`dsv41-loom-serve`, Engram ON) | Prompt / Gen | Wall Speed | Pure Decode | Draft Accept | Speedup vs. Target-Only |
+| Workload (`dsv41-loom-serve 0.0.1`, Engram ON) | Prompt / Gen | Wall Speed | Pure Decode | Draft Accept | Notes |
+|---|---:|---:|---:|---:|---|
+| **Code refactor / edit** *(Deep-SAM + Tree, greedy)* | `587` / `512` tok | **`48.88 tok/s`** | **`54.39 tok/s`** | `440 / 789` (`55.8%`) | Up to **`67.60 tok/s`** decode (`AL=7.53`) on 4-prompt multi-file edit suite |
+| **Python code generation** *(LRU cache, greedy)* | `40` / `512` tok | **`46.90 tok/s`** | **`48.56 tok/s`** | `400 / 635` (`63.0%`) | **`+26.0%` wall / `+26.8%` decode** vs. `v0.0.0` (`37.23 / 38.30 tok/s`) |
+| **Python code generation** *(official DeepSeek `T=1.0`, `top_p=1.0`)* | `40` / `512` tok | **`39.92–44.13 tok/s`** | **`41.02–45.45 tok/s`** | `385 / 746` (`51.6%`) | Official DeepSeek sampling, `0-TV` exact DICE |
+| **Reasoning / thinking** *(`T=0.6`, `top_p=0.95`, `thinking=ON`)* | `65` / `512` tok | **`34.80–38.52 tok/s`** | **`36.20–40.22 tok/s`** | `357 / 872` (`40.9%`) | **`+9%–21%` wall** vs. `v0.0.0` (`31.86 tok/s`) |
+| **Technical explanation** *(x86-64 virtual memory, greedy)* | `44` / `512` tok | **`34.50 tok/s`** | **`35.44 tok/s`** | `359 / 862` (`41.6%`) | **`+11.9%` wall** vs. `v0.0.0` (`30.83 / 31.66 tok/s`) |
+| **Creative prose** *(`T=0.7`, `top_p=0.95`, `0-TV` DICE)* | `29` / `512` tok | **`24.65 tok/s`** | **`24.94 tok/s`** | `277 / 1185` (`23.4%`) | High-entropy fiction, exact `top_p`-matched DICE |
+
+**Controlled 9-prompt × 128-token Speculative Decode Ablation (Engram ON, warmed, identical prompts):**
+
+| Drafter Stack (same weights, zero weight mutation) | Greedy AL | Greedy tok/s | `T=1.0` AL | `T=1.0` tok/s |
+|---|---:|---:|---:|---:|
+| `v0.0.0` Stock FrSpec-16K Linear `K=5` | `3.029` | `33.69` | `2.789` | `31.17` |
+| FullVocab BF16 Linear `K=5` + `tau=0.75` | `3.554` | `40.32` | `3.350` | `36.64` |
+| **`v0.0.1` WMMA Post-Markov Adaptive Tree `T=6/T=8` + Deep-SAM** | **`3.827–3.849`** | **`42.29–42.93`** (`+27.4%`) | **`3.459–3.502`** | **`37.70`** (`+21.0%`) |
+
+<details>
+<summary>Earlier published <code>v0.0.0</code> live HTTP measurements (superseded)</summary>
+
+| Workload (`dsv41-loom-serve 0.0.0`, Engram ON) | Prompt / Gen | Wall Speed | Pure Decode | Draft Accept | Speedup vs. Target-Only |
 |---|---:|---:|---:|---:|---:|
-| **Code refactor / edit** (high-overlap Deep-SAM `K≤47` + DSpark-5, greedy) | `578` / `561` tok | **`59.47 tok/s`** | **`67.75 tok/s`** | `511 / 806` (`63.4%`) | **`~2.6×`** *(68.48 dec w/ `--no-engram`)* |
-| **Python code generation** (LRU cache, greedy) | `43` / `512` tok | **`37.23 tok/s`** | **`38.30 tok/s`** | `330 / 527` (`62.6%`) | **`1.46×`** *(vs. `25.51` base)* |
-| **Reasoning / thinking** (`T=0.6`, `top_p=0.95`, `thinking=ON`) | `58` / `382` tok | **`31.86 tok/s`** | — | — | **`1.36×`** *(vs. `23.34` base)* |
-| **Technical explanation** (virtual memory, greedy) | `49` / `512` tok | **`30.83 tok/s`** | **`31.66 tok/s`** | `262 / 439` (`59.7%`) | **`1.35×`** *(vs. `23.51` base)* |
-| **Creative prose** (`T=0.7`, `top_p=0.95`, `0-TV` DICE) | `38` / `512` tok | **`26.53 tok/s`** | **`27.06 tok/s`** | `218 / 425` (`51.3%`) | **`1.18×`** *(vs. `23.17` base)* |
+| **Code refactor / edit** (high-overlap Deep-SAM `K≤47` + DSpark-5, greedy) | `578` / `561` tok | `59.47 tok/s` | `67.75 tok/s` | `511 / 806` (`63.4%`) | `~2.6×` *(68.48 dec w/ `--no-engram`)* |
+| **Python code generation** (LRU cache, greedy) | `43` / `512` tok | `37.23 tok/s` | `38.30 tok/s` | `330 / 527` (`62.6%`) | `1.46×` *(vs. `25.51` base)* |
+| **Reasoning / thinking** (`T=0.6`, `top_p=0.95`, `thinking=ON`) | `58` / `382` tok | `31.86 tok/s` | — | — | `1.36×` *(vs. `23.34` base)* |
+| **Technical explanation** (virtual memory, greedy) | `49` / `512` tok | `30.83 tok/s` | `31.66 tok/s` | `262 / 439` (`59.7%`) | `1.35×` *(vs. `23.51` base)* |
+| **Creative prose** (`T=0.7`, `top_p=0.95`, `0-TV` DICE) | `38` / `512` tok | `26.53 tok/s` | `27.06 tok/s` | `218 / 425` (`51.3%`) | `1.18×` *(vs. `23.17` base)* |
+
+</details>
 
 ### Engine Microbenchmarks (`test_dsv41_batch_graph`, `--no-engram`)
 
@@ -68,14 +96,14 @@ Requirements:
 - Linux on AMD Strix Halo (`gfx1151`, 128 GB unified RAM recommended for full 40L resident serving)
 - Built [`ROCm/hrx-system`](https://github.com/ROCm/hrx-system) providing `libhrx.so`, `libhrx/include`, and `loom-compile`
 - `g++` (C++20, AVX-512)
-- `hipcc` + `clang-offload-bundler` (build-time only, to compile `kernels/dsv41_kernels_ops.hip` and `kernels/dsv41_attn_opt.hip` into standalone `.hsaco` objects; the server binary itself does **not** link HIP or ROCm runtime libraries)
+- `hipcc` + `clang-offload-bundler` (build-time only, to compile `kernels/dsv41_kernels_ops.hip`, `kernels/dsv41_attn_opt.hip`, and `kernels/dsv41_tree_attn.hip` into standalone `.hsaco` objects; the server binary itself does **not** link HIP or ROCm runtime libraries)
 
 ```bash
 make -j8 all HRX_ROOT=/path/to/hrx-system LOOM_COMP=/path/to/loom-compile
 ```
 
 Optional build targets:
-- `make -j8 hsaco` — compile all 19 `.loom` + 2 `.hip` GPU code objects into `build/`
+- `make -j8 hsaco` — compile all 19 `.loom` + 3 `.hip` GPU code objects into `build/`
 - `make -j8 xdna` — compile optional XDNA2 NPU shared-expert `.xdna` binaries (`DSV41_ENABLE_NPU=1`)
 - `make -j8 tests` — build kernel parity, prefill depth, and batch-graph test binaries
 - `make -j8 tools` — build `build/convert_engram_fp8_to_lm4`
@@ -115,7 +143,7 @@ All default profile parameters can be overridden on the CLI (`--max-seq-len`, `-
 
 At 1M context (`max_seq_len=1048576`, `max_seqs=2`), total GTT usage is `~109.1 GiB` (thanks to NVFP4 compressed KV `~0.96 GiB/slot`, automatic table-free FP64-turns RoPE saving `512 MiB`, and dynamic indexer strip-chunking `idx_strip=32` capping `b_idx_scores` at `128 MiB` inside the scratch arena), leaving `~5.5 GiB` available on a 128 GB Strix Halo host before the 2 GiB prefix cache fills. Verified on live HTTP traffic: `5,557`-token warm prefix cache hit achieves `5,248 / 5,557` (`94.4%`) cached tokens, `5,989 ms → 977 ms` (`6.1×` faster end-to-end wall time), and exact token-for-token greedy parity with cold prefill.
 
-Check the build with `build/dsv41-loom-serve --version` (prints `dsv41-loom-serve 0.0.0`); the version is also shown in the startup banner.
+Check the build with `build/dsv41-loom-serve --version` (prints `dsv41-loom-serve 0.0.1`); the version is also shown in the startup banner.
 
 Query via any OpenAI-compatible client at `http://localhost:8000/v1` (health check at `/health`, Prometheus metrics at `/metrics`).
 
@@ -131,6 +159,7 @@ sudo ./tools/strix-halo-power.sh auto   # restore dpm=auto + EPP=balance_perform
 
 - **Server CLI flags:** `--model`, `--kernels`, `--engram-dir`, `--engram-meta`, `--engram-cache-mib` (default `2048`), `--prefix-cache-mib` (default `2048`; `0`=off), `--kv-cache-dir DIR` (NVMe Tier-2 `O_DIRECT` + `io_uring` persistent KV cache, default `$XDG_CACHE_HOME/dsv41-kv` or `~/.cache/dsv41-kv`), `--kv-cache-gb N` (default `32`; `0`=off), `--no-kv-cache`, `--no-engram`, `--max-seqs <1..48>` (default `2`), `--max-seq-len` (default `1048576`), `--max-prefill-t` (default `2048`), `--dspark-k <0..5>` (default `5`), `--dspark-conf-thresh`, `--dspark-max-batch`, `--no-graph`, `--think-budget`, `--load-threads`, `--model-id`, `--host`, `--port`, `--version`.
 - **Path & cache env vars:** `DSV41_MODEL_DIR` (or `HTR_MODEL_DIR`), `DSV41_KERNEL_DIR` (or `HTR_KERNEL_DIR`), `DSV41_PREFIX_CACHE_MIB`, `DSV41_KV_CACHE_DIR`, `DSV41_KV_CACHE_GB`, `DSV41_ROPE_CW` (auto `1` for `max_seq_len >= 131072`).
+- **Speculative tree & Engram env vars:** `DSV41_TREE_BUDGET` (default `6`, `0` = linear fallback), `DSV41_ADAPTIVE_TREE` (default `1`, escalates uncertain depth-0 forks to `T=8`), `DSV41_ADAPTIVE_LOW_P` (default `0.55`), `DSV41_DSPARK_TAU` (default `0.75` tree / `0.80` linear draft sharpening), `DSV41_FRSPEC=1` (opt into FrSpec-16K instead of FullVocab BF16), `DSV41_ENGRAM_L14_PCT` (default `40`, % of Engram LRU reserved for L14).
 - **Runtime / debug switches:** `DSV41_ENABLE_NPU=1` (opt-in XDNA2 shared-expert offload), `DSV41_CED_TAIL` (compressed early-exit tail depth, `0` = full 40L exact), `DSV41_NO_DENSE_SK=1` (disable `T=1` split-K dense GEMV for strict `T=1` vs `T=6` reduction parity), `DSV41_NO_B1_FUSIONS=1`, `DSV41_NO_DSPARK_FAST_LOOM=1`.
 
 ## Tests
@@ -150,7 +179,7 @@ build/bench_prefill_depths --no-engram --depths 512,1024,2048,4096
 ## Layout
 
 - `src/` — C++20 engine (`dsv41_engine`), HTR-W1.1 kernel dispatch (`htr_w11_kernels`), HRX context (`hrx_ctx`), ops dispatcher (`dsv41_ops_hrx`), weight loader (`dsv41_weights`), DSpark drafter (`dsv41_dspark`), Engram `io_uring` table engine (`engram`), NPU shared-expert bridge (`dsv41_npu_shared`), tokenizer, DSML tool-call FSM, prefix cache, scheduler, HTTP server
-- `kernels/` — 19 Loom Low-IR GPU modules (`*.loom`), 2 HIP utility modules (`*.hip`), and 2 XDNA2 NPU modules (`kernels/xdna/*.loom`)
+- `kernels/` — 19 Loom Low-IR GPU modules (`*.loom`), 3 HIP modules (`*.hip`), and 2 XDNA2 NPU modules (`kernels/xdna/*.loom`)
 - `tools/` — Engram metadata generator (`gen_engram_meta.py`), FP8-to-LM4 Engram converter (`convert_engram_fp8_to_lm4.cpp`), concurrent HTTP load generator (`bench_concurrent_http.py`), optional host power helper (`strix-halo-power.sh`)
 - `tests/` — FP64 reference generator, kernel parity, Engram, server CPU unit tests, prefill depth bench, batch/graph E2E suite
 - `configs/` — device-pool profiles (`devices.strix-gpu.json`, `devices.strix-fullbox.json`)

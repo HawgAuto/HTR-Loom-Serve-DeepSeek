@@ -413,6 +413,30 @@ struct EngineAux {
   static constexpr size_t kMaxBatchGraphLru = 32;
   std::list<std::pair<BatchGraphKey, GraphSetT>> batch_graph_lru;
   std::unordered_map<BatchGraphKey, std::list<std::pair<BatchGraphKey, GraphSetT>>::iterator, BatchGraphKeyHash> batch_graph_map;
+
+  // Exact WMMA tree verification resources (T <= 16, ~1.2 MiB total, lazily initialized)
+  bool tree_ready = false;
+  htr::HrxModule mod_tree_attn;
+  htr::HrxBuffer b_tree_depths;         // I32 [16]
+  htr::HrxBuffer b_tree_parents;        // I32 [16]
+  htr::HrxBuffer b_tree_win_mask;       // U32 [16] (hi16=pref_begin, lo16=anc_mask)
+  htr::HrxBuffer b_tree_comp_mask_cr2;  // U32 [16]
+  htr::HrxBuffer b_tree_comp_mask_cr1;  // U32 [16]
+  htr::HrxBuffer b_tree_zero_mask;      // U32 [16] all zeros (for cr==0)
+  htr::HrxBuffer b_tree_win_stash;      // BF16 [40, 16, 512]
+  htr::HrxBuffer b_tree_comp_kv[4];     // U8 [16, 288] per kv_src
+  htr::HrxBuffer b_tree_comp_kv_f32[3]; // F32 [16, 512] for L2, L8, L14
+  htr::HrxBuffer b_tree_comp_sc_f32[3]; // F32 [16, 512] for L2, L8, L14
+  htr::HrxBuffer b_tree_comp_lat_l20;   // BF16 [16, 512] for L20
+  htr::HrxBuffer b_tree_commit_kv;      // F32 [16, 512] host-mapped staging for commit_tree_path
+  htr::HrxBuffer b_tree_commit_sc;      // F32 [16, 512] host-mapped staging for commit_tree_path
+  htr::HrxBuffer b_tree_commit_lat;     // BF16 [16, 512] host-mapped staging for commit_tree_path
+  htr::HrxBuffer b_tree_prefix_cids_cr2;// I32 [16, INDEX_TOPK]
+  htr::HrxBuffer b_tree_prefix_cids_cr1;// I32 [16, INDEX_TOPK]
+  htr::HrxBuffer b_tree_cos_f32[2];     // F32 [16, 32] tiny per-step tree RoPE table (works at 1M ctx!)
+  htr::HrxBuffer b_tree_sin_f32[2];     // F32 [16, 32]
+  int tree_last_start_pos = 0;
+  int tree_last_T = 0;
   GraphSetT& get_batch_graph(const BatchGraphKey& key) {
     auto it = batch_graph_map.find(key);
     if (it != batch_graph_map.end()) {
@@ -4736,6 +4760,459 @@ int32_t Dsv41Engine::decode_step(int32_t token, float* out_logits,
 
 int32_t Dsv41Engine::argmax_logits() const {
   return *static_cast<const int32_t*>(b_argmax_.host_ptr());
+}
+
+void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_t* parents,
+                                   const int32_t* depths, int T, float* out_logits_t) {
+  if (slot < 0 || slot >= max_seqs_ || T < 1 || T > 16) {
+    throw std::runtime_error("Dsv41Engine::verify_tree_slot: requires valid slot and 1 <= T <= 16");
+  }
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr int H = Config::NUM_HEADS;
+  constexpr int WIN = Config::SLIDING_WINDOW;
+  constexpr int QLR = Config::Q_LORA_RANK;
+
+  auto& st = slots_[static_cast<size_t>(slot)];
+  auto& aux = get_aux(this);
+  const int start_pos = st.cur_pos;
+  const int n_layers = weights_.loaded_layers();
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+  if (!aux.tree_ready) {
+    aux.mod_tree_attn = ctx_->load_hsaco(opts_.kernel_dir + "/dsv41_tree_attn.hsaco");
+    (void)aux.mod_tree_attn.get_export("k_rope_tree_inplace");
+    (void)aux.mod_tree_attn.get_export("k_sparse_attn_mqa_wmma_tree");
+    (void)aux.mod_tree_attn.get_export("k_tree_comp_pack_nvfp4");
+    auto alloc_t = [&](size_t bytes) { return ctx_->alloc_buffer(std::max<size_t>(64, bytes), true, true); };
+    aux.b_tree_depths = alloc_t(16 * sizeof(int32_t));
+    aux.b_tree_parents = alloc_t(16 * sizeof(int32_t));
+    aux.b_tree_win_mask = alloc_t(16 * sizeof(uint32_t));
+    aux.b_tree_comp_mask_cr2 = alloc_t(16 * sizeof(uint32_t));
+    aux.b_tree_comp_mask_cr1 = alloc_t(16 * sizeof(uint32_t));
+    aux.b_tree_zero_mask = alloc_t(16 * sizeof(uint32_t));
+    std::memset(aux.b_tree_zero_mask.host_ptr(), 0, 16 * sizeof(uint32_t));
+    aux.b_tree_win_stash = alloc_t(static_cast<size_t>(Config::NUM_LAYERS) * 16u * HD * sizeof(uint16_t));
+    for (int k = 0; k < 4; ++k) aux.b_tree_comp_kv[k] = alloc_t(16u * Config::COMP_KV_SLOT_BYTES);
+    for (int k = 0; k < 3; ++k) {
+      aux.b_tree_comp_kv_f32[k] = alloc_t(16u * HD * sizeof(float));
+      aux.b_tree_comp_sc_f32[k] = alloc_t(16u * HD * sizeof(float));
+    }
+    aux.b_tree_comp_lat_l20 = alloc_t(16u * HD * sizeof(uint16_t));
+    aux.b_tree_commit_kv = alloc_t(16u * HD * sizeof(float));
+    aux.b_tree_commit_sc = alloc_t(16u * HD * sizeof(float));
+    aux.b_tree_commit_lat = alloc_t(16u * HD * sizeof(uint16_t));
+    aux.b_tree_prefix_cids_cr2 = alloc_t(16u * Config::INDEX_TOPK * sizeof(int32_t));
+    aux.b_tree_prefix_cids_cr1 = alloc_t(16u * Config::INDEX_TOPK * sizeof(int32_t));
+    for (int ri = 0; ri < 2; ++ri) {
+      aux.b_tree_cos_f32[ri] = alloc_t(16u * (Config::ROPE_DIM / 2) * sizeof(float));
+      aux.b_tree_sin_f32[ri] = alloc_t(16u * (Config::ROPE_DIM / 2) * sizeof(float));
+    }
+    aux.tree_ready = true;
+  }
+
+  aux.tree_last_start_pos = start_pos;
+  aux.tree_last_T = T;
+
+  // Populate tiny 16-row per-step RoPE cos/sin table so tree verification works at full 1M context
+  // even when table-free RoPE (DSV41_ROPE_CW=1) skips allocating b_rope_cos_f32!
+  // rope_sp = 2 + (start_pos & 1) preserves exact odd/even parity for cr=2 and ensures pos_u - 1 >= 1.
+  const int rope_sp = 2 + (start_pos & 1);
+  constexpr int kHalfRope = Config::ROPE_DIM / 2;
+  for (int ri = 0; ri < 2; ++ri) {
+    const auto* hf = static_cast<const double*>(b_cos_[ri].host_ptr());
+    auto* cd = static_cast<float*>(aux.b_tree_cos_f32[ri].host_ptr());
+    auto* sd = static_cast<float*>(aux.b_tree_sin_f32[ri].host_ptr());
+    for (int k = 0; k < 16; ++k) {
+      const int p_abs = std::max(0, start_pos - rope_sp + k);
+      const double pd = static_cast<double>(p_abs);
+      float* cr_row = cd + static_cast<size_t>(k) * kHalfRope;
+      float* sr_row = sd + static_cast<size_t>(k) * kHalfRope;
+      for (int i = 0; i < kHalfRope; ++i) {
+        const double ang = pd * hf[i];
+        cr_row[i] = static_cast<float>(std::cos(ang));
+        sr_row[i] = static_cast<float>(std::sin(ang));
+      }
+    }
+  }
+
+  const int hist_len = std::min(start_pos, WIN - 1);
+  const int win_base_pos = start_pos - hist_len;
+  auto* d_dep = static_cast<int32_t*>(aux.b_tree_depths.host_ptr());
+  auto* d_par = static_cast<int32_t*>(aux.b_tree_parents.host_ptr());
+  auto* d_wm  = static_cast<uint32_t*>(aux.b_tree_win_mask.host_ptr());
+  auto* d_cm2 = static_cast<uint32_t*>(aux.b_tree_comp_mask_cr2.host_ptr());
+  auto* d_cm1 = static_cast<uint32_t*>(aux.b_tree_comp_mask_cr1.host_ptr());
+
+  for (int t = 0; t < T; ++t) {
+    d_dep[t] = depths[t];
+    d_par[t] = parents[t];
+    uint32_t anc = 0u;
+    uint32_t anc_odd = 0u;
+    int u = t;
+    while (u >= 0) {
+      anc |= (1u << u);
+      if (((start_pos + depths[u]) & 1) == 1) anc_odd |= (1u << u);
+      u = parents[u];
+    }
+    const int pos_t = start_pos + depths[t];
+    const int w_begin = std::max(0, pos_t - WIN + 1);
+    const int pref_begin = std::clamp(w_begin - win_base_pos, 0, hist_len);
+    d_wm[t] = (static_cast<uint32_t>(pref_begin) << 16) | (anc & 0xFFFFu);
+    d_cm1[t] = anc;
+    d_cm2[t] = anc_odd;
+  }
+
+  ctx_->sync();
+  weights_.embed().gather_hc_bf16(tokens, T, Config::HC_MULT, static_cast<uint16_t*>(b_h_.host_ptr()));
+
+  if (engram_.ready()) {
+    std::vector<int64_t> comp_toks(static_cast<size_t>(T));
+    for (int t = 0; t < T; ++t) comp_toks[static_cast<size_t>(t)] = engram_.compress_token(tokens[t]);
+    std::vector<std::array<int64_t, 4>> tails(static_cast<size_t>(T));
+    const int hsz = static_cast<int>(st.engram_hist.size());
+    for (int t = 0; t < T; ++t) {
+      std::array<int64_t, 4> tail{-1, -1, -1, -1};
+      int u = t;
+      int hist_back = 0;
+      for (int k = 0; k < 4; ++k) {
+        if (u >= 0) {
+          tail[static_cast<size_t>(k)] = comp_toks[static_cast<size_t>(u)];
+          u = parents[u];
+        } else {
+          const int hi = hsz - 1 - hist_back;
+          ++hist_back;
+          tail[static_cast<size_t>(k)] = (hi >= 0) ? st.engram_hist[static_cast<size_t>(hi)] : -1;
+        }
+      }
+      tails[static_cast<size_t>(t)] = tail;
+    }
+    engram_.start_read_batch_tails_async(tails.data(), T);
+  }
+
+  aux.pending_graph_t = T;
+  ensure_graphs_slot0();
+  auto& gs = aux.verify_graphs[static_cast<size_t>(T)];
+
+  const size_t win_slot_off = static_cast<size_t>(slot) * win_kv_slot_bytes();
+  const size_t stash_layer_bytes = 16u * HD * sizeof(uint16_t);
+  const size_t carry_slot_off = static_cast<size_t>(slot) * comp_carry_slot_bytes();
+
+  const int pref_comp_cr2 = start_pos / 2;
+  const int pref_comp_cr1 = start_pos;
+  if (pref_comp_cr2 > 0 && pref_comp_cr2 <= Config::INDEX_TOPK) {
+    auto* c2 = static_cast<int32_t*>(aux.b_tree_prefix_cids_cr2.host_ptr());
+    for (int t = 0; t < T; ++t) {
+      int32_t* row = c2 + static_cast<size_t>(t) * pref_comp_cr2;
+      for (int j = 0; j < pref_comp_cr2; ++j) row[j] = j;
+    }
+  }
+  if (pref_comp_cr1 > 0 && pref_comp_cr1 <= Config::INDEX_TOPK) {
+    auto* c1 = static_cast<int32_t*>(aux.b_tree_prefix_cids_cr1.host_ptr());
+    for (int t = 0; t < T; ++t) {
+      int32_t* row = c1 + static_cast<size_t>(t) * pref_comp_cr1;
+      for (int j = 0; j < pref_comp_cr1; ++j) row[j] = j;
+    }
+  }
+
+  auto run_layer_tree = [&](int l) {
+    const auto& lw = weights_.layer(l);
+    const int cr = Config::compress_ratio(l);
+    const int rope_idx = (cr == 0) ? 0 : 1;
+
+    gs.pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+
+    // Tree-depth forward RoPE on K [T, 1, 512] (Q RoPE fused in-register inside k_sparse_attn_mqa_wmma_tree!)
+    {
+      hrx_buffer_ref_t refs[4] = {
+          b_kv_.ref(), aux.b_tree_cos_f32[rope_idx].ref(),
+          aux.b_tree_sin_f32[rope_idx].ref(), aux.b_tree_depths.ref(),
+      };
+      struct __attribute__((packed)) RC { int32_t T, H, D, rdim, sp, inv; } rc{T, 1, HD, Config::ROPE_DIM, rope_sp, 0};
+      ctx_->dispatch(aux.mod_tree_attn, "k_rope_tree_inplace",
+                     1u, static_cast<uint32_t>(T), 1u,
+                     refs, 4, &rc, sizeof(rc), 32u, 1u, 1u);
+    }
+
+    ctx_->copy_d2d(b_kv_, 0, aux.b_tree_win_stash, static_cast<size_t>(l) * stash_layer_bytes,
+                   static_cast<size_t>(T) * HD * sizeof(uint16_t));
+    if (hist_len > 0) {
+      ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_kv_pool_[static_cast<size_t>(l)], win_slot_off,
+                            b_kv_, 0, hist_len, T, HD, win_base_pos, WIN);
+    } else {
+      ctx_->copy_d2d(b_kv_, 0, aux.b_win_hist, 0, static_cast<size_t>(T) * HD * sizeof(uint16_t));
+    }
+
+    int n_pref_comp = 0;
+    int kv_src = 0;
+    size_t comp_slot_off = 0;
+    const htr::HrxBuffer* pref_cids_buf = (cr == 2) ? &aux.b_tree_prefix_cids_cr2 : &aux.b_tree_prefix_cids_cr1;
+
+    if (cr > 0) {
+      kv_src = Config::kv_source_idx(l);
+      comp_slot_off = static_cast<size_t>(slot) * comp_kv_slot_bytes(kv_src);
+      const size_t idx_k_slot_off = static_cast<size_t>(slot) * idx_k_slot_bytes(kv_src);
+      const int pref_comp = (cr == 2) ? pref_comp_cr2 : pref_comp_cr1;
+
+      if (lw.has_compressor) {
+        if (cr == 1) {
+          ops_.bf16_linear(*ctx_, aux.b_tree_comp_lat_l20, 0, b_x_, 0, lw.comp_wkv, 0, T, HD, D, true);
+          ops_.rmsnorm(*ctx_, aux.b_tree_comp_lat_l20, 0, aux.b_tree_comp_lat_l20, 0, lw.comp_norm, T, HD, Config::RMS_EPS);
+          hrx_buffer_ref_t refs[11] = {
+              aux.b_tree_comp_kv[3].ref(),
+              aux.b_tree_comp_kv_f32[0].ref(), aux.b_tree_comp_sc_f32[0].ref(),
+              aux.b_tree_comp_lat_l20.ref(),
+              comp_carry_kv_pool_[0].ref(), comp_carry_sc_pool_[0].ref(),
+              lw.comp_norm.ref(),
+              aux.b_tree_cos_f32[1].ref(), aux.b_tree_sin_f32[1].ref(),
+              aux.b_tree_parents.ref(), aux.b_tree_depths.ref(),
+          };
+          struct __attribute__((packed)) PC { int32_t T, D, cr, sp; float eps; } pc{T, HD, 1, rope_sp, Config::RMS_EPS};
+          ctx_->dispatch(aux.mod_tree_attn, "k_tree_comp_pack_nvfp4",
+                         static_cast<uint32_t>(T), 1u, 1u, refs, 11, &pc, sizeof(pc), 32u, 1u, 1u);
+        } else {
+          ops_.bf16_linear(*ctx_, aux.b_tree_comp_kv_f32[kv_src], 0, b_x_, 0, lw.comp_wkv, 0, T, HD, D, false);
+          ops_.bf16_linear(*ctx_, aux.b_tree_comp_sc_f32[kv_src], 0, b_x_, 0, lw.comp_wgate, 0, T, HD, D, false);
+          hrx_buffer_ref_t refs[11] = {
+              aux.b_tree_comp_kv[kv_src].ref(),
+              aux.b_tree_comp_kv_f32[kv_src].ref(), aux.b_tree_comp_sc_f32[kv_src].ref(),
+              aux.b_tree_comp_lat_l20.ref(),
+              comp_carry_kv_pool_[kv_src].ref(carry_slot_off),
+              comp_carry_sc_pool_[kv_src].ref(carry_slot_off),
+              lw.comp_norm.ref(),
+              aux.b_tree_cos_f32[1].ref(), aux.b_tree_sin_f32[1].ref(),
+              aux.b_tree_parents.ref(), aux.b_tree_depths.ref(),
+          };
+          struct __attribute__((packed)) PC { int32_t T, D, cr, sp; float eps; } pc{T, HD, 2, rope_sp, Config::RMS_EPS};
+          ctx_->dispatch(aux.mod_tree_attn, "k_tree_comp_pack_nvfp4",
+                         static_cast<uint32_t>(T), 1u, 1u, refs, 11, &pc, sizeof(pc), 32u, 1u, 1u);
+        }
+      }
+
+      if (pref_comp > 0) {
+        if (pref_comp <= Config::INDEX_TOPK) {
+          n_pref_comp = pref_comp;
+        } else {
+          n_pref_comp = Config::INDEX_TOPK;
+          pref_cids_buf = &b_comp_idxs_;
+          if (lw.has_indexer) {
+            ops_.bf16_linear(*ctx_, b_idx_q_, 0, b_qr_, 0, lw.idx_wq_b_bf16, 0,
+                             T, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true);
+            ops_.bf16_linear(*ctx_, b_idx_w_, 0, b_x_, 0, lw.idx_weights_proj, 0,
+                             T, Config::INDEX_N_HEADS, D, false);
+            {
+              hrx_buffer_ref_t rrefs[4] = {
+                  b_idx_q_.ref(), aux.b_tree_cos_f32[1].ref(),
+                  aux.b_tree_sin_f32[1].ref(), aux.b_tree_depths.ref(),
+              };
+              struct __attribute__((packed)) RC { int32_t T, H, D, rdim, sp, inv; } rc{
+                  T, Config::INDEX_N_HEADS, Config::INDEX_HEAD_DIM, Config::ROPE_DIM, rope_sp, 0};
+              ctx_->dispatch(aux.mod_tree_attn, "k_rope_tree_inplace",
+                             static_cast<uint32_t>(Config::INDEX_N_HEADS), static_cast<uint32_t>(T), 1u,
+                             rrefs, 4, &rc, sizeof(rc), 32u, 1u, 1u);
+            }
+            ops_.indexer_scores(*ctx_, b_idx_scores_, b_idx_q_,
+                                idx_k_pool_[static_cast<size_t>(kv_src)], b_idx_w_,
+                                nullptr, T, pref_comp, start_pos, cr, idx_k_slot_off, true);
+            ops_.indexer_topk_causal(*ctx_, b_comp_idxs_, b_idx_scores_,
+                                     T, pref_comp, n_pref_comp, start_pos, cr, 0);
+          }
+        }
+      }
+    }
+
+    // Exact WMMA Tree Sparse Attention (1 WG per tree node across ALL 64 heads + fused fwd Q-RoPE!)
+    {
+      const htr::HrxBuffer& comp_mask_buf =
+          (cr == 0) ? aux.b_tree_zero_mask : ((cr == 2) ? aux.b_tree_comp_mask_cr2 : aux.b_tree_comp_mask_cr1);
+      hrx_buffer_ref_t refs[12] = {
+          b_attn_o_.ref(),
+          b_q_.ref(),
+          aux.b_win_hist.ref(),
+          comp_kv_pool_[static_cast<size_t>(kv_src)].ref(comp_slot_off),
+          aux.b_tree_comp_kv[kv_src].ref(),
+          pref_cids_buf->ref(),
+          lw.attn_sink.ref(),
+          aux.b_tree_cos_f32[rope_idx].ref(),
+          aux.b_tree_sin_f32[rope_idx].ref(),
+          aux.b_tree_depths.ref(),
+          aux.b_tree_win_mask.ref(),
+          comp_mask_buf.ref(),
+      };
+      struct __attribute__((packed)) AC {
+        int32_t T, H, D, hist_len, n_prefix_comp, start_pos;
+        float scale;
+      } ac{T, H, HD, hist_len, n_pref_comp, rope_sp, attn_scale};
+      ctx_->dispatch(aux.mod_tree_attn, "k_sparse_attn_mqa_wmma_tree",
+                     static_cast<uint32_t>((H + 63) / 64), static_cast<uint32_t>(T), 1u,
+                     refs, 12, &ac, sizeof(ac), 512u, 1u, 1u);
+    }
+
+    {
+      hrx_buffer_ref_t refs[4] = {
+          b_attn_o_.ref(), aux.b_tree_cos_f32[rope_idx].ref(),
+          aux.b_tree_sin_f32[rope_idx].ref(), aux.b_tree_depths.ref(),
+      };
+      struct __attribute__((packed)) RC { int32_t T, H, D, rdim, sp, inv; } rc{T, H, HD, Config::ROPE_DIM, rope_sp, 1};
+      ctx_->dispatch(aux.mod_tree_attn, "k_rope_tree_inplace",
+                     static_cast<uint32_t>(H), static_cast<uint32_t>(T), 1u,
+                     refs, 4, &rc, sizeof(rc), 32u, 1u, 1u);
+    }
+
+    gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+  };
+
+  if (n_layers > 0) run_layer_tree(0);
+  if (engram_.ready() && n_layers > 1 && weights_.layer(1).has_engram) {
+    ctx_->flush();
+    const auto& rows0 = engram_.wait_and_get(0);
+    if (!engram_.last_used_direct(0)) {
+      std::memcpy(b_eng_in_.host_ptr(), rows0.data(), rows0.size() * sizeof(uint16_t));
+    }
+  }
+  for (int l = 1; l < std::min(14, n_layers); ++l) run_layer_tree(l);
+  if (engram_.ready() && n_layers > 14 && weights_.layer(14).has_engram) {
+    ctx_->flush();
+    const auto& rows1 = engram_.wait_and_get(1);
+    if (!engram_.last_used_direct(1)) {
+      std::memcpy(aux.b_eng_in_l14.host_ptr(), rows1.data(), rows1.size() * sizeof(uint16_t));
+    }
+  }
+  for (int l = 14; l < n_layers; ++l) run_layer_tree(l);
+
+  ctx_->sync();
+  if (out_logits_t) {
+    std::memcpy(out_logits_t, b_logits_.host_ptr(),
+                static_cast<size_t>(T) * Config::VOCAB_SIZE * sizeof(float));
+  }
+}
+
+void Dsv41Engine::commit_tree_path(int slot, const int32_t* tokens, const int32_t* path_nodes, int L) {
+  if (slot < 0 || slot >= max_seqs_ || L < 1 || L > 16) {
+    throw std::runtime_error("Dsv41Engine::commit_tree_path: invalid slot or L");
+  }
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr int WIN = Config::SLIDING_WINDOW;
+  auto& st = slots_[static_cast<size_t>(slot)];
+  auto& aux = get_aux(this);
+  const int start_pos = aux.tree_last_start_pos;
+  const int n_layers = weights_.loaded_layers();
+  const size_t win_slot_off = static_cast<size_t>(slot) * win_kv_slot_bytes();
+  const size_t row_bytes_bf16 = static_cast<size_t>(HD) * sizeof(uint16_t);
+  const size_t stash_layer_bytes = 16u * row_bytes_bf16;
+
+  const auto* stash_base = static_cast<const uint8_t*>(aux.b_tree_win_stash.host_ptr());
+  for (int l = 0; l < n_layers; ++l) {
+    const uint8_t* lsrc = stash_base + static_cast<size_t>(l) * stash_layer_bytes;
+    uint8_t* ldst = static_cast<uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + win_slot_off;
+    for (int k = 0; k < L; ++k) {
+      const int u = path_nodes[k];
+      const int rslot = (start_pos + k) & (WIN - 1);
+      std::memcpy(ldst + static_cast<size_t>(rslot) * row_bytes_bf16,
+                  lsrc + static_cast<size_t>(u) * row_bytes_bf16,
+                  row_bytes_bf16);
+    }
+  }
+
+  const int src_layers[4] = {2, 8, 14, 20};
+  const size_t vec_f32_bytes = static_cast<size_t>(HD) * sizeof(float);
+  const size_t carry_slot_off = static_cast<size_t>(slot) * comp_carry_slot_bytes();
+
+  for (int kv_src = 0; kv_src < 4; ++kv_src) {
+    const int l = src_layers[kv_src];
+    if (l >= n_layers) continue;
+    const auto& lw = weights_.layer(l);
+    const int cr = Config::compress_ratio(l);
+    const size_t comp_slot_off = static_cast<size_t>(slot) * comp_kv_slot_bytes(kv_src);
+    const size_t idx_k_slot_off = static_cast<size_t>(slot) * idx_k_slot_bytes(kv_src);
+    const int lat_start_slot = start_pos / cr;
+    int lat_count = 0;
+
+    if (cr == 1) {
+      const auto* s_lat = static_cast<const uint8_t*>(aux.b_tree_comp_lat_l20.host_ptr());
+      auto* d_lat = static_cast<uint8_t*>(aux.b_tree_commit_lat.host_ptr());
+      for (int k = 0; k < L; ++k) {
+        std::memcpy(d_lat + static_cast<size_t>(k) * row_bytes_bf16,
+                    s_lat + static_cast<size_t>(path_nodes[k]) * row_bytes_bf16,
+                    row_bytes_bf16);
+      }
+      lat_count = L;
+    } else {
+      const auto* s_kv = static_cast<const uint8_t*>(aux.b_tree_comp_kv_f32[kv_src].host_ptr());
+      const auto* s_sc = static_cast<const uint8_t*>(aux.b_tree_comp_sc_f32[kv_src].host_ptr());
+      auto* d_kv = static_cast<uint8_t*>(aux.b_tree_commit_kv.host_ptr());
+      auto* d_sc = static_cast<uint8_t*>(aux.b_tree_commit_sc.host_ptr());
+      for (int k = 0; k < L; ++k) {
+        const int u = path_nodes[k];
+        std::memcpy(d_kv + static_cast<size_t>(k) * vec_f32_bytes,
+                    s_kv + static_cast<size_t>(u) * vec_f32_bytes, vec_f32_bytes);
+        std::memcpy(d_sc + static_cast<size_t>(k) * vec_f32_bytes,
+                    s_sc + static_cast<size_t>(u) * vec_f32_bytes, vec_f32_bytes);
+      }
+      const int has_carry = (start_pos & 1);
+      const int avail = has_carry + L;
+      lat_count = avail / 2;
+      if (lat_count > 0) {
+        ops_.compressor_pool2_batch(*ctx_, aux.b_tree_commit_lat, 0, aux.b_tree_commit_kv, aux.b_tree_commit_sc,
+                                    comp_carry_kv_pool_[static_cast<size_t>(kv_src)],
+                                    comp_carry_sc_pool_[static_cast<size_t>(kv_src)],
+                                    lw.comp_norm, lat_count, has_carry, HD, Config::RMS_EPS,
+                                    carry_slot_off);
+      }
+      for (int k = 0; k < L; ++k) {
+        const int p = start_pos + k;
+        if ((p & 1) == 0) {
+          const int rslot = (p >> 1) & (kCarryRingSlots - 1);
+          ctx_->copy_d2d(aux.b_tree_commit_kv, static_cast<size_t>(k) * vec_f32_bytes,
+                         aux.carry_kv_ring[static_cast<size_t>(slot)][static_cast<size_t>(kv_src)],
+                         static_cast<size_t>(rslot) * vec_f32_bytes, vec_f32_bytes);
+          ctx_->copy_d2d(aux.b_tree_commit_sc, static_cast<size_t>(k) * vec_f32_bytes,
+                         aux.carry_sc_ring[static_cast<size_t>(slot)][static_cast<size_t>(kv_src)],
+                         static_cast<size_t>(rslot) * vec_f32_bytes, vec_f32_bytes);
+          aux.carry_ring_pos[static_cast<size_t>(slot)][static_cast<size_t>(rslot)] = p;
+        }
+      }
+      if ((avail & 1) == 1) {
+        ctx_->copy_d2d(aux.b_tree_commit_kv, static_cast<size_t>(L - 1) * vec_f32_bytes,
+                       comp_carry_kv_pool_[static_cast<size_t>(kv_src)], carry_slot_off, vec_f32_bytes);
+        ctx_->copy_d2d(aux.b_tree_commit_sc, static_cast<size_t>(L - 1) * vec_f32_bytes,
+                       comp_carry_sc_pool_[static_cast<size_t>(kv_src)], carry_slot_off, vec_f32_bytes);
+      }
+    }
+
+    if (lat_count > 0) {
+      ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src)],
+                         comp_slot_off + static_cast<size_t>(lat_start_slot) * Config::COMP_KV_SLOT_BYTES,
+                         aux.b_tree_commit_lat, 0, b_cos_[1], lat_count, HD, lat_start_slot * cr, cr);
+      if (lw.has_indexer_kv) {
+        ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, aux.b_tree_commit_lat, 0, lw.idx_wk, 0,
+                         lat_count, Config::INDEX_HEAD_DIM, HD, true);
+        ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src)],
+                                      idx_k_slot_off + static_cast<size_t>(lat_start_slot) * Config::IDX_K_SLOT_BYTES,
+                                      b_idx_k_tmp_, 0, lw.idx_k_norm, b_cos_[1],
+                                      lat_count, lat_start_slot * cr, cr, Config::RMS_EPS);
+      }
+    }
+    ctx_->sync();
+  }
+
+  if (dspark_ready() && n_layers > Config::DSPARK_TARGET_LAYERS[2]) {
+    constexpr size_t mh_row_bytes = static_cast<size_t>(3 * Config::HIDDEN_SIZE) * sizeof(uint16_t);
+    auto* mh = static_cast<uint8_t*>(dspark_->main_hiddens_buf_mut().host_ptr());
+    std::vector<uint8_t> tmp(static_cast<size_t>(L) * mh_row_bytes);
+    for (int k = 0; k < L; ++k) {
+      std::memcpy(tmp.data() + static_cast<size_t>(k) * mh_row_bytes,
+                  mh + static_cast<size_t>(path_nodes[k]) * mh_row_bytes,
+                  mh_row_bytes);
+    }
+    std::memcpy(mh, tmp.data(), tmp.size());
+    dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), slot, L, start_pos, b_cos_[0], 0);
+  }
+
+  std::vector<int32_t> win_toks(static_cast<size_t>(L));
+  for (int k = 0; k < L; ++k) win_toks[static_cast<size_t>(k)] = tokens[path_nodes[k]];
+  push_slot_engram_hist(slot, win_toks.data(), L);
+  st.cur_pos = start_pos + L;
 }
 
 }  // namespace dsv41

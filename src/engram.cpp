@@ -502,10 +502,18 @@ void EngramReader::free_layer_lru(int li) {
 void EngramReader::init_lru(size_t cache_mib) {
   free_lru();
   if (cache_mib == 0) return;
-  // SlackTier LRU: L14 runs async behind L0..L13 (~2.4s prefill / ~14ms decode slack = 0 ms stall uncached!).
-  // Give 100% of the LRU budget to critical-path L1 (doubles L1 hot-row capacity for free!).
-  init_layer_lru(0, cache_mib << 20);
-  init_layer_lru(1, 0);
+  // Split LRU budget between L1 and L14 (default 60% L1 / 40% L14; override via DSV41_ENGRAM_L14_PCT=0..80).
+  // L14=0 assumed NVMe reads always finish within ~14 ms L0..L13 slack, which breaks under sustained serving
+  // on DRAM-less HMB SSDs (r_await=50-518 ms) and stalls every decode step 2x+.
+  int l14_pct = 40;
+  if (const char* e = std::getenv("DSV41_ENGRAM_L14_PCT"); e && *e) {
+    l14_pct = std::max(0, std::min(80, std::atoi(e)));
+  }
+  const size_t total_bytes = cache_mib << 20;
+  const size_t l14_bytes = (total_bytes * static_cast<size_t>(l14_pct)) / 100u;
+  const size_t l1_bytes = total_bytes - l14_bytes;
+  init_layer_lru(0, l1_bytes);
+  init_layer_lru(1, l14_bytes);
 }
 
 void EngramReader::free_lru() {
