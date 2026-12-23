@@ -2,6 +2,16 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
+## Unreleased (post-`0.0.1`)
+
+- **Native `1.65 bpw` (`k4=7` + `k4=12`) Wave32-SoA MoE kernels & fail-fast loader (`kernels/htr_w11_moe.loom`, `src/dsv41_weights.cpp`, `src/htr_w11_kernels.hpp`, `Makefile`, `audit_isa.py`):**
+  - Added fast bit-exact `n_load=2` trellis decoders for `k4=7` (`K1.75`, 21 ops) in `w13` + `w2` and `k4=12` (`K3.00`, 29 ops via `v_perm_b32`) in `w2` across all Wave32-SoA MoE kernels (`soa_moe_gemv_kswitch`, `soa_moe_dedup_kswitch`, `w1w3_c64/c128/c256/c256_w32_soa`, `qraw_c64/c128/c256_soa`, `t16_soa_iu8`, `m3_32x128_soa_iu8`).
+  - Zero VGPR occupancy cliff regressions on `gfx1151` (`LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1`): `qraw_c128_soa=96V`, `qraw_c256_soa=92V`, `w1w3_c256_w32_soa=96V` (`28.5 KiB`), `soa_moe_gemv_kswitch=95V`, `soa_moe_dedup_kswitch=192V` (`0` spills, `0` scratch, `0` LDS overflow).
+  - Replaced the silent `[SOA_MOE]` pool skip with authoritative `.meta` validation (`HTR_W11_K4_SOA_W13_MASK=0x0005F0`, `HTR_W11_K4_SOA_W2_MASK=0x0015F0`), fail-fast `std::runtime_error` on unsupported `k4`/OOB/unaligned pools, and a detailed `[SOA_MOE]` boot banner (`86/86` pools / `31,488` experts repacked in-place for `1.65 bpw`).
+  - Switched `EmbedRowCache` to the lean `96 MiB` Top-8K hot-RAM + SSD-cache default (`-1.14 GiB` RAM vs full resident; `DSV41_EMBED_SSD_CACHE=0` to opt back in) and fixed two `kSlots` vs `tags_.size()` indexing bugs.
+  - Upgraded `audit_isa.py` with `v_wmma_i32_16x16x16_iu8` `neg_lo/neg_hi` verification, hot MoE VGPR cliff enforcement (`<=96` / `<=192`), and non-zero exit on audit failure.
+  - Verified full 1M-context × 2-slot `DeepSeek-V4.1-Flash-1214-HTR-1.65BPW` serving on 128 GB Strix Halo (`--engram-cache-mib 1024 --prefix-cache-mib 256 --kv-cache-dir /var/cache/dsv41-kv --kv-cache-gb 32`, `+3.19 GiB` `MemAvailable` free, `39.84 tok/s` Greedy E2E / `37.53 tok/s` `T=1.0` E2E on 8-prompt × 256-token suite, up to `52.27 tok/s` greedy Python codegen).
+
 ## 0.0.1 — 2026-12-23
 
 Speculative decoding, Dynamic Tree-Shrink DP & LM4 W-TinyLFU Engram serving throughput release on AMD Strix Halo (`gfx1151`), zero weight mutation:

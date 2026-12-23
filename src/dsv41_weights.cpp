@@ -193,10 +193,10 @@ void EmbedRowCache::open(const std::string& shard_path, uint64_t file_offset,
   hidden_size_ = hidden_size;
   row_bytes_ = static_cast<size_t>(hidden_size) * sizeof(uint16_t);
 
-  // Wave 6 perf: default to full host-RAM resident embedding table (1.23 GiB, eliminates
-  // ~28 ms @ T=512 and ~58 ms @ T=1024 of serial NVMe pread stalls). Opt in to SSD cache via DSV41_EMBED_SSD_CACHE=1.
+  // Lean default: Top-8K lock-free hot RAM (80 MiB) + SSD cache slots (16 MiB) = 96 MiB total
+  // instead of 1,262.5 MiB full host-RAM resident (-1.14 GiB RAM). Opt in to full resident via DSV41_EMBED_SSD_CACHE=0.
   const char* ssd_env = std::getenv("DSV41_EMBED_SSD_CACHE");
-  const bool use_ssd_cache = (ssd_env && *ssd_env && std::atoi(ssd_env) != 0);
+  const bool use_ssd_cache = !(ssd_env && *ssd_env && std::atoi(ssd_env) == 0);
   if (!use_ssd_cache) {
     const size_t total_bytes = static_cast<size_t>(vocab_size_) * row_bytes_;
     tags_.clear();
@@ -357,7 +357,7 @@ void EmbedRowCache::gather_hc_bf16(const int32_t* token_ids, int T, int hc_mult,
   // Collect unique uncached (slot, tid) misses so we can pread in parallel without races.
   if (T >= 128) {
     std::vector<std::pair<int, int32_t>> misses;
-    std::vector<int32_t> planned(kSlots, -1);
+    std::vector<int32_t> planned(tags_.size(), -1);
     for (int t = 0; t < T; ++t) {
       int32_t tid = token_ids[t];
       if (tid < 0 || tid >= vocab_size_) {
@@ -414,8 +414,9 @@ void EmbedRowCache::gather_hc_bf16(const int32_t* token_ids, int T, int hc_mult,
       const int t1 = std::min(T, t0 + chunk);
       if (t0 >= t1) break;
       thrs.emplace_back([&, t0, t1]() {
+        const int n_slots = static_cast<int>(tags_.size());
         for (int t = t0; t < t1; ++t) {
-          const int slot = token_ids[t] % kSlots;
+          const int slot = token_ids[t] % n_slots;
           const uint8_t* slot_ptr = data_.data() + static_cast<size_t>(slot) * row_bytes_;
           uint16_t* row_dst = dst_h_bf16 + static_cast<size_t>(t) * h_row_elems;
           for (int m = 0; m < hc_mult; ++m) {
@@ -1126,24 +1127,86 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
   }();
   if (soa_moe) {
     auto t_sm0 = std::chrono::steady_clock::now();
-    std::vector<HtrW11MoePool*> pools;
-    for (auto& lw : layers_) {
-      if (lw.moe.w13.valid()) pools.push_back(&lw.moe.w13);
-      if (lw.moe.w2.valid())  pools.push_back(&lw.moe.w2);
+    struct PoolJob {
+      HtrW11MoePool* pool;
+      bool is_w13;
+      int layer_idx;
+      bool is_draft;
+    };
+    std::vector<PoolJob> pools;
+    for (int l = 0; l < static_cast<int>(layers_.size()); ++l) {
+      if (layers_[static_cast<size_t>(l)].moe.w13.valid())
+        pools.push_back({&layers_[static_cast<size_t>(l)].moe.w13, true, l, false});
+      if (layers_[static_cast<size_t>(l)].moe.w2.valid())
+        pools.push_back({&layers_[static_cast<size_t>(l)].moe.w2, false, l, false});
     }
     static const bool no_soa_dspark_moe = []() {
       const char* e = std::getenv("DSV41_NO_SOA_DSPARK");
       return e && *e && std::atoi(e) != 0;
     }();
     if (!no_soa_dspark_moe && dspark_.loaded) {
-      for (auto& dw : dspark_.layers) {
-        if (dw.moe.w13.valid()) pools.push_back(&dw.moe.w13);
-        if (dw.moe.w2.valid())  pools.push_back(&dw.moe.w2);
+      for (int l = 0; l < static_cast<int>(dspark_.layers.size()); ++l) {
+        if (dspark_.layers[static_cast<size_t>(l)].moe.w13.valid())
+          pools.push_back({&dspark_.layers[static_cast<size_t>(l)].moe.w13, true, l, true});
+        if (dspark_.layers[static_cast<size_t>(l)].moe.w2.valid())
+          pools.push_back({&dspark_.layers[static_cast<size_t>(l)].moe.w2, false, l, true});
+      }
+    }
+    // Fail-fast authoritative .meta validation across all pools BEFORE repacking (zero silent skips!)
+    uint32_t model_w13_mask = 0u, model_w2_mask = 0u;
+    size_t k7_w13 = 0, k7_w2 = 0, k12_w2 = 0;
+    for (const auto& pj : pools) {
+      HtrW11MoePool* pool = pj.pool;
+      if ((pool->M % 64) != 0 || (pool->N % 256) != 0) {
+        throw std::runtime_error(
+            "[SOA_MOE] pool alignment error: " + std::string(pj.is_draft ? "draft." : "") +
+            "L" + std::to_string(pj.layer_idx) + (pj.is_w13 ? ".w13" : ".w2") +
+            " M=" + std::to_string(pool->M) + " N=" + std::to_string(pool->N));
+      }
+      const uint32_t mt = static_cast<uint32_t>(pool->M / 16);
+      const uint32_t nt = static_cast<uint32_t>(pool->N / 16);
+      const uint64_t total_words = pool->qweight_pool.size() / sizeof(uint32_t);
+      const uint64_t* meta = static_cast<const uint64_t*>(pool->meta.host_ptr());
+      const uint32_t allowed_mask = pj.is_w13 ? HTR_W11_K4_SOA_W13_MASK : HTR_W11_K4_SOA_W2_MASK;
+      pool->k4_mask = 0u;
+      pool->k4_hist.fill(0u);
+      for (int e_idx = 0; e_idx < pool->E; ++e_idx) {
+        const int k4 = static_cast<int>(meta[e_idx * 2 + 1] & 0xFFu);
+        if (k4 <= 0 || k4 >= 31 || ((allowed_mask >> k4) & 1u) == 0u) {
+          char hexbuf[16];
+          std::snprintf(hexbuf, sizeof(hexbuf), "0x%06X", allowed_mask);
+          throw std::runtime_error(
+              "[SOA_MOE] unsupported k4=" + std::to_string(k4) + " in " +
+              std::string(pj.is_draft ? "draft." : "") + "L" + std::to_string(pj.layer_idx) +
+              (pj.is_w13 ? ".w13" : ".w2") + " expert=" + std::to_string(e_idx) +
+              " (allowed_mask=" + std::string(hexbuf) + ")");
+        }
+        const uint64_t woff = meta[e_idx * 2 + 0];
+        const uint64_t e_words = uint64_t(mt) * uint64_t(nt) * uint64_t(2 * k4);
+        if ((woff & 3u) != 0u || woff + e_words > total_words) {
+          throw std::runtime_error(
+              "[SOA_MOE] pool OOB/unaligned expert in " +
+              std::string(pj.is_draft ? "draft." : "") + "L" + std::to_string(pj.layer_idx) +
+              (pj.is_w13 ? ".w13" : ".w2") + " expert=" + std::to_string(e_idx) +
+              " woff=" + std::to_string(woff) + " e_words=" + std::to_string(e_words) +
+              " total_words=" + std::to_string(total_words));
+        }
+        pool->k4_mask |= (1u << k4);
+        pool->k4_hist[static_cast<size_t>(k4)]++;
+      }
+      if (!pj.is_draft) {
+        if (pj.is_w13) {
+          model_w13_mask |= pool->k4_mask;
+          k7_w13 += pool->k4_hist[7];
+        } else {
+          model_w2_mask |= pool->k4_mask;
+          k7_w2 += pool->k4_hist[7];
+          k12_w2 += pool->k4_hist[12];
+        }
       }
     }
     std::atomic<size_t> next_p{0};
     std::atomic<size_t> n_exp_done{0};
-    std::atomic<bool> any_bad{false};
     std::vector<std::thread> sth;
     const int nw = std::max(1, std::min(num_threads, static_cast<int>(pools.size())));
     for (int wi = 0; wi < nw; ++wi) {
@@ -1151,22 +1214,11 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
         while (true) {
           size_t pi = next_p.fetch_add(1, std::memory_order_relaxed);
           if (pi >= pools.size()) break;
-          HtrW11MoePool* pool = pools[pi];
-          if ((pool->M % 64) != 0 || (pool->N % 256) != 0) { any_bad = true; continue; }
+          HtrW11MoePool* pool = pools[pi].pool;
           const uint32_t mt = static_cast<uint32_t>(pool->M / 16);
           const uint32_t nt = static_cast<uint32_t>(pool->N / 16);
-          const uint64_t total_words = pool->qweight_pool.size() / sizeof(uint32_t);
           uint32_t* qbase = static_cast<uint32_t*>(pool->qweight_pool.host_ptr());
           const uint64_t* meta = static_cast<const uint64_t*>(pool->meta.host_ptr());
-          bool ok = true;
-          for (int e_idx = 0; e_idx < pool->E; ++e_idx) {
-            const int k4 = static_cast<int>(meta[e_idx * 2 + 1] & 0xFFu);
-            if (!(k4 == 4 || k4 == 5 || k4 == 6 || k4 == 8 || k4 == 10)) { ok = false; break; }
-            const uint64_t woff = meta[e_idx * 2 + 0];
-            const uint64_t e_words = uint64_t(mt) * uint64_t(nt) * uint64_t(2 * k4);
-            if (woff + e_words > total_words) { ok = false; break; }
-          }
-          if (!ok) { any_bad = true; continue; }
           for (int e_idx = 0; e_idx < pool->E; ++e_idx) {
             const uint64_t woff = meta[e_idx * 2 + 0];
             const int k4 = static_cast<int>(meta[e_idx * 2 + 1] & 0xFFu);
@@ -1179,8 +1231,8 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
     }
     for (auto& th : sth) th.join();
     double sm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sm0).count();
-    std::printf("[SOA_MOE] repacked %zu pools (%zu experts) in %.2f s (any_bad=%d, 0 B extra RAM)\n",
-                pools.size(), n_exp_done.load(), sm_s, any_bad.load() ? 1 : 0);
+    std::printf("[SOA_MOE] repacked %zu pools (%zu experts) in %.2f s (w13_k4=0x%06X w2_k4=0x%06X k7_w13=%zu k7_w2=%zu k12_w2=%zu, 0 B extra RAM)\n",
+                pools.size(), n_exp_done.load(), sm_s, model_w13_mask, model_w2_mask, k7_w13, k7_w2, k12_w2);
   }
 
   // 5. Run tiny CPU transforms (eng_xk_w fusion & indexer.wq_b FP8->BF16 dequant).

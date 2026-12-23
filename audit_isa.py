@@ -1,7 +1,9 @@
 import shutil, subprocess, re, sys, tempfile, os
 
 bin_path = sys.argv[1] if len(sys.argv) > 1 else "./build/dsv41_ops.hsaco"
-dump_pat = sys.argv[2] if len(sys.argv) > 2 else None
+strict = ("--strict" in sys.argv[2:])
+dump_pat = next((a for a in sys.argv[2:] if a != "--strict"), None)
+
 
 def _find_llvm_tool(name):
     candidates = []
@@ -14,6 +16,7 @@ def _find_llvm_tool(name):
     if p:
         candidates.append(p)
     candidates.extend([
+        f"/opt/rocm/core-10.0/lib/llvm/bin/{name}",
         f"/opt/rocm/lib/llvm/bin/{name}",
         f"/opt/rocm/llvm/bin/{name}",
     ])
@@ -22,38 +25,53 @@ def _find_llvm_tool(name):
             return c
     return None
 
+
 objdump = _find_llvm_tool("llvm-objdump")
 readelf = _find_llvm_tool("llvm-readelf")
+nm_bin = _find_llvm_tool("llvm-nm")
 if not objdump or not readelf:
     print(f"[audit_isa] skipping {bin_path} (llvm-objdump/llvm-readelf not found in PATH or ROCM_PATH)")
     sys.exit(0)
 
-# Extract .hip_fatbin section and find embedded AMDGPU ELF(s)
+# Extract embedded AMDGPU ELF(s) (magic \x7fELF, e_machine == 224 = 0xe0 at offset 18)
 with open(bin_path, "rb") as f:
     data = f.read()
 
-# Find all AMDGPU ELFs (magic \x7fELF, e_machine == 224 = 0xe0 at offset 18)
 offs = []
 idx = 0
 while True:
     i = data.find(b"\x7fELF", idx)
-    if i < 0: break
-    if i + 20 < len(data) and data[i+18] == 0xe0 and data[i+19] == 0x00:
+    if i < 0:
+        break
+    if i + 20 < len(data) and data[i + 18] == 0xE0 and data[i + 19] == 0x00:
         offs.append(i)
     idx = i + 4
+
 
 def get(b, pat):
     m = re.search(pat, b)
     return m.group(1) if m else "?"
 
-keys = ["k_mxfp4_wmma_gemm", "k_fp8_wmma_gemm", "k_mxfp4_gemvILi1", "k_mxfp4_gemvILi6",
-        "k_mxfp4_batch_w1w3", "k_mxfp4_batch_w2", "k_fp8_grouped_wo_aILi1", "k_fp8_grouped_wo_aILi6",
-        "k_swiglu_actquant", "k_fp8_gemvILi1", "k_fp8_gemvILi6"]
+
+# Hot MoE kernels with hard RDNA 3.5 VGPR occupancy cliffs (16w/SIMD <= 96, 8w/SIMD <= 192)
+HOT_V96_EXACT = {
+    "htr_w11_moe_qraw_wmma_iu8_soa_kswitch",
+    "htr_w11_moe_qraw_wmma_iu8_c128_soa_kswitch",
+    "htr_w11_moe_qraw_wmma_iu8_c256_soa_kswitch",
+    "htr_w11_moe_w1w3_swiglu_rht128_iu8_soa_kswitch",
+    "htr_w11_moe_w1w3_swiglu_rht128_iu8_c128_soa_kswitch",
+    "htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_w32_soa_kswitch",
+    "htr_w11_moe_t16_soa_iu8",
+    "htr_w11_moe_m3_32x128_soa_iu8",
+    "htr_w11_soa_moe_gemv_kswitch",
+}
+HOT_V192_EXACT = {
+    "htr_w11_soa_moe_dedup_kswitch",
+}
 
 print(f"Found {len(offs)} AMDGPU device ELFs in {bin_path}")
-tot_k = bad_w = bad_sp = bad_priv = bad_scr = bad_div = 0
+tot_k = bad_w = bad_sp = bad_priv = bad_scr = bad_div = bad_neg = bad_v96 = bad_v192 = 0
 for ei, off in enumerate(offs):
-    # Estimate size until next __CLANG_OFFLOAD_BUNDLE__ or EOF
     nxt = data.find(b"__CLANG_OFFLOAD_BUNDLE__", off + 4)
     chunk = data[off:nxt] if nxt > 0 else data[off:]
     with tempfile.NamedTemporaryFile(prefix=f"dev_elf_{ei}_", suffix=".hsaco", delete=False) as tf:
@@ -62,17 +80,35 @@ for ei, off in enumerate(offs):
     try:
         note = subprocess.check_output([readelf, "-n", tmp], text=True, errors="ignore")
         out = subprocess.check_output([objdump, "-d", "--mcpu=gfx1151", tmp], text=True, errors="ignore")
+        sym_sizes = {}
+        if nm_bin:
+            nm_out = subprocess.check_output([nm_bin, "-S", tmp], text=True, errors="ignore")
+            for ln in nm_out.splitlines():
+                ps = ln.split()
+                if len(ps) >= 4:
+                    try:
+                        sym_sizes[ps[3]] = int(ps[1], 16)
+                    except ValueError:
+                        pass
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
     bad_scr += out.count("scratch_")
     bad_div += out.count("v_div_")
-    if dump_pat == "--summary":
-        cur_k = ""
-        for line in out.splitlines():
-            if line.endswith(">:"): cur_k = line
-            elif "scratch_" in line or "v_div_" in line:
+    cur_k = ""
+    for line in out.splitlines():
+        if line.endswith(">:"):
+            cur_k = line
+        else:
+            if dump_pat == "--summary" and ("scratch_" in line or "v_div_" in line):
                 print(f"BAD_OP {cur_k[:68]} -> {line.strip()[:56]}")
+            # Guardrail: every v_wmma_i32_16x16x16_iu8 must carry neg_lo:[1,0,0] neg_hi:[1,0,0]
+            if "v_wmma_i32_16x16x16_iu8" in line:
+                if "neg_lo:[1,0,0]" not in line or "neg_hi:[1,0,0]" not in line:
+                    bad_neg += 1
+                    print(f"BAD_WMMA_IU8_NEG {cur_k[:64]} -> {line.strip()}")
+
     ksec = note.split("amdhsa.kernels:")[1] if "amdhsa.kernels:" in note else note
     for b in re.split(r"\n  - ", ksec)[1:]:
         nm = get(b, r"\.name:\s*(\S+)")
@@ -86,48 +122,41 @@ for ei, off in enumerate(offs):
         ld = get(b, r"\.group_segment_fixed_size:\s*(\d+)")
         pr = get(b, r"\.private_segment_fixed_size:\s*(\d+)")
         wf = get(b, r"\.wavefront_size:\s*(\d+)")
-        if wf != "32": bad_w += 1; print(f"BAD_W64: {nm} w={wf}")
+        vg_i = int(vg) if vg.isdigit() else 0
+        if wf != "32":
+            bad_w += 1
+            print(f"BAD_W64: {nm} w={wf}")
         if (vs.isdigit() and int(vs) > 0) or (ss.isdigit() and int(ss) > 0):
-            bad_sp += 1; print(f"BAD_SPILL: {nm} vsp={vs} ssp={ss}")
+            bad_sp += 1
+            print(f"BAD_SPILL: {nm} vsp={vs} ssp={ss}")
         if pr.isdigit() and int(pr) > 0:
-            bad_priv += 1; print(f"BAD_PRIV: {nm} priv={pr}")
-        if dump_pat != "--summary" and any(k in nm for k in keys):
-            print(f"META {nm[:72]:72s} vgpr={vg:>3s} sgpr={sg:>3s} vsp={vs:>2s} ssp={ss:>2s} priv={pr:>3s} lds={ld:>5s} w={wf}")
-    if dump_pat != "--summary":
-        cur = None
-        counts = {}
+            bad_priv += 1
+            print(f"BAD_PRIV: {nm} priv={pr}")
+        if nm in HOT_V96_EXACT and vg_i > 96:
+            bad_v96 += 1
+            print(f"BAD_VGPR_CLIFF_96: {nm} vgpr={vg_i} (>96)")
+        if nm in HOT_V192_EXACT and vg_i > 192:
+            bad_v192 += 1
+            print(f"BAD_VGPR_CLIFF_192: {nm} vgpr={vg_i} (>192)")
+        if dump_pat != "--summary" and (
+            nm in HOT_V96_EXACT or nm in HOT_V192_EXACT or "w1w3_swiglu_rht128_iu8_c256_soa" in nm
+        ):
+            kb = sym_sizes.get(nm, 0) / 1024.0
+            print(f"META {nm[:60]:60s} vgpr={vg:>3s} sgpr={sg:>3s} lds={ld:>5s} text={kb:6.1f}KiB w={wf}")
+
+    if dump_pat and dump_pat != "--summary":
+        in_fn = False
         for line in out.splitlines():
             if line.endswith(">:"):
-                cur = line
-                if any(k in cur for k in keys):
-                    counts[cur] = {"wmma":0,"dual_dot2":0,"dot2":0,"perm":0,"mov":0,"ds_load":0,"ds_store":0,"scratch":0,"div":0,"tot":0}
-                else:
-                    cur = None
-            elif cur is not None:
-                counts[cur]["tot"] += 1
-                if "v_wmma_" in line: counts[cur]["wmma"] += 1
-                if "v_dual_dot2acc" in line: counts[cur]["dual_dot2"] += 1
-                elif "v_dot2_" in line: counts[cur]["dot2"] += 1
-                if "v_perm_b32" in line: counts[cur]["perm"] += 1
-                if "v_mov_b32" in line or "v_dual_mov_b32" in line: counts[cur]["mov"] += 1
-                if "ds_load" in line: counts[cur]["ds_load"] += 1
-                if "ds_store" in line: counts[cur]["ds_store"] += 1
-                if "scratch_" in line: counts[cur]["scratch"] += 1
-                if "v_div" in line: counts[cur]["div"] += 1
-        for k, v in counts.items():
-            print(f"ISA  {k[:72]:72s} {v}")
-        if dump_pat:
-            in_fn = False
-            cnt = 0
-            for line in out.splitlines():
-                if line.endswith(">:"):
-                    in_fn = (dump_pat in line)
-                    if in_fn:
-                        print(f"\n=== DUMP {line} ===")
-                        cnt = 0
-                    continue
+                in_fn = dump_pat in line
                 if in_fn:
-                    if cnt < 160:
-                        print(line)
-                    cnt += 1
-print(f"AUDIT_SUMMARY: kernels={tot_k} w64={bad_w} spills={bad_sp} priv={bad_priv} scratch_ops={bad_scr} v_div_ops={bad_div}")
+                    print("\n=== " + line + " ===")
+            elif in_fn:
+                print(line)
+
+print(
+    f"AUDIT_SUMMARY: kernels={tot_k} w64={bad_w} spills={bad_sp} priv={bad_priv} "
+    f"scratch_ops={bad_scr} v_div_ops={bad_div} neg_bad={bad_neg} bad_v96={bad_v96} bad_v192={bad_v192}"
+)
+if bad_w or bad_sp or bad_neg or bad_v96 or bad_v192 or (strict and (bad_priv or bad_scr or bad_div)):
+    sys.exit(1)

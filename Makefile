@@ -77,6 +77,10 @@ $(BUILD):
 $(BUILD)/%.o: src/%.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
+$(BUILD)/htr_w11_moe.hsaco: kernels/htr_w11_moe.loom | $(BUILD)
+	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $< --output=$@
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
+
 $(BUILD)/%.hsaco: kernels/%.loom | $(BUILD)
 	$(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $< --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi

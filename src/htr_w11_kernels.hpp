@@ -2,6 +2,7 @@
 
 #include "hrx_ctx.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -12,6 +13,10 @@ namespace dsv41 {
 //   k4 in {4, 5, 6, 7, 8, 10, 12, 14, 16, 20}
 //   16x16 tile -> 2*k4 uint32 words (8-byte aligned; pairs are 16-byte aligned).
 inline constexpr uint32_t HTR_W11_FLAG_SHARED_LAYER_SU = 1u;
+inline constexpr uint32_t HTR_W11_K4_SOA_W13_MASK =
+    (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 10);  // 0x0005F0
+inline constexpr uint32_t HTR_W11_K4_SOA_W2_MASK =
+    HTR_W11_K4_SOA_W13_MASK | (1u << 12);                                    // 0x0015F0
 
 struct HtrW11Linear {
   htr::HrxBuffer qweight;  // I32 [mt, nt, 2*k4]
@@ -54,6 +59,8 @@ struct HtrW11MoePool {
   int N = 0;                    // w13: 5120,           w2: 2304
   bool shared_layer_su = false; // true for w13 (flags & 1)
   bool is_soa = false;          // true when qweight_pool experts are Wave32-SoA repacked
+  uint32_t k4_mask = 0;         // bit k4 set iff >=1 expert in this pool has that k4
+  std::array<uint16_t, 32> k4_hist{}; // exact per-k4 expert count from .meta
   bool valid() const { return static_cast<bool>(qweight_pool) && E > 0 && M > 0 && N > 0; }
 };
 
