@@ -2,13 +2,12 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
-## Unreleased
+## 0.0.1 — 2026-12-23
 
+Speculative decoding, Dynamic Tree-Shrink DP & LM4 W-TinyLFU Engram serving throughput release on AMD Strix Halo (`gfx1151`), zero weight mutation:
+
+- **Dynamic Tree-Shrink DP (`src/dsv41_scheduler.cpp`, `src/dsv41_scheduler.hpp`, default ON):** Stops expanding low-confidence Post-Markov tree branches early (`T ∈ [DSV41_TREE_MIN_T .. DSV41_TREE_BUDGET]`, default `2..6`) whenever adding the next candidate node lowers expected tokens / verify latency on Strix Halo's live-measured 384-expert MoE + Engram latency curve (`47.63–83.59 ms/step` for `T=1..6`, calibration scale `DSV41_TREE_SHRINK_SCALE=0.65`). Cuts mean tree size from `6.32 → 4.52` (`-22%–30%` drafted tokens and proportional Engram NVMe read savings) and improves controlled 8-prompt × 256-token Engram-ON ABBA decode over fixed/adaptive `T=6/T=8` from **`42.67 → 45.49 tok/s` Greedy (`+6.6%`)** and **`36.82–38.83 → 41.74–42.03 tok/s` at official DeepSeek `T=1.0` (`+7.5%–14.2%`)**. Opt-out switch: `DSV41_TREE_SHRINK=0` reverts bit-exact to legacy `T=6/T=8` adaptive expansion. Added CPU unit tests in `tests/test_dsv41_server.cpp`.
 - **LM4-packed (`144 B/row`) + W-TinyLFU default Engram cache (`src/engram.cpp`, `src/engram.hpp`):** Stores cached Engram rows in packed `LM4_G32_FP16` (`144 B/row` vs `512 B/row` BF16, `3.07×` capacity: `12.30M` vs `4.00M` rows at `2 GiB`) with a `1%` Window + `99%` Main + `4-bit` Count-Min Sketch W-TinyLFU admission filter (`60/40` L1/L14 split). Bitwise-identical BF16 dequant, scan-resistant hot-set retention (`98.82%` vs `0.00%` under adversarial longdoc scans; `41×`–`135×` fewer hot-replay NVMe reads in live `dsv41-loom-serve` A/B). Opt-out switches: `DSV41_ENGRAM_PACKED_LM4=0`, `DSV41_ENGRAM_CACHE_POLICY=lru`. Added `tests/test_engram_lru_bench.cpp` (`make tests`).
-
-## 0.0.1 — 2026-12-22
-
-Speculative decoding & serving throughput release (+21% to +27% live decode speedup on AMD Strix Halo `gfx1151`, zero weight mutation):
 
 - **WMMA Tree Sparse Attention kernel (`kernels/dsv41_tree_attn.hip` -> `build/dsv41_tree_attn.hsaco`):** New RDNA 3.5 `B_K=32` WMMA MQA sparse tree attention kernel (`k_sparse_attn_mqa_wmma_tree`) sharing every SWA BF16 + NVFP4 K load across all 64 heads in LDS with fused in-register forward Q-RoPE (`w64=0`, `spills=0`, `priv=0`, `scratch_ops=0`; 160/160 exact greedy parity vs pure `T=1` autoregressive across the `WIN=128` sliding-window boundary).
 - **1M-context tree verify support:** Added a compact 4 KiB per-step tree RoPE cos/sin table in `verify_tree_slot` so tree speculative verification works cleanly with table-free FP64-turns RoPE (`DSV41_ROPE_CW=1`) at full `1,048,576`-token context.

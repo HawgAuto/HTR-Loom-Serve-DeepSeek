@@ -404,8 +404,11 @@ Dsv41Scheduler::Dsv41Scheduler(Dsv41Engine& engine, const Dsv41Tokenizer& tok, i
 
 Dsv41Scheduler::~Dsv41Scheduler() { stop(); }
 
+void log_tree_spec_config();
+
 void Dsv41Scheduler::start() {
   if (running_.exchange(true)) return;
+  log_tree_spec_config();
   worker_ = std::thread(&Dsv41Scheduler::worker_loop, this);
 }
 
@@ -1408,8 +1411,40 @@ float configured_tree_tau() {
   return v;
 }
 
-// Adaptive tree budget (Task C winner): default ON — expands T=8 on low-confidence depth-0 forks
-// (p0 < DSV41_ADAPTIVE_LOW_P, default 0.55 -> ~10% of steps, +0.9..1.2 tok/s on T=1.0) and stays at T=6 otherwise!
+// Dynamic Tree-Shrink DP (default ON): prunes low-confidence Post-Markov tree branches
+// early whenever adding the next candidate node lowers expected tokens / verify_latency_ms
+// on Strix Halo's 384-expert MoE latency curve (T in [min_t .. budget], default 2..6).
+// Set DSV41_TREE_SHRINK=0 to revert to legacy T=6/T=8 adaptive-expand behavior.
+bool tree_shrink_enabled() {
+  static const bool v = []() {
+    const char* e = std::getenv("DSV41_TREE_SHRINK");
+    if (!e || !*e) return true;
+    return (std::strcmp(e, "0") != 0 && std::strcmp(e, "false") != 0);
+  }();
+  return v;
+}
+
+int tree_shrink_min_t() {
+  static const int v = []() {
+    const char* e = std::getenv("DSV41_TREE_MIN_T");
+    if (!e || !*e) return 2;
+    return std::clamp(std::atoi(e), 2, 16);
+  }();
+  return v;
+}
+
+float tree_shrink_scale() {
+  static const float v = []() {
+    const char* e = std::getenv("DSV41_TREE_SHRINK_SCALE");
+    if (!e || !*e) return 0.65f;
+    float x = std::strtof(e, nullptr);
+    return (x >= 0.10f && x <= 1.20f) ? x : 0.65f;
+  }();
+  return v;
+}
+
+// Adaptive tree budget (legacy fallback when DSV41_TREE_SHRINK=0): expands T=8 on low-confidence
+// depth-0 forks (p0 < DSV41_ADAPTIVE_LOW_P, default 0.55).
 // Set DSV41_ADAPTIVE_TREE=0 to disable.
 bool adaptive_tree_enabled() {
   static const bool v = []() {
@@ -1560,6 +1595,15 @@ void sched_topk_gumbel_dice(const float* logits, int V,
 
 }  // namespace
 
+void log_tree_spec_config() {
+  const int bud = configured_tree_budget();
+  const bool shrink = tree_shrink_enabled();
+  std::fprintf(stderr,
+               "[Dsv41Scheduler] spec tree: budget=%d shrink_dp=%s(min_t=%d,scale=%.2f) adaptive_expand=%s\n",
+               bud, shrink ? "ON" : "OFF", tree_shrink_min_t(), tree_shrink_scale(),
+               (!shrink && adaptive_tree_enabled()) ? "ON" : "OFF");
+}
+
 bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
                                      int max_depth,
                                      int budget,
@@ -1634,12 +1678,18 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   t_depths[0] = 0;
   expand_parent(0, 0, job->next_tok, 0.0);
 
-  if (adaptive_tree_enabled() && !frontier.empty()) {
+  const bool shrink_on = tree_shrink_enabled();
+  const int shrink_min = std::min(eff_budget, tree_shrink_min_t());
+  const float shrink_sc = tree_shrink_scale();
+
+  if (!shrink_on && adaptive_tree_enabled() && !frontier.empty()) {
     const float p0 = std::exp(frontier[0].c_lp[0]);
     if (p0 >= 0.25f && p0 < adaptive_tree_low_p() && K >= 3) {
       eff_budget = std::min(16, std::max(eff_budget, 8));
     }
   }
+
+  float expected_tokens = 1.0f;  // Guaranteed root bonus token at T=1
 
   while (T < eff_budget) {
     int best_f = -1;
@@ -1654,6 +1704,13 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
       }
     }
     if (best_f < 0) break;
+
+    const float cand_raw_p = static_cast<float>(std::exp(std::clamp(best_sc, -30.0, 0.0)));
+    const float cand_p_hat = std::clamp(cand_raw_p * shrink_sc, 0.01f, 0.99f);
+    if (shrink_on && tree_shrink_dp_should_stop(T, shrink_min, expected_tokens, cand_p_hat)) {
+      break;
+    }
+
     auto& wf = frontier[static_cast<size_t>(best_f)];
     const int32_t ctok = wf.c_ids[wf.ptr];
     const int cdep = wf.child_depth;
@@ -1664,6 +1721,7 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
     t_tokens[nid] = ctok;
     t_parents[nid] = par_id;
     t_depths[nid] = cdep + 1;
+    expected_tokens += cand_p_hat;
 
     if (cdep + 1 < K && T < eff_budget) {
       expand_parent(nid, cdep + 1, ctok, best_sc);

@@ -283,4 +283,23 @@ class Dsv41Scheduler {
   std::unordered_map<WinKey, std::list<std::pair<WinKey, WinKvSnapshot>>::iterator, WinKeyHash> win_lru_map_;
 };
 
+// Live-measured gfx1151 Strix Halo 384-expert MoE + Engram verify latency (ms/step) vs tree size T.
+inline float tree_verify_latency_ms(int T) {
+  static constexpr float kLatMs[9] = {
+      47.63f, 47.63f, 57.31f, 62.43f, 69.76f, 76.67f, 83.59f, 88.22f, 92.85f};
+  if (T <= 1) return kLatMs[1];
+  if (T <= 8) return kLatMs[T];
+  return kLatMs[8] + 6.9f * static_cast<float>(T - 8);
+}
+
+// Pure marginal-rate stopping predicate for Dynamic Tree-Shrink DP.
+// Returns true when adding the next candidate node (at tree size T -> T+1) would not
+// increase expected tokens / verify_latency_ms.
+inline bool tree_shrink_dp_should_stop(int T, int min_t, float expected_tokens, float cand_p_hat) {
+  if (T < min_t) return false;
+  const float cur_rate = expected_tokens / tree_verify_latency_ms(T);
+  const float next_rate = (expected_tokens + cand_p_hat) / tree_verify_latency_ms(T + 1);
+  return next_rate <= cur_rate;
+}
+
 }  // namespace dsv41

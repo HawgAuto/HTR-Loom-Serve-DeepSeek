@@ -382,6 +382,24 @@ int main(int argc, char** argv) {
   test_think_dsml_utf8(tok);
   test_openai_anthropic_http(tok);
 
+  // Unit tests for Dynamic Tree-Shrink DP stopping predicate (CPU-only)
+  {
+    // Monotonicity of measured gfx1151 tree latency table
+    for (int t = 1; t < 10; ++t) {
+      check(dsv41::tree_verify_latency_ms(t + 1) > dsv41::tree_verify_latency_ms(t),
+            "tree_lat_monotonic");
+    }
+    // Never stops below min_t even on tiny probability
+    check(!dsv41::tree_shrink_dp_should_stop(1, 2, 1.0f, 0.01f), "tree_shrink_respects_min_t");
+    // High-confidence branch (p_hat=0.65) keeps expanding through T=2..5
+    check(!dsv41::tree_shrink_dp_should_stop(2, 2, 1.65f, 0.65f), "tree_shrink_keeps_high_conf_t2");
+    check(!dsv41::tree_shrink_dp_should_stop(5, 2, 3.60f, 0.65f), "tree_shrink_keeps_high_conf_t5");
+    // Low-confidence branch (p_hat=0.10 at T=3, E=2.3 -> 2.3/62.43=0.0368 vs 2.4/69.76=0.0344) stops early
+    check(dsv41::tree_shrink_dp_should_stop(3, 2, 2.30f, 0.10f), "tree_shrink_prunes_low_conf_t3");
+    // Near-zero branch at T=2 (E=1.3 -> 1.3/57.31=0.0227 vs 1.35/62.43=0.0216) stops at T=2
+    check(dsv41::tree_shrink_dp_should_stop(2, 2, 1.30f, 0.05f), "tree_shrink_prunes_low_conf_t2");
+  }
+
   std::printf("=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
