@@ -2719,6 +2719,24 @@ bool HtrW11Kernels::use_iu8_moe_prefill() const {
   return iu8_ready_ && iu8_moe_enabled();
 }
 
+bool HtrW11Kernels::moe_prefill_can_skip_combine(const HtrW11MoeLayer& layer, const htr::HrxBuffer& scratch_x_rot,
+                                                 const htr::HrxBuffer& scratch_mid, const htr::HrxBuffer& scratch_h,
+                                                 const htr::HrxBuffer& scratch_out, int T, int top_k) const {
+  // Mirrors the single-chunk INT8 branch of moe_routed_prefill.
+  if (!ready_ || !moe_dedup_ready_ || !iu8_ready_ || !iu8_moe_enabled() || T <= 0 || top_k != 6) return false;
+  const HtrW11MoePool& w13 = layer.w13;
+  const HtrW11MoePool& w2 = layer.w2;
+  if (!layer.valid() || !w13.shared_layer_su || w13.E > kPlanMaxE) return false;
+  const int min_t = (has_soa_moe_pf_ && w13.is_soa && w2.is_soa) ? moe_wmma_min_t_override() : 128;
+  if (T < min_t || T < moe_wmma_min_t_override()) return false;
+  const size_t pairs = size_t(T) * size_t(top_k);
+  return pairs <= kPlanMaxSlots && pairs <= kIu8MetaElems &&
+         scratch_x_rot.size() >= size_t(T) * size_t(w13.N) &&
+         scratch_mid.size() >= pairs * size_t(w13.M) * 2u &&
+         scratch_h.size() >= pairs * size_t(w2.N) &&
+         scratch_out.size() >= pairs * size_t(w2.M) * 2u;
+}
+
 bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
                                        const htr::HrxBuffer& y_acc_f32,
                                        const htr::HrxBuffer& x_bf16,

@@ -52,6 +52,13 @@ namespace dsv41 {
 
 namespace {
 
+// The FP16 prefill kernels read the original weight layout, so turning INT8 off also turns repacking off.
+bool int8_off(const char* name) {
+  const char* e = std::getenv(name);
+  if (!e || !*e) e = std::getenv("DSV41_IU8_WMMA");
+  return e && *e && std::atoi(e) == 0;
+}
+
 inline float bf16_to_f32(uint16_t b) {
   uint32_t u = static_cast<uint32_t>(b) << 16;
   float f = 0.0f;
@@ -1082,6 +1089,7 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
   }
   // DSV41_SOA_DENSE_MODE: big (default: wo_b+sh_w2), wob (wo_b only), all (all 6 k4=20), off (none).
   static const int soa_dense_mode = []() {
+    if (int8_off("DSV41_IU8_DENSE")) return 0;
     const char* no = std::getenv("DSV41_NO_SOA_DENSE");
     if (no && *no && std::atoi(no) != 0) return 0;
     const char* m = std::getenv("DSV41_SOA_DENSE_MODE");
@@ -1198,6 +1206,7 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
     }
   }
   static const bool soa_moe = []() {
+    if (int8_off("DSV41_IU8_MOE")) return false;
     const char* e = std::getenv("DSV41_SOA_MOE");
     return !(e && *e && std::atoi(e) == 0);
   }();

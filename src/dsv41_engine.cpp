@@ -775,7 +775,9 @@ void Dsv41Engine::alloc_runtime_buffers() {
   const size_t sh_bytes = lean_sh ? std::max<size_t>(128u * INTER * sizeof(float), T * INTER * sizeof(uint16_t))
                                   : (T * INTER * sizeof(float));
   const bool lean_moe = htr_.use_iu8_moe_prefill();
-  const size_t moe_t = (T > 8192) ? std::min(T / 2, static_cast<size_t>(8192)) : std::min(T, static_cast<size_t>(4096));
+  // INT8 MoE runs a whole prefill chunk in one pass (up to 16384 tokens), so its scratch must hold all of T.
+  // The FP16 path splits into passes of at most 2048 tokens.
+  const size_t moe_t = std::min(T, static_cast<size_t>(lean_moe ? 16384 : 4096));
   const size_t moe_mid_b = lean_moe ? std::max<size_t>(48u * K * (2 * INTER) * sizeof(float), moe_t * K * (2 * INTER) * sizeof(uint16_t))
                                     : (moe_t * K * (2 * INTER) * sizeof(float));
   const size_t moe_h_b   = lean_moe ? std::max<size_t>(48u * K * INTER * sizeof(uint16_t), moe_t * K * INTER)
@@ -2095,8 +2097,8 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
         return false;
       }();
       const bool want_mhc_comb6 =
-          !no_mhc_comb6 && fuse_next_attn_pre && ops_.has_mhc_post_comb6() && K == 6 &&
-          T <= 16384 &&
+          !no_mhc_comb6 && fuse_next_attn_pre && ops_.has_mhc_post_comb6() && T > dedup_max_t &&
+          htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, T, K) &&
           ops_.can_mhc_post_mixes_pre_chunked(T, D, weights_.layer(l + 1).hc_attn_fn);
       static const bool no_sh_w2_bf16 = env_flag_enabled("DSV41_NO_COMB6_BF16");
       // Keep FP32 sh_w2 accumulation for short sequences (T < 128) so serial and mixed-length
@@ -2140,6 +2142,9 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
             T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
             /*overwrite_y=*/false, /*skip_combine=*/want_mhc_comb6,
             /*x_rot_ab_slot=*/use_msu3_ffn ? 2 : -1);
+      }
+      if (sh_w2_bf16 && !moe_skipped_comb) {
+        throw std::runtime_error("prefill: shared expert wrote BF16 but the MoE step added FP32");
       }
       aux.moe_skipped_comb_pending = moe_skipped_comb;
     }
@@ -3804,9 +3809,8 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
                                 b_htr_sx_.size() >= 2u * static_cast<size_t>(total_T) * static_cast<size_t>(D) &&
                                 b_moe_xrot_.size() >= static_cast<size_t>(total_T) * static_cast<size_t>(D);
         const bool want_comb6_b =
-            !no_comb6_b && fuse_next_attn && ops_.has_mhc_post_comb6() && K == 6 &&
-            total_T > dedup_max_t_b && total_T <= 16384 &&
-            htr_.use_iu8_moe_prefill() && lw.moe.w13.shared_layer_su &&
+            !no_comb6_b && fuse_next_attn && ops_.has_mhc_post_comb6() && total_T > dedup_max_t_b &&
+            htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, total_T, K) &&
             allow_chunked_mhc_b && ops_.can_mhc_post_mixes_pre_chunked(total_T, D, weights_.layer(l + 1).hc_attn_fn);
         sh_w2_bf16_b = !f16_parity && want_comb6_b && !no_comb6_bf16_b && ops_.has_mhc_post_comb6_bf16();
 
@@ -3849,6 +3853,9 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
               total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
               /*overwrite_y=*/false, /*skip_combine=*/want_comb6_b,
               /*x_rot_ab_slot=*/use_msu3_b ? 2 : -1);
+        }
+        if (sh_w2_bf16_b && !moe_skipped_comb_b) {
+          throw std::runtime_error("batched prefill: shared expert wrote BF16 but the MoE step added FP32");
         }
       }
 

@@ -296,6 +296,11 @@ class HtrW11Kernels {
                           int x_rot_ab_slot = -1) const;
 
   bool use_iu8_moe_prefill() const;
+  // True when moe_routed_prefill(skip_combine=true) will leave the combine step to the caller.
+  // Only then may the shared-expert output be BF16: every other MoE path adds FP32 into that buffer.
+  bool moe_prefill_can_skip_combine(const HtrW11MoeLayer& layer, const htr::HrxBuffer& scratch_x_rot,
+                                    const htr::HrxBuffer& scratch_mid, const htr::HrxBuffer& scratch_h,
+                                    const htr::HrxBuffer& scratch_out, int T, int top_k) const;
   bool has_b1_fusions() const { return has_b1_fusions_; }
   bool has_f2_w6() const { return has_f2_w6_; }
   void b1_wqa_wkv_fused(const htr::HrxContext& ctx,
