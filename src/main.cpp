@@ -80,6 +80,9 @@ int main(int argc, char** argv) {
   std::string kv_cache_dir = default_kv_cache_dir();
   size_t kv_cache_gb = 32;
 
+  if (const char* e = std::getenv("DSV41_VISION_RESIDENT"); e && *e) {
+    opts.vision_resident = (std::atoi(e) != 0);
+  }
   if (const char* e = std::getenv("DSV41_THINK_BUDGET"); e && *e) {
     think_budget = std::atoi(e);
   }

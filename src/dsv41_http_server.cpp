@@ -911,6 +911,29 @@ bool decode_chunked_body(std::string_view raw, std::string& out, size_t max_byte
   return dec.feed(raw, out) == ChunkedStatus::Complete;
 }
 
+// Image parts in reading order, which is the order their placeholders appear in the rendered prompt.
+// Covers OpenAI image_url, Anthropic image/source, and images inside tool results.
+static void collect_images(const Json& blocks, std::vector<VisionImageSource>& out) {
+  if (!blocks.is_array()) return;
+  auto str = [](const Json* o, const char* key) {
+    const Json* v = o && o->is_object() ? o->find(key) : nullptr;
+    return v && v->is_string() ? v->s : std::string();
+  };
+  for (const Json& b : blocks.arr) {
+    const std::string type = str(&b, "type");
+    if (type == "tool_result") {
+      if (const Json* c = b.find("content")) collect_images(*c, out);
+    } else if (type == "image" || type == "image_url") {
+      VisionImageSource src;
+      const Json* iu = b.find("image_url");
+      const Json* so = b.find("source");
+      src.base64_data = so ? str(so, "data") : str(&b, "data");
+      src.url = iu ? (iu->is_string() ? iu->s : str(iu, "url")) : so ? str(so, "url") : str(&b, "url");
+      out.push_back(std::move(src));
+    }
+  }
+}
+
 bool parse_openai_chat_request(const Dsv41Tokenizer& tok,
                                std::string_view body,
                                const std::string& default_model,
@@ -1036,38 +1059,9 @@ bool parse_openai_chat_request(const Dsv41Tokenizer& tok,
     out.rendered_prompt = tok.render_chat_json(*messages, tools, ropts);
   }
   out.gen.prompt_ids = tok.encode(out.rendered_prompt, false);
-  // Extract image_url / image blocks in exact message reading order (1:1 with <｜deepseek_image｜> tokens).
   if (messages->is_array()) {
     for (const Json& msg : messages->arr) {
-      if (!msg.is_object()) continue;
-      const Json* c = msg.find("content");
-      if (!c || !c->is_array()) continue;
-      for (const Json& b : c->arr) {
-        if (!b.is_object()) continue;
-        const Json* ty = b.find("type");
-        if (!ty || !ty->is_string()) continue;
-        if (ty->s == "image_url") {
-          VisionImageSource src;
-          if (const Json* iu = b.find("image_url")) {
-            if (iu->is_string()) src.url = iu->s;
-            else if (iu->is_object()) {
-              if (const Json* u = iu->find("url"); u && u->is_string()) src.url = u->s;
-            }
-          }
-          out.gen.image_sources.push_back(std::move(src));
-        } else if (ty->s == "image") {
-          VisionImageSource src;
-          if (const Json* so = b.find("source"); so && so->is_object()) {
-            if (const Json* d = so->find("data"); d && d->is_string()) src.base64_data = d->s;
-            if (const Json* u = so->find("url"); u && u->is_string()) src.url = u->s;
-          } else if (const Json* u = b.find("url"); u && u->is_string()) {
-            src.url = u->s;
-          } else if (const Json* d = b.find("data"); d && d->is_string()) {
-            src.base64_data = d->s;
-          }
-          out.gen.image_sources.push_back(std::move(src));
-        }
-      }
+      if (const Json* c = msg.is_object() ? msg.find("content") : nullptr) collect_images(*c, out.gen.image_sources);
     }
   }
   if (out.gen.prompt_ids.empty()) {
@@ -1408,29 +1402,7 @@ bool parse_anthropic_messages_request(const Dsv41Tokenizer& tok,
 
   out.rendered_prompt = tok.render_chat(msgs, tools, ropts);
   out.gen.prompt_ids = tok.encode(out.rendered_prompt, false);
-  for (const auto& m : msgs) {
-    if (!m.content_blocks.is_array()) continue;
-    for (const Json& b : m.content_blocks.arr) {
-      if (!b.is_object()) continue;
-      const Json* ty = b.find("type");
-      if (!ty || !ty->is_string()) continue;
-      if (ty->s == "image" || ty->s == "image_url") {
-        VisionImageSource src;
-        if (const Json* so = b.find("source"); so && so->is_object()) {
-          if (const Json* d = so->find("data"); d && d->is_string()) src.base64_data = d->s;
-          if (const Json* u = so->find("url"); u && u->is_string()) src.url = u->s;
-        } else if (const Json* iu = b.find("image_url")) {
-          if (iu->is_string()) src.url = iu->s;
-          else if (iu->is_object()) {
-            if (const Json* u = iu->find("url"); u && u->is_string()) src.url = u->s;
-          }
-        } else if (const Json* u = b.find("url"); u && u->is_string()) {
-          src.url = u->s;
-        }
-        out.gen.image_sources.push_back(std::move(src));
-      }
-    }
-  }
+  for (const auto& m : msgs) collect_images(m.content_blocks, out.gen.image_sources);
   if (out.gen.prompt_ids.empty()) {
     if (err) *err = "rendered prompt is empty";
     return false;
@@ -1975,6 +1947,12 @@ bool Dsv41HttpServer::prepare_images(GenerationRequest& gen, std::string& err) c
   if (gen.image_sources.empty()) return true;
   if (!health_fn_ || !health_fn_().vision_ready) {
     err = "this server was started without image support (unquantized/vision.safetensors or dsv41_vision.hsaco is missing)";
+    return false;
+  }
+  const auto placeholders = std::count(gen.prompt_ids.begin(), gen.prompt_ids.end(), Config::IMAGE_TOKEN_ID);
+  if (placeholders != static_cast<std::ptrdiff_t>(gen.image_sources.size())) {
+    err = "could not match " + std::to_string(gen.image_sources.size()) + " images to " +
+          std::to_string(placeholders) + " places in the prompt";
     return false;
   }
   try {
