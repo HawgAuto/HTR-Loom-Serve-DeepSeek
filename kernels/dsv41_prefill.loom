@@ -23185,6 +23185,9 @@ low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dsv41
   %nlo_20997, %cy0_20998 = s_add_co_u32 %plo_20994, %p0ob0_20993
   %nhi_20999, %cy1_21000 = s_addc_u32 %phi_20995, %z_20996, %cy0_20998
   %ptr_21001 = concat(%nlo_20997, %nhi_20999) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  // The four waves of this workgroup read every channel of %res and each
+  // overwrites one, in place. All reads must finish before any write.
+  s_barrier
   global_store_b64_saddr %p0ln8_20857, %p0op64_20991, %ptr_21001
   %p0c16_21004 = v_mov_b32 16
   %p0pl16_21002 = v_xor_b32 %p0ln_20853, %p0c16_21004
@@ -23377,6 +23380,9 @@ low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dsv41
   %nlo_21172, %cy0_21173 = s_add_co_u32 %plo_21169, %p0ob0_21168
   %nhi_21174, %cy1_21175 = s_addc_u32 %phi_21170, %z_21171, %cy0_21173
   %ptr_21176 = concat(%nlo_21172, %nhi_21174) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  // The four waves of this workgroup read every channel of %res and each
+  // overwrites one, in place. All reads must finish before any write.
+  s_barrier
   global_store_b64_saddr %p0ln8_21033, %p0op64_21166, %ptr_21176
   %p0c16_21179 = v_mov_b32 16
   %p0pl16_21177 = v_xor_b32 %p0ln_21029, %p0c16_21179
