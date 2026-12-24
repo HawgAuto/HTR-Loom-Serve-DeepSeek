@@ -3865,7 +3865,16 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
     forward_chunk_slot(s, tokens, 1, slot_pos(s),
                        weights_.head().valid(), false, out_logits_batch, {});
     if (out_argmax_ids && weights_.head().valid()) {
-      out_argmax_ids[0] = argmax_logits();
+      if (gumbel_params) {
+        auto& aux1 = get_aux(this);
+        std::memcpy(aux1.b_gumbel_params.host_ptr(), gumbel_params, sizeof(*gumbel_params));
+        htr_.gumbel_argmax_batch_f32(*ctx_, b_logits_, aux1.b_gumbel_params, aux1.b_argmax_batch,
+                                     1, Config::VOCAB_SIZE, Config::VOCAB_SIZE);
+        ctx_->sync();
+        out_argmax_ids[0] = *static_cast<const int32_t*>(aux1.b_argmax_batch.host_ptr());
+      } else {
+        out_argmax_ids[0] = argmax_logits();
+      }
     }
     return;
   }
