@@ -4,7 +4,7 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
 
 ## Unreleased (post-`0.0.1`)
 
-- **Docs and cleanup:** rewrote the README and moved benchmarks, configuration and development notes into `docs/`. The build instructions now use the `htr/gfx1151` HRX branch, because the server does not compile against current upstream HRX. `tools/gen_engram_meta.py` now explains that it needs `tokenizers<1`. Removed unused `src/http_server.*` and `configs/`, and tidied comments; compiled kernels are unchanged.
+- **Docs and cleanup:** rewrote the README and moved benchmarks, configuration and development notes into `docs/`. The build instructions now use the `htr/gfx1151` HRX branch, because the server does not compile against current upstream HRX. `tools/gen_engram_meta.py` now explains that it needs `tokenizers<1`. Removed unused `src/http_server.*` and `configs/`, and tidied comments; the compiled kernel code is identical when built with the same compilers.
 
 - **Sub-2048 cold prefill, XDNA2 NPU Wave32-SoA compatibility, `DSW2` prefix-cache DSpark restore, and CED concurrent prefill (`src/dsv41_weights.cpp`, `src/engram.cpp`, `src/engram.hpp`, `src/dsv41_npu_shared.cpp`, `src/htr_w11_kernels.cpp`, `src/dsv41_dspark.cpp`, `src/dsv41_dspark.hpp`, `src/dsv41_engine.cpp`, `src/dsv41_engine.hpp`, `src/dsv41_scheduler.cpp`):**
   - `EmbedRowCache` (`src/dsv41_weights.cpp`): added `POSIX_FADV_RANDOM` on `embed.weight` (eliminating 4 MiB sequential kernel readahead storms ahead of Engram `io_uring` bursts) plus lock-free Top-8K hot lookup, collision-free deduplicated 8-thread `pread`, and parallel 4x HC replication (`38.9 ms -> 2.6 ms` at `T=2000`, bit-exact, `0 B` extra RAM).
