@@ -1036,6 +1036,40 @@ bool parse_openai_chat_request(const Dsv41Tokenizer& tok,
     out.rendered_prompt = tok.render_chat_json(*messages, tools, ropts);
   }
   out.gen.prompt_ids = tok.encode(out.rendered_prompt, false);
+  // Extract image_url / image blocks in exact message reading order (1:1 with <｜deepseek_image｜> tokens).
+  if (messages->is_array()) {
+    for (const Json& msg : messages->arr) {
+      if (!msg.is_object()) continue;
+      const Json* c = msg.find("content");
+      if (!c || !c->is_array()) continue;
+      for (const Json& b : c->arr) {
+        if (!b.is_object()) continue;
+        const Json* ty = b.find("type");
+        if (!ty || !ty->is_string()) continue;
+        if (ty->s == "image_url") {
+          VisionImageSource src;
+          if (const Json* iu = b.find("image_url")) {
+            if (iu->is_string()) src.url = iu->s;
+            else if (iu->is_object()) {
+              if (const Json* u = iu->find("url"); u && u->is_string()) src.url = u->s;
+            }
+          }
+          out.gen.image_sources.push_back(std::move(src));
+        } else if (ty->s == "image") {
+          VisionImageSource src;
+          if (const Json* so = b.find("source"); so && so->is_object()) {
+            if (const Json* d = so->find("data"); d && d->is_string()) src.base64_data = d->s;
+            if (const Json* u = so->find("url"); u && u->is_string()) src.url = u->s;
+          } else if (const Json* u = b.find("url"); u && u->is_string()) {
+            src.url = u->s;
+          } else if (const Json* d = b.find("data"); d && d->is_string()) {
+            src.base64_data = d->s;
+          }
+          out.gen.image_sources.push_back(std::move(src));
+        }
+      }
+    }
+  }
   if (out.gen.prompt_ids.empty()) {
     if (err) *err = "rendered prompt is empty";
     return false;
@@ -1374,6 +1408,29 @@ bool parse_anthropic_messages_request(const Dsv41Tokenizer& tok,
 
   out.rendered_prompt = tok.render_chat(msgs, tools, ropts);
   out.gen.prompt_ids = tok.encode(out.rendered_prompt, false);
+  for (const auto& m : msgs) {
+    if (!m.content_blocks.is_array()) continue;
+    for (const Json& b : m.content_blocks.arr) {
+      if (!b.is_object()) continue;
+      const Json* ty = b.find("type");
+      if (!ty || !ty->is_string()) continue;
+      if (ty->s == "image" || ty->s == "image_url") {
+        VisionImageSource src;
+        if (const Json* so = b.find("source"); so && so->is_object()) {
+          if (const Json* d = so->find("data"); d && d->is_string()) src.base64_data = d->s;
+          if (const Json* u = so->find("url"); u && u->is_string()) src.url = u->s;
+        } else if (const Json* iu = b.find("image_url")) {
+          if (iu->is_string()) src.url = iu->s;
+          else if (iu->is_object()) {
+            if (const Json* u = iu->find("url"); u && u->is_string()) src.url = u->s;
+          }
+        } else if (const Json* u = b.find("url"); u && u->is_string()) {
+          src.url = u->s;
+        }
+        out.gen.image_sources.push_back(std::move(src));
+      }
+    }
+  }
   if (out.gen.prompt_ids.empty()) {
     if (err) *err = "rendered prompt is empty";
     return false;
@@ -1823,6 +1880,8 @@ void Dsv41HttpServer::handle_health(int fd, bool head_only, bool keep_alive) {
     root.set("dspark_ready", Json::make_bool(h.dspark_ready));
     root.set("graph_enabled", Json::make_bool(h.graph_enabled));
     root.set("engram_ready", Json::make_bool(h.engram_ready));
+    root.set("vision_ready", Json::make_bool(h.vision_ready));
+    root.set("vision_resident", Json::make_bool(h.vision_resident));
     root.set("prefix_cache_mib", Json::make_int(static_cast<int64_t>(h.prefix_cache_mib)));
     root.set("prefix_cache_used_bytes", Json::make_int(static_cast<int64_t>(h.prefix_cache_used_bytes)));
     root.set("prefix_cache_pages", Json::make_int(static_cast<int64_t>(h.prefix_cache_pages)));
@@ -1910,6 +1969,25 @@ void Dsv41HttpServer::handle_detokenize(int fd, const std::string& body, bool ke
   send_http_response(fd, 200, "OK", "application/json", json_dump(resp), keep_alive);
 }
 
+// Fetches and decodes a request's images here, on the connection's own thread, so a slow link or a
+// bad file never blocks generation for other requests. Returns false with a message for a 400.
+bool Dsv41HttpServer::prepare_images(GenerationRequest& gen, std::string& err) const {
+  if (gen.image_sources.empty()) return true;
+  if (!health_fn_ || !health_fn_().vision_ready) {
+    err = "this server was started without image support (unquantized/vision.safetensors or dsv41_vision.hsaco is missing)";
+    return false;
+  }
+  try {
+    gen.image_patches.reserve(gen.image_sources.size());
+    for (const auto& src : gen.image_sources) gen.image_patches.push_back(Dsv41Vision::preprocess_source(src));
+  } catch (const std::exception& e) {
+    err = "image " + std::to_string(gen.image_patches.size() + 1) + ": " + e.what();
+    return false;
+  }
+  gen.image_sources.clear();
+  return true;
+}
+
 void Dsv41HttpServer::handle_anthropic_count_tokens(int fd, const std::string& body, bool keep_alive) {
   AnthropicMessagesRequest req;
   std::string err;
@@ -1918,8 +1996,15 @@ void Dsv41HttpServer::handle_anthropic_count_tokens(int fd, const std::string& b
                     /*anthropic_style=*/true, nullptr, keep_alive);
     return;
   }
+  if (!prepare_images(req.gen, err)) {
+    send_json_error(fd, 400, "Bad Request", err, "invalid_request_error",
+                    /*anthropic_style=*/true, nullptr, keep_alive);
+    return;
+  }
+  size_t n_tokens = req.gen.prompt_ids.size();
+  for (const auto& p : req.gen.image_patches) n_tokens += p.token_types.size() - 1;  // placeholder -> image span
   Json resp = Json::make_object();
-  resp.set("input_tokens", Json::make_int(static_cast<int64_t>(req.gen.prompt_ids.size())));
+  resp.set("input_tokens", Json::make_int(static_cast<int64_t>(n_tokens)));
   send_http_response(fd, 200, "OK", "application/json", json_dump(resp), keep_alive);
 }
 
@@ -1931,6 +2016,11 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
                     /*anthropic_style=*/false,
                     req.context_overflow ? "context_length_exceeded" : nullptr,
                     keep_alive);
+    return;
+  }
+  if (!prepare_images(req.gen, err)) {
+    send_json_error(fd, 400, "Bad Request", err, "invalid_request_error",
+                    /*anthropic_style=*/false, nullptr, keep_alive);
     return;
   }
   const std::string id = "chatcmpl-" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed));
@@ -2282,7 +2372,17 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
     for (const Json& item : inp->arr) {
       if (!item.is_object()) continue;
       if (item.find("role")) {
-        msgs.push(item);
+        // Responses content parts -> chat content parts.
+        Json m = item;
+        if (Json* c = m.find_mut("content"); c && c->is_array()) {
+          for (Json& part : c->arr) {
+            const Json* ty = part.is_object() ? part.find("type") : nullptr;
+            if (!ty || !ty->is_string()) continue;
+            if (ty->s == "input_text" || ty->s == "output_text") part.set("type", Json::make_string("text"));
+            else if (ty->s == "input_image") part.set("type", Json::make_string("image_url"));
+          }
+        }
+        msgs.push(std::move(m));
       } else if (const Json* tx = item.find("text"); tx && tx->is_string()) {
         Json u = Json::make_object();
         u.set("role", Json::make_string("user"));
@@ -2306,6 +2406,11 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
     return;
   }
   req.gen.stream = want_stream;
+  if (!prepare_images(req.gen, err)) {
+    send_json_error(fd, 400, "Bad Request", err, "invalid_request_error",
+                    /*anthropic_style=*/false, nullptr, keep_alive);
+    return;
+  }
   const std::string id = "resp_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed));
   const int64_t created = now_unix_sec();
   std::atomic<bool> cancelled{false};
@@ -2481,6 +2586,11 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
   AnthropicMessagesRequest req;
   std::string err;
   if (!parse_anthropic_messages_request(tok_, body, model_id_, default_think_budget_, context_limit_, req, &err)) {
+    send_json_error(fd, 400, "Bad Request", err, "invalid_request_error",
+                    /*anthropic_style=*/true, nullptr, keep_alive);
+    return;
+  }
+  if (!prepare_images(req.gen, err)) {
     send_json_error(fd, 400, "Bad Request", err, "invalid_request_error",
                     /*anthropic_style=*/true, nullptr, keep_alive);
     return;

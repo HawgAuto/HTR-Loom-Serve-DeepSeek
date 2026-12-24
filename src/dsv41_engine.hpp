@@ -4,6 +4,7 @@
 #include "paths.hpp"
 #include "sampler.hpp"
 #include "dsv41_ops_hrx.hpp"
+#include "dsv41_vision.hpp"
 #include "dsv41_weights.hpp"
 #include "engram.hpp"
 #include "hrx_ctx.hpp"
@@ -35,6 +36,7 @@ struct Dsv41EngineOptions {
   bool use_graph = true;
   int dspark_k = 0; // 0 = disabled (saves ~3.55 GiB); 1..5 = load draft/mtp_00..02
   int ced_tail = -1; // -1 = read DSV41_CED_TAIL env (default 256); 0 = full-40L exact
+  bool vision_resident = false; // false = load the vision tower per request; true = keep its 926 MiB loaded
 };
 
 // Optional per-stage FP64 verification dump callback.
@@ -173,11 +175,23 @@ class Dsv41Engine {
   int max_seqs() const { return max_seqs_; }
   int max_seq_len() const { return opts_.max_seq_len; }
   bool engram_ready() const { return engram_.ready(); }
+  bool vision_ready() const { return vision_ && vision_->ready(); }
+  bool vision_resident() const { return vision_ && vision_->is_resident(); }
   bool dspark_ready() const;
   int dspark_active_layers() const;
   Dsv41DSpark* dspark_raw() { return dspark_.get(); }
   bool npu_shared_ready() const;
   bool graph_enabled() const { return opts_.use_graph; }
+
+  // Image input. Patches come from Dsv41Vision::preprocess_source().
+  std::vector<EncodedVisionImage> encode_vision_patches(const std::vector<PreparedVisionPatches>& patches);
+  void prefill_slot_vl(int slot,
+                       const int32_t* tokens,
+                       const int8_t* token_types,
+                       const std::vector<EncodedVisionImage>& images,
+                       int total_len,
+                       float* out_logits,
+                       std::atomic<bool>* cancelled = nullptr);
   const Dsv41Weights& weights() const { return weights_; }
   const Dsv41EngineOptions& options() const { return opts_; }
   const htr::HrxContext& context() const { return *ctx_; }
@@ -232,6 +246,7 @@ class Dsv41Engine {
   HtrW11Kernels htr_;
   Dsv41Weights weights_;
   EngramReader engram_;
+  std::unique_ptr<Dsv41Vision> vision_;
   std::unique_ptr<Dsv41DSpark> dspark_;
   std::unique_ptr<Dsv41NpuSharedExpert> npu_sh_;
 

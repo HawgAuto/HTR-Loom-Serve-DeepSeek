@@ -55,6 +55,10 @@ struct GenerationRequest {
   int tool_choice = 0;  // 0=Auto, 1=None, 2=Required, 3=Named
   std::string forced_tool_name;
   bool parallel_tool_calls = true;
+  // Image inputs, in the order of the image placeholders in prompt_ids. The HTTP thread turns
+  // image_sources into image_patches before the request is queued.
+  std::vector<VisionImageSource> image_sources;
+  std::vector<PreparedVisionPatches> image_patches;
 };
 
 // Honor explicit positive think budgets up to max_tokens - 1.
@@ -90,6 +94,8 @@ struct HealthSnapshot {
   bool dspark_ready = false;
   bool graph_enabled = false;
   bool engram_ready = false;
+  bool vision_ready = false;
+  bool vision_resident = false;
   size_t prefix_cache_mib = 0;
   size_t prefix_cache_used_bytes = 0;
   size_t prefix_cache_pages = 0;
