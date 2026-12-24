@@ -151,7 +151,8 @@ tests: \
 	$(BUILD)/test_dsv41_e2e_phase1 \
 	$(BUILD)/test_dsv41_batch_graph \
 	$(BUILD)/test_dsv41_server \
-	$(BUILD)/bench_prefill_depths
+	$(BUILD)/bench_prefill_depths \
+	$(BUILD)/bench_decode
 
 $(BUILD)/dsv41-loom-serve: $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(SRV_OBJS) $(LDFLAGS) -o $@
@@ -182,6 +183,9 @@ $(BUILD)/test_dsv41_server: tests/test_dsv41_server.cpp $(SRV_OBJS) $(RT_OBJS) |
 
 $(BUILD)/convert_engram_fp8_to_lm4: tools/convert_engram_fp8_to_lm4.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -lpthread -lm -o $@
+
+$(BUILD)/bench_decode: tests/bench_decode.cpp $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/bench_prefill_depths: tests/bench_prefill_depths.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
