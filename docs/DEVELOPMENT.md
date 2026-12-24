@@ -10,6 +10,7 @@
 | `make xdna` | Optional NPU binaries |
 | `make tests` | Tests and benchmarks |
 | `make tools` | Engram FP8-to-LM4 converter |
+| `make dist` | Release tarball in `dist/`; needs `build/engram_meta.bin` |
 
 Each kernel build runs `audit_isa.py`, which reports spills, scratch use and register counts. Set `AUDIT_ISA=0` to skip it.
 

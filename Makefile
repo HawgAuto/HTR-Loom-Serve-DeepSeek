@@ -78,7 +78,7 @@ SRV_OBJS := \
 	$(BUILD)/dsv41_scheduler.o \
 	$(BUILD)/dsv41_http_server.o
 
-.PHONY: all help hsaco loom-hsaco hip-hsaco xdna server tools tests clean
+.PHONY: all help hsaco loom-hsaco hip-hsaco xdna server tools tests dist clean
 
 all: hsaco server
 
@@ -90,6 +90,7 @@ help:
 	@echo "  xdna     optional XDNA2 NPU shared-expert binaries"
 	@echo "  tests    test and benchmark binaries"
 	@echo "  tools    Engram FP8-to-LM4 converter"
+	@echo "  dist     release tarball in dist/ (needs build/engram_meta.bin)"
 	@echo "  clean    remove build/"
 	@echo "Variables (current value):"
 	@echo "  HRX_ROOT=$(HRX_ROOT)"
@@ -196,6 +197,26 @@ $(BUILD)/test_prefill_batch_repro: tests/test_prefill_batch_repro.cpp $(RT_OBJS)
 
 $(BUILD)/test_decode_attn_win_base: tests/test_decode_attn_win_base.cpp $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o $(LDFLAGS) -o $@
+
+# Prebuilt package. It keeps the build/ layout, so the README commands work
+# unchanged from the unpacked directory. The server finds libhrx.so next to itself.
+VERSION     := $(shell cat VERSION)
+DIST_NAME   := HTR-Loom-Serve-DeepSeek-v$(VERSION)-linux-x86_64-$(GPU_ARCH)
+DIST_DIR    := dist/$(DIST_NAME)
+HRX_EXT     := $(HRX_ROOT)/bazel-$(notdir $(realpath $(HRX_ROOT)))/external
+
+dist: all $(BUILD)/engram_meta.bin
+	rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)/build $(DIST_DIR)/licenses
+	$(CXX) $(CXXFLAGS) -s $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) -L$(HRX_LIB) -Wl,-rpath,'$$ORIGIN' -lhrx -lpthread -lm -o $(DIST_DIR)/build/dsv41-loom-serve
+	install -m 755 $(HRX_LIB)/libhrx.so $(DIST_DIR)/build/
+	install -m 644 $(ALL_HSACOS) $(BUILD)/engram_meta.bin $(DIST_DIR)/build/
+	install -m 644 README.md CHANGELOG.md LICENSE VERSION $(DIST_DIR)/
+	install -m 644 $(HRX_ROOT)/LICENSE $(DIST_DIR)/licenses/LICENSE.hrx-system
+	install -m 644 $(HRX_EXT)/+http_archive+libbacktrace/LICENSE $(DIST_DIR)/licenses/LICENSE.libbacktrace
+	{ echo "server $$(git rev-parse HEAD)"; echo "hrx-system $$(git -C $(HRX_ROOT) rev-parse HEAD)"; } > $(DIST_DIR)/BUILD_INFO
+	cd $(DIST_DIR) && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@$$(git log -1 --format=%ct) -C dist -c $(DIST_NAME) | gzip -9n > dist/$(DIST_NAME).tar.gz
+	cd dist && sha256sum $(DIST_NAME).tar.gz > $(DIST_NAME).tar.gz.sha256
 
 clean:
 	rm -rf $(BUILD)

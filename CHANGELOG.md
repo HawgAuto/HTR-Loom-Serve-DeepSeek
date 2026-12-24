@@ -2,7 +2,9 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
-## Unreleased (post-`0.0.1`)
+## 0.0.2 — 2026-12-24
+
+- **Prebuilt package:** `make dist` builds a self-contained Linux tarball for `gfx1151` with the server, `libhrx.so`, the GPU kernels and the Engram metadata. No compiler, Bazel, HIP or Python is needed to run it.
 
 - **Docs and cleanup:** rewrote the README and moved benchmarks, configuration and development notes into `docs/`. The build instructions now use the `htr/gfx1151` HRX branch, because the server does not compile against current upstream HRX. `tools/gen_engram_meta.py` now explains that it needs `tokenizers<1`. Removed unused `src/http_server.*` and `configs/`, and tidied comments; the compiled kernel code is identical when built with the same compilers.
 

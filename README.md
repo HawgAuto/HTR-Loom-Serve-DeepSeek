@@ -44,7 +44,7 @@ You need:
 
 - A Strix Halo machine with 128 GB of memory, running Linux, with little else using memory
 - About 220 GB of free space on a fast NVMe drive
-- `g++` with C++20, Bazel, `hipcc` and `clang-offload-bundler` (HIP is only needed to build)
+- glibc 2.38 or newer, such as Ubuntu 24.04. No ROCm install is needed
 
 Linux must allow the GPU to use nearly all system memory. The test machine boots with:
 
@@ -52,19 +52,15 @@ Linux must allow the GPU to use nearly all system memory. The test machine boots
 amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ```
 
-### 2. Build
-
-Use the `htr/gfx1151` branch of HRX below. The server does not currently compile against the latest upstream HRX, and the branch has the compiler changes behind the published speeds.
+### 2. Get the server
 
 ```bash
-git clone -b htr/gfx1151 https://github.com/hstolte11-collab/hrx-system.git
-(cd hrx-system && bazel build //libhrx/src/libhrx:hrx //loom/src/loom/tools/loom-compile)
-
-git clone https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek.git
-cd HTR-Loom-Serve-DeepSeek
-make -j8 all HRX_ROOT="$PWD/../hrx-system" \
-  LOOM_COMP="$PWD/../hrx-system/bazel-bin/loom/src/loom/tools/loom-compile/loom-compile"
+curl -LO https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases/download/v0.0.2/HTR-Loom-Serve-DeepSeek-v0.0.2-linux-x86_64-gfx1151.tar.gz
+tar xf HTR-Loom-Serve-DeepSeek-v0.0.2-linux-x86_64-gfx1151.tar.gz
+cd HTR-Loom-Serve-DeepSeek-v0.0.2-linux-x86_64-gfx1151
 ```
+
+The package contains the server, its one library, the GPU kernels and the Engram metadata. To compile it yourself, see [Build from source](#build-from-source).
 
 ### 3. Download the model
 
@@ -73,13 +69,7 @@ hf download hstolte/DeepSeek-V4.1-Flash-1214-HTR-1.65BPW \
   --exclude "hessians_dense/*" --local-dir models/htr-1.65bpw
 ```
 
-Then create the Engram metadata, once. Engram is the model's lookup memory, read from the SSD while it runs.
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install "tokenizers<1" numpy
-.venv/bin/python tools/gen_engram_meta.py \
-  --tokenizer models/htr-1.65bpw/tokenizer.json --output build/engram_meta.bin
-```
+Engram is the model's lookup memory, read from the SSD while it runs.
 
 ### 4. Run
 
@@ -101,6 +91,30 @@ Check that `/health` shows `"engram_ready":true`. If the metadata file is missin
 
 > [!WARNING]
 > The server has no authentication and listens on all network interfaces unless you pass `--host`. Keep it on `127.0.0.1`, or put an authenticating proxy in front of it.
+
+## Build from source
+
+You need `g++` with C++20, Bazel, `hipcc` and `clang-offload-bundler`.
+
+Use the `htr/gfx1151` branch of HRX below. The server does not currently compile against the latest upstream HRX, and the branch has the compiler changes behind the published speeds.
+
+```bash
+git clone -b htr/gfx1151 https://github.com/hstolte11-collab/hrx-system.git
+(cd hrx-system && bazel build //libhrx/src/libhrx:hrx //loom/src/loom/tools/loom-compile)
+
+git clone https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek.git
+cd HTR-Loom-Serve-DeepSeek
+make -j8 all HRX_ROOT="$PWD/../hrx-system" \
+  LOOM_COMP="$PWD/../hrx-system/bazel-bin/loom/src/loom/tools/loom-compile/loom-compile"
+```
+
+Then create the Engram metadata, once, after downloading the model:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install "tokenizers<1" numpy
+.venv/bin/python tools/gen_engram_meta.py \
+  --tokenizer models/htr-1.65bpw/tokenizer.json --output build/engram_meta.bin
+```
 
 ## API
 
