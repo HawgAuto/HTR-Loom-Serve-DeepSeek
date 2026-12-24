@@ -89,6 +89,10 @@ int main(int argc, char** argv) {
       if (!std::isfinite(f)) ++nf2;
       else sq2 += static_cast<double>(f) * f;
     }
+    std::ofstream img(out_path + ".image", std::ios::binary);
+    img.write(reinterpret_cast<const char*>(r2[0].embeddings.data()),
+              static_cast<std::streamsize>(r2[0].embeddings.size() * sizeof(uint16_t)));
+    n_nonfinite += nf2;
     std::printf("[Test2 real image %s] vit=%dx%d llm=%dx%d tokens=%zu | on-demand total=%.1f ms | rms=%.6f | nonfinite=%d\n",
                 img_path.c_str(), r2[0].n_vit_h, r2[0].n_vit_w, r2[0].n_llm_h, r2[0].n_llm_w,
                 r2[0].token_types.size(), ms2, std::sqrt(sq2 / r2[0].embeddings.size()), nf2);
