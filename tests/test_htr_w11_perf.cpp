@@ -1211,12 +1211,12 @@ int main() {
     {
       auto mod_moe_d = ctx.load_hsaco("build/htr_w11_moe.hsaco");
       auto mod_rht_d = ctx.load_hsaco("build/htr_w11_rht128.hsaco");
-      auto b_ge = ctx.alloc_buffer(16384u * 4u, false, false);
-      auto b_go = ctx.alloc_buffer(16384u * 4u, false, false);
-      auto b_gc = ctx.alloc_buffer(16384u * 4u, false, false);
-      auto b_sl = ctx.alloc_buffer(16384u * 4u, false, false);
-      auto b_tk = ctx.alloc_buffer(16384u * 4u, false, false);
-      auto b_ng = ctx.alloc_buffer(16u * 4u, false, false);
+      auto b_ge = ctx.alloc_buffer(131072u * 4u, false, false);
+      auto b_go = ctx.alloc_buffer(131072u * 4u, false, false);
+      auto b_gc = ctx.alloc_buffer(131072u * 4u, false, false);
+      auto b_sl = ctx.alloc_buffer(131072u * 4u, false, false);
+      auto b_tk = ctx.alloc_buffer(131072u * 4u, false, false);
+      auto b_ng = ctx.alloc_buffer((16u + 131072u) * 4u, false, false);
       auto b_skp = ctx.alloc_buffer(8u * 1024u * 1024u, false, false);
 
       struct __attribute__((packed)) PConsts { int32_t T, top_k, E, csh; };
