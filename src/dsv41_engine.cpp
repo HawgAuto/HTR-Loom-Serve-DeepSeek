@@ -119,8 +119,8 @@ int dspark_target_idx(int l) {
 //   - Per-slot L20 candidate block masks (512 B/slot @ 32K).
 //   - 1-token Q/O scratch buffers (128 KiB total) for aliasing-free multi-slot sparse_attn.
 //   - Separate L14 Engram staging buffer (sized to max_t_, 24 MiB @ 2048) so L1 and L14 need zero mid-forward sync.
-constexpr int kCarryRingSlots = 64; // covers up to 128 tokens (SLIDING_WINDOW) of exact cr=2 rollback!
-constexpr int kMaxVerifyGraphT = 48; // lazy 0-recapture HrxGraph sets for T in {1..48} (covers full Deep-SAM!)
+constexpr int kCarryRingSlots = 64; // covers up to 128 tokens (SLIDING_WINDOW) of exact cr=2 rollback
+constexpr int kMaxVerifyGraphT = 48; // lazy 0-recapture HrxGraph sets for T in {1..48} (covers full Deep-SAM)
 constexpr int kMaxBatchGraphB = 32; // lazy 0-recapture HrxGraph sets for all B in {2..32}
 
 inline int batch_graph_slot(int B) {
@@ -323,7 +323,7 @@ struct EngineAux {
     int start_pos = -1;
     int count = 0;
     int cap_k = 0;
-    htr::HrxBuffer b_data; // GPU UMA [NUM_LAYERS, cap_k, HEAD_DIM] BF16 (async D2D, zero sync!)
+    htr::HrxBuffer b_data; // GPU UMA [NUM_LAYERS, cap_k, HEAD_DIM] BF16 (async D2D, zero sync)
   };
   std::vector<VerifyWinBackup> verify_win_bak;
   std::vector<htr::HrxBuffer> cand_mask;
@@ -352,7 +352,7 @@ struct EngineAux {
   bool has_batch_argmax = false;
   bool has_batch_win_scatter = false;
   bool has_batch_sparse_attn = false;
-  // Wave 6: bucketed prefill HrxGraph cache (<= 4 graphs, ~11.6 MiB @ 4 KiB/node) + GPU cids kernel.
+  // Bucketed prefill HrxGraph cache (<= 4 graphs, ~11.6 MiB @ 4 KiB/node) + GPU cids kernel.
   struct PrefillGraphKey {
     int32_t stage = 0;   // 0=ced_enc (pos0=0), 1=ced_tail (T=128)
     int32_t T = 0;
@@ -398,7 +398,7 @@ struct EngineAux {
   int next_engram_n = 0;
   bool moe_skipped_comb_pending = false;
 
-  // Deferred DSpark post-verify seeding (#75) + per-slot row offset in b_main_hiddens_ for verify_batch.
+  // Deferred DSpark post-verify seeding + per-slot row offset in b_main_hiddens_ for verify_batch.
   bool defer_dspark_seed = false;
   std::vector<int> verify_batch_row_off;
 
@@ -442,7 +442,7 @@ struct EngineAux {
   htr::HrxBuffer b_tree_commit_lat;     // BF16 [16, 512] host-mapped staging for commit_tree_path
   htr::HrxBuffer b_tree_prefix_cids_cr2;// I32 [16, INDEX_TOPK]
   htr::HrxBuffer b_tree_prefix_cids_cr1;// I32 [16, INDEX_TOPK]
-  htr::HrxBuffer b_tree_cos_f32[2];     // F32 [16, 32] tiny per-step tree RoPE table (works at 1M ctx!)
+  htr::HrxBuffer b_tree_cos_f32[2];     // F32 [16, 32] tiny per-step tree RoPE table (works at 1M ctx)
   htr::HrxBuffer b_tree_sin_f32[2];     // F32 [16, 32]
   int tree_last_start_pos = 0;
   int tree_last_T = 0;
@@ -645,7 +645,7 @@ void Dsv41Engine::init_rope_freqs() {
       }
       hf[i] = freq;
     }
-    // Table-free FP64-turns RoPE (512 B total vs 512 MiB @ 1M; 0/704 BF16 flips!).
+    // Table-free FP64-turns RoPE (512 B total vs 512 MiB @ 1M; 0/704 BF16 flips).
     // Default ON when max_seq_len >= 128K (override via DSV41_ROPE_CW=0|1).
     const char* rope_cw_env = std::getenv("DSV41_ROPE_CW");
     const bool rope_cw = (rope_cw_env && *rope_cw_env)
@@ -694,8 +694,6 @@ void Dsv41Engine::alloc_runtime_buffers() {
   constexpr int HD = Config::HEAD_DIM;
   constexpr int H = Config::NUM_HEADS;
   constexpr int QLR = Config::Q_LORA_RANK;
-  constexpr int OG = Config::O_GROUPS;
-  constexpr int OLR = Config::O_LORA_RANK;
   constexpr int INTER = Config::MOE_INTER_SIZE;
   constexpr int E = Config::N_ROUTED_EXPERTS;
   constexpr int K = Config::TOP_K;
@@ -780,7 +778,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
                 static_cast<double>(idx_scores_bytes) / (1024.0 * 1024.0));
   }
 
-  // Persistent per-pool BMW buffers (exact per-pool comp_kv_cap(k) instead of cr=1 for all 4 pools!)
+  // Persistent per-pool BMW buffers (exact per-pool comp_kv_cap(k) instead of cr=1 for all 4 pools)
   {
     auto& aux_b = get_aux(this);
     aux_b.max_bmw_blks = std::max(1, (max_comp_cap_ + 63) >> 6);
@@ -809,7 +807,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
   auto add_item = [&](htr::HrxBuffer& buf, size_t bytes, int s, int e) {
     aitems.push_back(ArenaItem{&buf, std::max<size_t>(64, bytes), s, e, 0});
   };
-  // Keep host-visible CPU-touched buffers as dedicated alloc() so b_arena_ is 100% DEVICE_LOCAL (full MALL/GL2 caching!).
+  // Keep host-visible CPU-touched buffers as dedicated alloc() so b_arena_ is 100% DEVICE_LOCAL (full MALL/GL2 caching).
   b_h_           = alloc(T * Config::HC_DIM * sizeof(uint16_t));
   b_ced_stash_h_ = alloc(static_cast<size_t>(kMaxCedTail) * Config::HC_DIM * sizeof(uint16_t));
   b_ced_stash_pre_ = alloc(static_cast<size_t>(kMaxCedTail) * Config::HC_MULT * sizeof(float));
@@ -840,7 +838,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
 
   add_item(b_mhc_post_,    T * Config::HC_MULT * sizeof(float), 3, 25);
   add_item(b_mhc_comb_,    T * Config::HC_MULT * Config::HC_MULT * sizeof(float), 3, 25);
-  // Wave 6 fix: prefill_batch_slots loops g=0..G-1 writing b_attn_o_ (14..15) per sequence
+  // prefill_batch_slots loops g=0..G-1 writing b_attn_o_ (14..15) per sequence
   // while subsequent sequences read b_qr_ and write compressor/indexer scratch (7..12).
   // Keep those lifetimes >= 16 so none can alias b_attn_o_ across iterations.
   add_item(b_qr_,          T * QLR * sizeof(uint16_t), 5, 16);
@@ -850,7 +848,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
   add_item(b_idx_k_tmp_,   T * Config::INDEX_HEAD_DIM * sizeof(uint16_t), 9, 16);
   add_item(b_idx_q_,       idx_t * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * sizeof(uint16_t), 10, 16);
   add_item(b_idx_w_,       idx_t * Config::INDEX_N_HEADS * sizeof(float), 10, 16);
-  // Keep b_idx_scores_ aliased in b_arena_ when <= 136 MiB (includes 1M strip=32 at 128.0 MiB!).
+  // Keep b_idx_scores_ aliased in b_arena_ when <= 136 MiB (includes 1M strip=32 at 128.0 MiB).
   if (idx_scores_bytes <= (136u << 20)) {
     add_item(b_idx_scores_, idx_scores_bytes, 11, 16);
   } else {
@@ -860,7 +858,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
   add_item(b_q_,           T * (H * HD + 128) * sizeof(uint16_t), 5, 14);
   add_item(b_attn_o_,      T * (H * HD + 128) * sizeof(uint16_t), 14, 15);
   add_item(b_oa_,          T * (Config::O_GROUPS * Config::O_LORA_RANK + 128) * sizeof(uint16_t), 15, 15);
-  // b_htr_sx_ spans msu2 (op 4..5), wq_b (13), woa (15), msu3 (18..19) -> keep conservative [4..19] unless split!
+  // b_htr_sx_ spans msu2 (op 4..5), wq_b (13), woa (15), msu3 (18..19) -> keep conservative [4..19] unless split
   add_item(b_htr_sx_,      sx_bytes, 0, 27);
   add_item(b_rlogits_,     T * E * sizeof(float), 17, 17);
   add_item(b_topk_idx_,    T * K * sizeof(int32_t), 17, 25);
@@ -1394,7 +1392,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   } else {
     const int ei = Config::engram_idx(l);
     if (ei >= 0 && lw.has_engram && engram_.ready()) {
-      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O!
+      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
       const auto& rows_bf16 = engram_.wait_and_get(ei);
       const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
       if (!engram_.last_used_direct(ei)) {
@@ -1493,7 +1491,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     const int q_ldy_active = use_q_pad ? (H * HD + 128) : (H * HD);
     aux_q_ldy = q_ldy_active;
     if (use_fused_q_norm_i8) {
-      // Pad q_b ldy 32768 -> 32896 (+256 B) to break 65536 B (2^16) LPDDR5X channel collision + single-pass wq_b!
+      // Pad q_b ldy 32768 -> 32896 (+256 B) to break 65536 B (2^16) LPDDR5X channel collision + single-pass wq_b
       const int kWqBTc = (use_q_pad && b_htr_sx_.size() >= static_cast<size_t>(T) * static_cast<size_t>(QLR)) ? T : 1024;
       for (int t0 = 0; t0 < T; t0 += kWqBTc) {
         const int tc = std::min(T - t0, kWqBTc);
@@ -1515,7 +1513,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, T, QLR, Config::RMS_EPS);
       htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, T, true);
     }
-    // wkv moved right after wq_a to keep b_x_ L0/GL1-hot!
+    // wkv moved right after wq_a to keep b_x_ L0/GL1-hot
     if (do_prof) pr.qkv += prof_ms(*ctx_, pt0);
   }
 
@@ -1546,7 +1544,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                                aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
                                T, H, HD, start_pos, /*inverse=*/false);
     }
-    // CRITICAL Case C invariant: do NOT overwrite win_kv_pool_ before copy_window_hist reads it!
+    // CRITICAL Case C invariant: do NOT overwrite win_kv_pool_ before copy_window_hist reads it
     const bool write_ring_now = !is_case_c;
     ops_.kv_norm_rope_win_loom(*ctx_, b_kv_, lw.kv_norm,
                                aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
@@ -1585,7 +1583,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     attn_win_base_pos = start_pos;
     attn_ced_clamp = (start_pos > 0);
   } else if (start_pos == 0) {
-    // Case B: Chunk 0 -> linear b_kv_ (prevents 128-slot ring overwrite on T > 128!).
+    // Case B: Chunk 0 -> linear b_kv_ (prevents 128-slot ring overwrite on T > 128).
     if (!kv_ring_written) {
       ops_.write_window_kv(*ctx_, win_kv_pool_[static_cast<size_t>(l)], b_kv_, T, HD,
                            0, Config::SLIDING_WINDOW, win_slot_off);
@@ -2186,7 +2184,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
     forward_layer_range_slot(slot, 0, s1, T, start_pos, true, hook);
 
     if (engram_.ready() && n_layers > 1 && weights_.layer(1).has_engram) {
-      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O!
+      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
       const auto& rows0 = engram_.wait_and_get(0);
       if (!engram_.last_used_direct(0)) {
         std::memcpy(b_eng_in_.host_ptr(), rows0.data(), rows0.size() * sizeof(uint16_t));
@@ -2198,7 +2196,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
     forward_layer_range_slot(slot, s1, s2, T, start_pos, true, hook);
 
     if (engram_.ready() && n_layers > 14 && weights_.layer(14).has_engram) {
-      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O!
+      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
       const auto& rows1 = engram_.wait_and_get(1);
       if (!engram_.last_used_direct(1)) {
         std::memcpy(aux.b_eng_in_l14.host_ptr(), rows1.data(), rows1.size() * sizeof(uint16_t));
@@ -2503,7 +2501,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
 
   // ---- CED (Chunked Encoder-Decoder) L20..L39 Decoder-Tail Replay ----
   // 1. Encoder pass over tokens [prefix_len..T-1]: run L00..L19 + L20 compressor ONLY
-  //    (bit-exact comp_kv_pool_[3] & idx_k_pool_[3] for ALL tokens!), stash final
+  //    (bit-exact comp_kv_pool_[3] & idx_k_pool_[3] for ALL tokens), stash final
   //    ced_tail_ rows of L19 output into b_ced_stash_h_ (10 MiB).
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int HD = Config::HEAD_DIM;
@@ -2561,7 +2559,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       return std::chrono::duration<double, std::milli>(b - a).count();
     };
     if (weights_.embed().is_resident()) {
-      // Embed is pure host RAM (~5 ms memcpy): launch Engram SSD I/O FIRST to overlap!
+      // Embed is pure host RAM (~5 ms memcpy): launch Engram SSD I/O FIRST to overlap
       if (engram_.ready()) {
         st.engram_hist.insert(st.engram_hist.end(),
                               comp_ids.begin() + (pos0 - comp_base),
@@ -2574,7 +2572,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
           const int next_pos = pos0 + tc;
           const int next_tc = chunk_len_at(next_pos);
           build_tails(next_pos, next_tc, tails_next);
-          // Step 9D: Auto-chain next chunk LRU prefetch as soon as this chunk's L1+L14 reads finish!
+          // Step 9D: Auto-chain next chunk LRU prefetch as soon as this chunk's L1+L14 reads finish
           engram_.queue_next_prefetch(tails_next.data(), next_tc);
         }
         aux.next_engram_tails = nullptr;
@@ -2829,7 +2827,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       hit = &aux.prefill_graphs.back().graph;
     }
     hit->launch(ctx_->stream());
-    // Wave 6 fix: copy_d2d runs directly on stream_ (not captured in HrxGraph), so run the
+    // copy_d2d runs directly on stream_ (not captured in HrxGraph), so run the
     // 53 KiB last-row gather + 1-token L39 eagerly right after the L20..L38 graph finishes.
     if (use_l39_sc) {
       constexpr int kLast = Config::NUM_LAYERS - 1;
@@ -2851,7 +2849,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
     forward_layer_range_slot(slot, 20, kLast, tail_t, tail_start, false, {}, /*skip_l20_comp_write=*/true);
     const auto& lw39 = weights_.layer(kLast);
     const size_t win_off39 = static_cast<size_t>(slot) * win_kv_slot_bytes();
-    // 1. Populate win_kv_pool_[39] bit-exactly for all tail_t tokens (decode-safe!).
+    // 1. Populate win_kv_pool_[39] bit-exactly for all tail_t tokens (decode-safe).
     htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw39.wkv, b_htr_sx_, b_logits_, tail_t, /*out_bf16=*/true);
     ops_.kv_norm_rope_win_loom(*ctx_, b_kv_, lw39.kv_norm,
                                aux.b_rope_cos_f32[1], aux.b_rope_sin_f32[1],
@@ -2955,7 +2953,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
     }
   }
 
-  // Wave 5 Lane 3: 64 B host-mapped BatchSeqMeta[G] aligned with @attn-mhc-ragged (#7/#14).
+  // 64 B host-mapped BatchSeqMeta[G] aligned with @attn-mhc-ragged.
   struct alignas(16) BatchSeqMeta {
     int32_t slot;
     int32_t t_off;
@@ -3176,7 +3174,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
     const bool use_batch_row_pad = (total_T >= 1024);
     (void)use_batch_row_pad;
     (void)any_trimmed;
-    // Wave 6 numeric parity for short-sequence batches (min_seq_len < 128):
+    // Numeric parity for short-sequence batches (min_seq_len < 128):
     // serial prefill_slot uses F16 dense/woa8 + wmma64 bf16_linear (and non-chunked mHC for <64,
     // fused RoPE + mqa_v2 for >kMaxVerifyGraphT). Mirror those kernel selections while staying
     // fully batched across total_T; long-sequence batches (min_seq_len >= 128) keep full INT8 fast path.
@@ -3214,7 +3212,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
     //   Pass seq_meta.data() in a 64B*G host-mapped HrxBuffer.
     //   At l == 20, compact trailing tl=seq_tail_len[g] rows of b_h_ into contiguous [total_tail_T, HC_DIM].
     //   At l == 39 (when !dsp_on && !env_flag_enabled("DSV41_NO_L39_SHORTCUT")):
-    //     run wkv+kv_norm+rope->win_kv_pool_[39] for all tail rows, then run full L39 only on the G final rows!
+    //     run wkv+kv_norm+rope->win_kv_pool_[39] for all tail rows, then run full L39 only on the G final rows
     for (int l = 0; l < n_layers; ++l) {
       const auto& lw = weights_.layer(l);
       const int cr = Config::compress_ratio(l);
@@ -3237,7 +3235,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
 
       const int ei = Config::engram_idx(l);
       if (ei >= 0 && lw.has_engram && eng_on) {
-        ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O!
+        ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
         const auto& rows_bf16 = engram_.wait_and_get(ei);
         const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
         if (!engram_.last_used_direct(ei)) {
@@ -3308,7 +3306,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
       }
       if (do_prof) pr.qkv += prof_ms(*ctx_, pt0);
 
-      // Wave 6: 4-kernel ragged BatchSeqMeta[G] dispatch (kills 4,800-launch serial G-loop!).
+      // 4-kernel ragged BatchSeqMeta[G] dispatch (kills 4,800-launch serial G-loop).
       // Loads <kernel_dir>/dsv41_attn_b2_ragged.hsaco once.
       static bool s_rag_init = false, s_rag_ok = false;
       static htr::HrxModule s_rag_mod;
@@ -3339,7 +3337,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
         }
       }
       // Fast ragged path fires when no compressor/indexer work is required (cr==0 layers: L0, L1, L21..39 w/o idx
-      // or cr>0 layers whose comp_kv_pool_ is populated). Zero per-seq RoPE/window/attention launches!
+      // or cr>0 layers whose comp_kv_pool_ is populated). Zero per-seq RoPE/window/attention launches
       const bool use_ragged_here = s_rag_ok && !no_batch_ragged && (G >= 2) && (G <= 64) && (Config::kv_source_idx(l) < 0);
       if (use_ragged_here) {
         std::vector<BatchSeqMeta> cur_meta = seq_meta;
@@ -3347,7 +3345,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
         std::memcpy(s_rag_meta.host_ptr(), cur_meta.data(), static_cast<size_t>(G) * sizeof(BatchSeqMeta));
         uint32_t eps_bits = 0; const float eps_f = Config::RMS_EPS; std::memcpy(&eps_bits, &eps_f, 4);
         uint32_t scale_bits = 0; std::memcpy(&scale_bits, &attn_scale, 4);
-        // 1) Ragged kv_norm + FP64-turns RoPE + win_kv_pool_[l] ring write (1 launch across total_T!)
+        // 1) Ragged kv_norm + FP64-turns RoPE + win_kv_pool_[l] ring write (1 launch across total_T)
         {
           hrx_buffer_ref_t rf[5] = {b_kv_.ref(), lw.kv_norm.ref(), s_rag_invf[rope_idx].ref(),
                                     win_kv_pool_[static_cast<size_t>(l)].ref(), s_rag_meta.ref()};
@@ -3356,7 +3354,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
           ctx_->dispatch(s_rag_mod, "dsv41_kv_norm_rope_win_ragged_loom",
                          static_cast<uint32_t>(total_T), 1u, 1u, rf, 5, &c, sizeof(c), 32u, 1u, 1u);
         }
-        // 2) Ragged q_rope_inplace (1 launch across total_T!)
+        // 2) Ragged q_rope_inplace (1 launch across total_T)
         {
           hrx_buffer_ref_t rf[3] = {b_q_.ref(), s_rag_invf[rope_idx].ref(), s_rag_meta.ref()};
           struct __attribute__((packed)) C { int32_t G, H, HD, q_stride, inverse, use_tail; }
@@ -3365,7 +3363,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
                          static_cast<uint32_t>((H + 31) / 32), static_cast<uint32_t>(total_T), 1u,
                          rf, 3, &c, sizeof(c), 256u, 1u, 1u);
         }
-        // 3) Ragged sparse_attn_mqa_wmma_v2 (1 launch, grid=(H/64, total_T, 1), fills all 40 CUs!)
+        // 3) Ragged sparse_attn_mqa_wmma_v2 (1 launch, grid=(H/64, total_T, 1), fills all 40 CUs)
         {
           hrx_buffer_ref_t rf[8] = {b_attn_o_.ref(), b_q_.ref(),
                                     win_kv_pool_[static_cast<size_t>(l)].ref(),
@@ -3380,7 +3378,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
                          static_cast<uint32_t>(H / 64), static_cast<uint32_t>(total_T), 1u,
                          rf, 8, &c, sizeof(c), 512u, 1u, 1u);
         }
-        // 4) Ragged inverse RoPE on b_attn_o_ before wo_a8 (1 launch; F5 ragged woa8_inv_rope hooks right here!)
+        // 4) Ragged inverse RoPE on b_attn_o_ before wo_a8 (1 launch; F5 ragged woa8_inv_rope hooks right here)
         {
           hrx_buffer_ref_t rf[3] = {b_attn_o_.ref(), s_rag_invf[rope_idx].ref(), s_rag_meta.ref()};
           struct __attribute__((packed)) C { int32_t G, H, HD, q_stride, inverse, use_tail; }
@@ -3508,7 +3506,7 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
               comp_idx_ptr = &b_comp_idxs_;
               // Store each sequence's top-K indices at its own t_off slice so downstream layers
               // without lw.has_indexer (L21..23, L25..27, L29..31, L33..35, L37..39) read the
-              // right sequence's indices instead of sequence G-1's overwritten slice!
+              // right sequence's indices instead of sequence G-1's overwritten slice
               cidx_off = static_cast<size_t>(t_off) * Config::INDEX_TOPK * sizeof(int32_t);
               if (lw.has_indexer) {
                 if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
@@ -4554,7 +4552,7 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
       // 3-segment replay: L00 | L01..L13 | L14..L39 + head (+ argmax_batch)
       sg[0].launch(ctx_->stream());
       if (eng_on && weights_.layer(1).has_engram) {
-        ctx_->flush(); // Submit sg[0] before blocking on Engram L1 SSD I/O!
+        ctx_->flush(); // Submit sg[0] before blocking on Engram L1 SSD I/O
         const auto& rows0 = engram_.wait_and_get(0);
         if (!engram_.last_used_direct(0)) {
           std::memcpy(b_eng_in_.host_ptr(), rows0.data(), rows0.size() * sizeof(uint16_t));
@@ -4562,7 +4560,7 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
       }
       sg[1].launch(ctx_->stream());
       if (eng_on && weights_.layer(14).has_engram) {
-        ctx_->flush(); // Submit sg[1] before blocking on Engram L14 SSD I/O!
+        ctx_->flush(); // Submit sg[1] before blocking on Engram L14 SSD I/O
         const auto& rows1 = engram_.wait_and_get(1);
         if (!engram_.last_used_direct(1)) {
           std::memcpy(aux.b_eng_in_l14.host_ptr(), rows1.data(), rows1.size() * sizeof(uint16_t));
@@ -4606,7 +4604,7 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
       const auto& lw = weights_.layer(l);
       const int ei = Config::engram_idx(l);
       if (ei >= 0 && lw.has_engram && eng_on) {
-        ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O!
+        ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
         const auto& rows_bf16 = engram_.wait_and_get(ei);
         const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
         if (!engram_.last_used_direct(ei)) {
@@ -4692,7 +4690,7 @@ void Dsv41Engine::verify_slot(int slot, const int32_t* tokens, int K_plus_1, flo
   aux.verify_batch_row_off[static_cast<size_t>(slot)] = 0;
   if (K_plus_1 > 1 && sp + K_plus_1 > Config::SLIDING_WINDOW &&
       static_cast<size_t>(slot) < aux.verify_win_bak.size()) {
-    // Async GPU D2D backup of overwritten ring rows — zero ctx_->sync() & zero CPU uncached UMA reads!
+    // Async GPU D2D backup of overwritten ring rows — zero ctx_->sync() & zero CPU uncached UMA reads
     auto& bak = aux.verify_win_bak[static_cast<size_t>(slot)];
     const int n_layers = weights_.loaded_layers();
     constexpr int WIN = Config::SLIDING_WINDOW;
@@ -4777,7 +4775,7 @@ void Dsv41Engine::dspark_seed_after_verify(int slot, int accepted_plus_1) {
   const int row_off = (static_cast<size_t>(slot) < aux.verify_batch_row_off.size())
                           ? aux.verify_batch_row_off[static_cast<size_t>(slot)]
                           : 0;
-  // #75: Seed ONLY the accepted+1 committed tokens (saves streaming rejected drafts through 43.3 MB main_proj+wkv!).
+  // #75: Seed ONLY the accepted+1 committed tokens (saves streaming rejected drafts through 43.3 MB main_proj+wkv).
   const int start_pos = std::max(0, slot_pos(slot) - accepted_plus_1);
   dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(),
                         slot, accepted_plus_1, start_pos, b_cos_[0], row_off);
@@ -5549,7 +5547,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
   aux.tree_last_T = T;
 
   // Populate tiny 16-row per-step RoPE cos/sin table so tree verification works at full 1M context
-  // even when table-free RoPE (DSV41_ROPE_CW=1) skips allocating b_rope_cos_f32!
+  // even when table-free RoPE (DSV41_ROPE_CW=1) skips allocating b_rope_cos_f32
   // rope_sp = 2 + (start_pos & 1) preserves exact odd/even parity for cr=2 and ensures pos_u - 1 >= 1.
   const int rope_sp = 2 + (start_pos & 1);
   constexpr int kHalfRope = Config::ROPE_DIM / 2;
@@ -5656,7 +5654,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
 
     gs.pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
 
-    // Tree-depth forward RoPE on K [T, 1, 512] (Q RoPE fused in-register inside k_sparse_attn_mqa_wmma_tree!)
+    // Tree-depth forward RoPE on K [T, 1, 512] (Q RoPE fused in-register inside k_sparse_attn_mqa_wmma_tree)
     {
       hrx_buffer_ref_t refs[4] = {
           b_kv_.ref(), aux.b_tree_cos_f32[rope_idx].ref(),
@@ -5755,7 +5753,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
       }
     }
 
-    // Exact WMMA Tree Sparse Attention (1 WG per tree node across ALL 64 heads + fused fwd Q-RoPE!)
+    // Exact WMMA Tree Sparse Attention (1 WG per tree node across ALL 64 heads + fused fwd Q-RoPE)
     {
       const htr::HrxBuffer& comp_mask_buf =
           (cr == 0) ? aux.b_tree_zero_mask : ((cr == 2) ? aux.b_tree_comp_mask_cr2 : aux.b_tree_comp_mask_cr1);

@@ -41,7 +41,7 @@ struct GenerationRequest {
   std::vector<int32_t> stop_token_ids;
   std::vector<std::string> stop_strings;
 
-  // Wave 5 / 5.5 HTTP + sampling + cancellation + tool-calling ABI fields (aligned with #21/#22)
+  // HTTP + sampling + cancellation + tool-calling ABI fields (aligned with #21/#22)
   std::atomic<bool>* cancelled = nullptr;
   float min_p = 0.0f;
   float repetition_penalty = 1.0f;
@@ -58,7 +58,7 @@ struct GenerationRequest {
 };
 
 // Honor explicit positive think budgets up to max_tokens - 1.
-// Default cfg_budget == 0 leaves thinking uncapped (fixes Wave 5.5 P1 silent 50% truncation).
+// Default cfg_budget == 0 leaves thinking uncapped (fixes silent 50% truncation).
 inline int compute_think_budget_limit(bool start_in_think, int cfg_budget, int max_tokens) {
   if (!start_in_think || cfg_budget <= 0 || max_tokens <= 1) return 0;
   return std::min(cfg_budget, max_tokens - 1);
@@ -107,7 +107,7 @@ struct HealthSnapshot {
 //   - Batched DSpark verification (verify_batch T = sum(1 + K_b), B=4 K=3 -> T=16 sweet spot)
 //   - AdaptiveSpecController + 50-bin PAV isotonic tail pruning
 //   - Tier-1 DsmlTagDispatchFSM (0.00 ms) + Tier-2 Deep-SAM + Tier-3 DSpark (0-TV DICE w/ branch_id)
-//   - Wave 5.5 P0/P1: thinking guard fix, reasoning_tokens, context_length_exceeded,
+//   - thinking guard fix, reasoning_tokens, context_length_exceeded,
 //     has_seed, penalties/logit_bias/min_p/ignore_eos/min_tokens, tool_choice, cancellation.
 class Dsv41Scheduler {
  public:

@@ -79,7 +79,7 @@ class HtrW11Kernels {
  public:
   HtrW11Kernels() = default;
 
-  // Wave 6 numeric-parity override: force F16 activation paths in dense_linear/woa8.
+  // numeric-parity override: force F16 activation paths in dense_linear/woa8.
   void set_force_f16_dense(bool v) { force_f16_dense_ = v; }
   bool force_f16_dense() const { return force_f16_dense_; }
   void set_force_f16_woa8(bool v) { force_f16_woa8_ = v; }
@@ -253,10 +253,10 @@ class HtrW11Kernels {
   //   2. For each (t, slot in 0..top_k-1):
   //        - Reads w13.meta[eid] (word_offset, k4) -> dispatches compile-time k4 kernel
   //        - Computes gate/up [4608] -> sv13 RHT-128 -> SwiGLU(limit=10.0) -> mid [2304]
-  //          (Note: verify exact sv13 placement: W = Sv * Ho * Q * Hi * Su, so Sv*Ho applies to output rows!)
+  //          (Note: verify exact sv13 placement: W = Sv * Ho * Q * Hi * Su, so Sv*Ho applies to output rows)
   //        - Applies w2.su[eid] RHT-128 -> w2 -> sv2 RHT-128 * scale * (topk_wt * route_scale)
   //        - Accumulates into y_acc_f32[t, 5120]
-  //   topk_ids: I32 [T * top_k], topk_wts: F32 [T * top_k] (already normalized, multiplied by route_scale inside OR caller passes scaled - see contract below!)
+  //   topk_ids: I32 [T * top_k], topk_wts: F32 [T * top_k] (already normalized, multiplied by route_scale inside OR caller passes scaled - see contract below)
   //   CONTRACT: Caller passes raw normalized topk_wts; kernel multiplies by route_scale (1.5f).
   //   scratch_x_rot: >= T * N_in * 2 bytes (F16/BF16)
   //   scratch_mid:   >= T * top_k * 4608 * 4 bytes (F32)

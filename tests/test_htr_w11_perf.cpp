@@ -1040,7 +1040,7 @@ int main() {
     auto mh = ctx.alloc_buffer(size_t(Tmax) * top_k * N2 * 2, false, false);
     auto mout = ctx.alloc_buffer(size_t(Tmax) * top_k * M2 * 4, false, false);
 
-    // Skewed routing so some experts hit WMMA (M_e>=8) and some hit pairs (M_e<8)!
+    // Skewed routing so some experts hit WMMA (M_e>=8) and some hit pairs (M_e<8)
     int32_t* p_ids = static_cast<int32_t*>(bids.host_ptr());
     float* p_wts = static_cast<float*>(bwts.host_ptr());
     for (int t = 0; t < Tmax; ++t) {
@@ -1097,7 +1097,7 @@ int main() {
       if (!check_gate("moe_gemv_sk_T1_fp64", compare_f64(got_m1, ref_m1), 0.99999, 5e-3)) ++fails;
     }
 
-    // Reference: exact T=1 decode per token for t in 0..63 (used to gate T=6, 16, 64, 512!)
+    // Reference: exact T=1 decode per token for t in 0..63 (used to gate T=6, 16, 64, 512)
     std::vector<double> ref_t1_64(size_t(64) * M2, 0.0);
     {
       auto bx1 = ctx.alloc_buffer(size_t(N13) * 2, true, true);
@@ -1704,7 +1704,7 @@ int main() {
       auto b_cids = ctx.alloc_buffer(size_t(max_seqs) * cids_stride * 4, true, false);
       auto b_sink = ctx.alloc_buffer(size_t(H) * 4, true, false);
 
-      // Populate deterministic window KV & NVFP4 compressed KV (incl. subnormals & sign-bit E4M3!)
+      // Populate deterministic window KV & NVFP4 compressed KV (incl. subnormals & sign-bit E4M3)
       std::vector<uint16_t> win_tmp(size_t(win_size) * HD);
       uint16_t* wp = static_cast<uint16_t*>(b_win.host_ptr());
       uint8_t* cp = static_cast<uint8_t*>(b_comp.host_ptr());
@@ -1746,7 +1746,7 @@ int main() {
             else row[HD / 2 + g] = uint8_t(0x08u + (byte_d(rng) & 0x3Fu)); // bounded normals (no inf/nan)
           }
         }
-        // Populate indirect cids with negative -1 skips!
+        // Populate indirect cids with negative -1 skips
         int32_t* ir = ip + size_t(sl) * cids_stride;
         for (int j = 0; j < cids_stride; ++j) {
           ir[j] = (j % 5 == 2) ? -1 : cid_d(rng);

@@ -259,7 +259,7 @@ struct __attribute__((packed)) MoeDedupConsts {
 constexpr size_t kPlanBufElems = 131072u;
 constexpr size_t kPlanNumGrpElems = 16u + 131072u;
 constexpr int kPlanMaxE = 512;
-constexpr size_t kPlanMaxSlots = 98304u;  // 16384 * top_k=6 single-pass MoE!
+constexpr size_t kPlanMaxSlots = 98304u;  // 16384 * top_k=6 single-pass MoE
 constexpr size_t kIu8MetaElems = 131072u;  // 512 KiB per buffer (covers 8*16384 woa8 and 98304 MoE slots)
 
 struct __attribute__((packed)) WmmaConsts {
@@ -373,7 +373,7 @@ inline int choose_split_k_mT(int M, int N, int tc, size_t partial_bytes) {
     } else if (m_blocks <= 20) {
       sk = 4;   // sh_w1/w3 M=2304 (72 WGs -> 1.60 ms/40L)
     } else {
-      sk = 1;   // wo_b/sh_w2/wq_b/lm_head (M>=5120 -> direct sk=1, 200-218 GB/s, zero finalize!)
+      sk = 1;   // wo_b/sh_w2/wq_b/lm_head (M>=5120 -> direct sk=1, 200-218 GB/s, zero finalize)
     }
   } else if (m_blocks <= 12) {
     sk = 16;  // wq_a M=1280 (m_blocks=10 -> 160 WGs)
@@ -903,7 +903,7 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
       }
       return;
     }
-    // Wave 6 fix: b1_w1_epi regressed B=1 decode by ~3.9 ms/tok (42.2 -> 38.3 ms); default OFF (opt-in via DSV41_USE_B1_W1_EPI=1).
+    // b1_w1_epi regressed B=1 decode by ~3.9 ms/tok (42.2 -> 38.3 ms); default OFF (opt-in via DSV41_USE_B1_W1_EPI=1).
     static const bool use_b1_w1_epi = []() {
       const char* no = std::getenv("DSV41_NO_B1_W1_EPI");
       if (no && *no && std::atoi(no) != 0) return false;
@@ -1050,7 +1050,7 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
         const std::string qk = qraw_wmma_name(w.k4);
         const std::string qk16 = t16_k4 ? qraw_wmma_t16_name(w.k4) : std::string();
         const std::string qk128 = t128_k4 ? qraw_wmma_t128_name(w.k4) : std::string();
-        // Wave 6 fix: balance chunks when T > tc_max so a tail never drops below tc >= 128
+        // Balance chunks when T > tc_max so a tail never drops below tc >= 128
         // into the non-SOA F16 fallback when w.is_soa is true.
         int chunk_tc = tc_max;
         if (T > tc_max && use_iu8_d) {
@@ -1715,7 +1715,7 @@ void HtrW11Kernels::woa_8group_packed(const htr::HrxContext& ctx,
     }
     const std::string qk = woa8_qraw_wmma_name(wp.k4);
     const std::string qk128 = use_t128 ? woa8_qraw_wmma_t128_name(wp.k4) : std::string();
-    // Wave 6 fix: balance chunks so a tail chunk never drops below the iu8 path threshold
+    // Balance chunks so a tail chunk never drops below the iu8 path threshold
     // (e.g. T=1040 with tc_max=1024 split 1024+16, sending 16 rows to the f16 path).
     int chunk_tc = tc_max;
     if (T > tc_max) {
@@ -1730,7 +1730,7 @@ void HtrW11Kernels::woa_8group_packed(const htr::HrxContext& ctx,
       const int tc = std::min(T - t0, chunk_tc);
       const size_t tx_off = size_t(t0) * row_bytes_x;
       const size_t ty_off = size_t(t0) * row_bytes_y;
-      const int32_t i8_stride = N_g + 256;  // 4352 B = 17 * 256 B (conflict-free!)
+      const int32_t i8_stride = N_g + 256;  // 4352 B = 17 * 256 B (conflict-free)
       if (iu8_ready_ && iu8_dense_enabled() && !force_f16_woa8_ && wp.k4 == 16 && tc >= 128 &&
           size_t(8) * size_t(tc) <= kIu8MetaElems &&
           cap_bytes >= size_t(8) * size_t(tc) * size_t(i8_stride)) {
@@ -1795,7 +1795,7 @@ void HtrW11Kernels::woa_8group_packed(const htr::HrxContext& ctx,
     return;
   }
 
-  // Decode / small-T path (3 launches per <=8 token chunk for ALL 8 groups!)
+  // Decode / small-T path (3 launches per <=8 token chunk for ALL 8 groups)
   const std::string gk = woa8_gemv_sk_mT_name(wp.k4);
   const int total_pairs = N_g / 32;
   const int chunk_max = std::min(8, std::max(1, static_cast<int>(cap_bytes / row_bytes_xrot)));
@@ -2827,7 +2827,7 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
                        rrefs, 5, &rc, sizeof(rc), 256u, 1u, 1u);
         }
         if (moe_subprof) mlap(msp.rht_x);
-        // Wave 6 perf: at tc <= 1024 (avg 8..16 tok/expert across 384 experts), c128/c256 launch
+        // At tc <= 1024 (avg 8..16 tok/expert across 384 experts), c128/c256 launch
         // 4 extra near-empty kernels per layer (~32 ms waste at T=512). Enable c128/c256 at tc >= 2048.
         const char* mg_env = std::getenv("DSV41_MOE_MAX_GRP");
         const int req_mg = (mg_env && *mg_env) ? std::atoi(mg_env) : ((tc >= 2048) ? 256 : 64);
@@ -2868,7 +2868,7 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
         const uint32_t max_g_i = std::min(
             static_cast<uint32_t>(chunk_pairs),
             static_cast<uint32_t>((size_t(max_grp_i - 1) * size_t(E) + chunk_pairs + size_t(max_grp_i - 1)) / size_t(max_grp_i)));
-        // Groups in plan_grp_* are indexed by expert_id (NOT sorted by cnt), so c128 must launch max_g_i!
+        // Groups in plan_grp_* are indexed by expert_id (NOT sorted by cnt), so c128 must launch max_g_i
         const uint32_t max_g_c128 = max_g_i;
         const char* nf_env = std::getenv("DSV41_NO_FUSED_W1W3");
         const bool no_fused_w1w3 = (nf_env && *nf_env && std::atoi(nf_env) != 0);
@@ -3166,7 +3166,7 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
     return false;
   }
 
-  // SINGLE ctx.sync() to read routing decisions (zero additional syncs in expert loop!).
+  // SINGLE ctx.sync() to read routing decisions (zero additional syncs in expert loop).
   ctx.sync();
   const int32_t* h_ids = reinterpret_cast<const int32_t*>(topk_ids_i32.host_ptr());
   const float* h_wts = reinterpret_cast<const float*>(topk_wts_f32.host_ptr());

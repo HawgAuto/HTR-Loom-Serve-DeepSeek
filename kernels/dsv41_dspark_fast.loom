@@ -303,7 +303,7 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dspark_markov_frspec_q
   %mr_2 = v_add_f32_dpp16 %mr_1, %mr_1 {dpp_ctrl = 354}
   %mr_4 = v_add_f32_dpp16 %mr_2, %mr_2 {dpp_ctrl = 356}
   %mr_8 = v_add_f32_dpp16 %mr_4, %mr_4 {dpp_ctrl = 360}
-  %mr_p = v_permlanex16_b32 %mr_8, %mr_sel0, %mr_sel1
+  %mr_p = v_permlanex16_b32_src12_sgpr %mr_8, %mr_sel0, %mr_sel1
   %mr_sum = v_add_f32 %mr_8, %mr_p
   %mode0 = s_cmp_eq_i32 %out_mode, %s_0
   low.cond_br %mode0, ^st0, ^st1 : reg<amdgpu.scc>
@@ -612,8 +612,8 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dspark_markov_frspec_p
   %gt_8 = v_cmp_gt_f32 %rv_8, %mv_4
   %mv_8 = v_cndmask_b32 %mv_4, %rv_8, %gt_8
   %mi_8 = v_cndmask_b32 %mi_4, %ri_8, %gt_8
-  %pv = v_permlanex16_b32 %mv_8, %sel0_r, %sel1_r
-  %pi = v_permlanex16_b32 %mi_8, %sel0_r, %sel1_r
+  %pv = v_permlanex16_b32_src12_sgpr %mv_8, %sel0_r, %sel1_r
+  %pi = v_permlanex16_b32_src12_sgpr %mi_8, %sel0_r, %sel1_r
   %pgt = v_cmp_gt_f32 %pv, %mv_8
   %w_bv = v_cndmask_b32 %mv_8, %pv, %pgt
   %w_bi = v_cndmask_b32 %mi_8, %pi, %pgt
@@ -732,7 +732,7 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dspark_markov_frspec_p
   %cf_2 = v_add_f32_dpp16 %cf_1, %cf_1 {dpp_ctrl = 354}
   %cf_4 = v_add_f32_dpp16 %cf_2, %cf_2 {dpp_ctrl = 356}
   %cf_8 = v_add_f32_dpp16 %cf_4, %cf_4 {dpp_ctrl = 360}
-  %cf_p = v_permlanex16_b32 %cf_8, %cf_sel0, %cf_sel1
+  %cf_p = v_permlanex16_b32_src12_sgpr %cf_8, %cf_sel0, %cf_sel1
   %cf_sum = v_add_f32 %cf_8, %cf_p
   %cw_off = v_lshlrev_b32_src0_inline %wave, 2
   %cw_ad = v_add_u32 %lds_base, %cw_off

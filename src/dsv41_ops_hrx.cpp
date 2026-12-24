@@ -220,7 +220,7 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
       has_loom_decode_attn_2h_ = has_export(mod_prefill_, kSymLoomDecodeAttn2H) &&
                                  has_export(mod_prefill_, kSymLoomDecodeAttnReduce);
       if (has_loom_decode_attn_ && !decode_attn_part_buf_) {
-        // Max T*SK = 16 -> 2.03 MiB (100% GL2-resident across ALL T=1..16!)
+        // Max T*SK = 16 -> 2.03 MiB (100% GL2-resident across ALL T=1..16)
         decode_attn_part_buf_ = ctx.alloc_buffer(16u * 64u * 2080u, false, false);
       }
       has_loom_mqa_v4_dual_ = has_export(mod_prefill_, kSymLoomMqaV4Dual);
@@ -262,7 +262,7 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
       }
     }
   }
-  // Optional Wave 6 Swarm Attn B1 (RoPE-CW, fused mHC, BMW-CSA2 v2) & B2 (Ragged BatchSeqMeta[G]).
+  // Optional Attn B1 (RoPE-CW, fused mHC, BMW-CSA2 v2) & B2 (Ragged BatchSeqMeta[G]).
   {
     const auto dir = std::filesystem::path(hsaco_path).parent_path();
     const auto b1_path = dir / "dsv41_attn_b1.hsaco";
@@ -455,7 +455,7 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
   if (T <= 0) return;
   const size_t bf16_bytes = static_cast<size_t>(24) * 4u * static_cast<size_t>(D) * sizeof(uint16_t);
   const bool hc_is_bf16 = (hc_fn.size() >= bf16_bytes && hc_fn.size() < 2u * bf16_bytes);
-  // Fast Pure-Loom T=1 path (0.263 ms/40L = 289.4 GB/s, 7.30x faster than legacy 1.92 ms!).
+  // Fast Pure-Loom T=1 path (0.263 ms/40L = 289.4 GB/s, 7.30x faster than legacy 1.92 ms).
   static const bool no_mhc_t1 = env_flag_enabled("DSV41_NO_MHC_T1");
   if (!no_mhc_t1 && has_loom_mhc_t1_ && T == 1 && D == 5120 && hc_is_bf16) {
     {
@@ -1115,13 +1115,13 @@ void Dsv41OpsHrx::sparse_attn_off(const htr::HrxContext& ctx,
   const bool win_ok = !win_is_ring || ((win_size > 0) && ((win_size & (win_size - 1)) == 0) && win_base_pos == 0);
   if (!no_loom_dec && has_loom_decode_attn_ && decode_attn_part_buf_ &&
       D == 512 && (H % 16 == 0) && H <= 64 && T >= 1 && T <= 16 && start_pos >= 0 && win_ok) {
-    // Guarantees T * SK <= 16 -> part_buf <= 2.03 MiB (100% GL2-resident across ALL T=1..16!)
+    // Guarantees T * SK <= 16 -> part_buf <= 2.03 MiB (100% GL2-resident across ALL T=1..16)
     int sk_shift = 0;
     if (T == 1)      sk_shift = (n_comp_sel > 0) ? 4 : 3;
     else if (T <= 2) sk_shift = 3;
     else if (T <= 4) sk_shift = 2;
     else if (T <= 8) sk_shift = 1;
-    else             sk_shift = 0;  // T=9..16: SK=1, zero part_buf & zero reduce launch!
+    else             sk_shift = 0;  // T=9..16: SK=1, zero part_buf & zero reduce launch
     const int SK = 1 << sk_shift;
     uint32_t scale_bits = 0;
     std::memcpy(&scale_bits, &scale, sizeof(scale_bits));
@@ -1467,7 +1467,7 @@ void Dsv41OpsHrx::sparse_attn_mqa_wmma_v2(const htr::HrxContext& ctx,
     throw std::runtime_error(std::string("Dsv41OpsHrx::sparse_attn_mqa_wmma_v2: missing ") + sym);
   }
   if (use_comp_bf16) {
-    // Hoist NVFP4->BF16 unpack across YOCO shared comp_kv_pool_[0..2] (3x instead of 18x!).
+    // Hoist NVFP4->BF16 unpack across YOCO shared comp_kv_pool_[0..2] (3x instead of 18x).
     static const void* s_last_comp_buf = nullptr;
     static size_t      s_last_comp_off = ~size_t(0);
     static int         s_last_comp_ns  = -1;

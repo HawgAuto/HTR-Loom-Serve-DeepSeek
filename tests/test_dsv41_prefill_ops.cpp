@@ -541,7 +541,7 @@ static int test_sparse_attn_correctness(const htr::HrxContext& ctx,
       for (int j = 0; j < tc.ncs; ++j) {
         int tile = j >> 4;
         int32_t val = static_cast<int32_t>((t * 17 + j * 13) % N_COMP_SLOTS);
-        if (tc.neg_mode == 1 && (tile & 1) == 1) val = -1;  // ~50% full -1 tiles!
+        if (tc.neg_mode == 1 && (tile & 1) == 1) val = -1;  // ~50% full -1 tiles
         if (tc.neg_mode == 2 && j == 19) val = -1;
         cidxp[size_t(t) * tc.ncs + j] = val;
       }
@@ -1283,7 +1283,7 @@ static int test_and_bench_mhc_sk1(const htr::HrxContext& ctx,
     auto b_pm_f  = ctx.alloc_buffer(size_t(T) * 8 * 24 * 4, true, true);
     auto b_ps_r  = ctx.alloc_buffer(size_t(T) * 8 * 4, true, true);
     auto b_ps_f  = ctx.alloc_buffer(size_t(T) * 8 * 4, true, true);
-    // Pre-poison part_mix / part_ss to verify sk1 zeroes slots 1..7!
+    // Pre-poison part_mix / part_ss to verify sk1 zeroes slots 1..7
     std::memset(b_pm_f.host_ptr(), 0x7F, b_pm_f.size());
     std::memset(b_ps_f.host_ptr(), 0x7F, b_ps_f.size());
     auto b_pre_r = ctx.alloc_buffer(size_t(T) * 4 * 4, true, true);
@@ -1521,7 +1521,7 @@ static int test_and_bench_attn_opt(const htr::HrxContext& ctx,
     }
     for (int t = 0; t < T; ++t) {
       for (int j = 0; j < ncs; ++j) {
-        // Leave tail 12% as -1 to test early -1 skip!
+        // Leave tail 12% as -1 to test early -1 skip
         h_cids[size_t(t) * ncs + j] = (j < (ncs * 7 / 8)) ? ((t * 7 + j * 3) % comp_cap) : -1;
       }
     }

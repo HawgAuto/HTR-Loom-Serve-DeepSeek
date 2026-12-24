@@ -1,0 +1,136 @@
+# Benchmarks
+
+All results come from one GMKtec EVO-X2 (Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, 40 CUs, 128 GB LPDDR5X-8000) with default clocks (`dpm=auto`, `EPP=balance_performance`) unless a row says otherwise.
+
+Before comparing numbers:
+
+- **The kernels were built with a patched compiler.** Use the [`htr/gfx1151` HRX branch](https://github.com/hstolte11-collab/hrx-system/tree/htr/gfx1151) to reproduce them.
+- **Speculative decoding depends on the text.** Code gains the most. Creative prose ran slightly slower than decoding without a draft.
+- **Prefill uses the default shortened tail** (`ced_tail=256`), which is an approximation. `DSV41_CED_TAIL=0` runs all 40 layers over the whole prompt.
+- **Results are for a warmed-up machine.** Right after a cold load the SSD can be far slower; see [First requests after a cold start](#first-requests-after-a-cold-start).
+
+The charts in the main README are drawn from the 1.65 bpw tables by [`assets/charts.py`](../assets/charts.py).
+
+## 1.65 bpw, commit `f5534b5`
+
+### HTTP server, one request at a time
+
+Server flags: `--max-seq-len 1048576 --max-seqs 2 --engram-cache-mib 1024 --prefix-cache-mib 256 --kv-cache-gb 32 --dspark-k 5`. Speeds are end to end, prefill included. "Target-only" is decoding without a draft.
+
+| Workload (`dsv41-loom-serve`, 1M ctx, Engram ON) | Prompt / Gen | Wall Speed (E2E) | vs. Target-Only `B=1` (`26.97 tok/s`) | Notes |
+|---|---:|---:|---:|---|
+| Python code generation *(LRU cache, greedy)* | `44` / `512` tok | `52.27 tok/s` | `1.94×` | Full 512 tok in `9.80 s` |
+| 8-prompt × 256-tok suite *(greedy, cold prefills)* | `8` prompts / `2,048` tok | `39.84 tok/s` | `1.48×` | Full 2,048 tok across 8 domains in `51.41 s` |
+| 8-prompt × 256-tok suite *(official `T=1.0`, `top_p=1.0`)* | `8` prompts / `2,048` tok | `37.53 tok/s` | `1.39×` | Official DeepSeek sampling, `0-TV` DICE (`54.56 s`) |
+| Technical explanation *(x86-64 paging, greedy)* | `67` / `512` tok | `36.98 tok/s` | `1.37×` | Full 512 tok in `13.84 s` |
+| Python code generation *(official `T=1.0`, `top_p=1.0`)* | `44` / `512` tok | `34.52 tok/s` | `1.28×` | `0-TV` exact DICE (`14.83 s`) |
+| Reasoning / thinking *(`T=0.6`, `top_p=0.95`, `thinking=ON`)* | `61` / `512` tok | `33.77 tok/s` | `1.25×` | Math proof with full `<think>` chain (`15.16 s`) |
+| Creative prose *(`T=0.7`, `top_p=0.95`, `0-TV` DICE)* | `37` / `512` tok | `25.33 tok/s` | `0.94×` | High-entropy sci-fi prose (`20.21 s`) |
+
+### Batched decode and prefill
+
+Engine test programs (`test_dsv41_batch_graph`, `bench_prefill_depths`), Engram on with a 512 MiB cache.
+
+| Metric (same binary `f5534b5`, Engram ON) | `1.55 bpw` | `1.65 bpw` | Delta | Parity |
+|---|---:|---:|---:|---|
+| Packed target GPU weight slabs | `102.83 GiB` | `108.73 GiB` | `+5.90 GiB` | `80/80` pools Wave32-SoA (`0 B` extra RAM) |
+| Cold 40L load + in-place SoA repack | `50.99 s` | `27.91 s` *(warm page cache)* | — | `k7_w13=738`, `k7_w2=1,319`, `k12_w2=1,504` |
+| Decode `B = 1` (`HrxGraph`) | `35.91 ms` (`27.85 tok/s`) | `37.08 ms` (`26.97 tok/s`) | `-3.1%` | `min_cos = 1.000000`, `tok_match = YES` |
+| Verify `T = 6` (`HrxGraph`) | `64.57 ms` | `66.24 ms` | `-2.5%` | `min_cos = 1.000000`, `tok_match = YES` |
+| Decode `B = 4` (`SuperGraph`) | `58.02 ms` (`68.94 tok/s`) | `58.89 ms` (`67.92 tok/s`) | `-1.5%` | `min_cos = 1.000000` graph |
+| Decode `B = 8` (`SuperGraph`) | `81.06 ms` (`98.69 tok/s`) | `82.96 ms` (`96.44 tok/s`) | `-2.3%` | `min_cos = 1.000000` graph |
+| Decode `B = 16` steady-state | `116.66 ms` (`137.15 tok/s`) | `119.61 ms` (`133.77 tok/s`) | `-2.5%` | `0/16` GPU argmax mismatches |
+| Decode `B = 32` steady-state GPU argmax | `195.94 ms` (`163.32 tok/s`) | `200.13 ms` (`159.89 tok/s`) | `-2.1%` | `0/32` GPU argmax mismatches |
+| Prefill `T = 512` *(cold NVMe Engram ON)* | — | `841.8 ms` (`608.2 tok/s`) | — | `ced_tail=256`, `MemAvail = 8.31 GiB` |
+| Prefill `T = 1024` *(cold NVMe Engram ON)* | — | `1,310.7 ms` (`781.3 tok/s`) | — | `ced_tail=256`, `MemAvail = 8.27 GiB` |
+| Prefill `T = 2048` *(cold NVMe Engram ON)* | — | `1,952.9 ms` (`1,048.7 tok/s`) | — | `ced_tail=256`, `MemAvail = 8.21 GiB` |
+| Prefill `T = 4096` *(cold NVMe Engram ON)* | — | `3,529.1 ms` (`1,160.6 tok/s`) | — | `ced_tail=256`, `MemAvail = 8.12 GiB` |
+
+### First requests after a cold start
+
+In a check on 2026-12-24, the server had just read about 120 GB from the SSD. The next prompts, about 2,700 to 2,900 uncached tokens each, went like this:
+
+| Prompt | Time | Speed | Average SSD read latency |
+|---|---:|---:|---:|
+| 2,686 tokens, plus 30 generated | 81.7 s | | not recorded |
+| 2,899 tokens | 16.2 s | 179 tok/s | 230 ms |
+| 2,680 tokens | 2.5 s | 1,054 tok/s | 7.8 ms |
+| 2,898 tokens | 2.7 s | 1,067 tok/s | 7.6 ms |
+
+Engram reads tens of thousands of small rows per prompt, so prefill speed follows SSD latency until the drive settles. This was one run on one drive, not a controlled benchmark.
+
+## 1.55 bpw, v0.0.1
+
+Measured on AMD Strix Halo (`gfx1151`, 40 CU, 128 GB LPDDR5X-8000, GMKtec EVO-X2, host default `dpm=auto` + `EPP=balance_performance`) on `DeepSeek-V4.1-Flash-1214-HTR-1.55BPW`:
+
+### Live HTTP Server (`v0.0.1`, `B = 1`, 1M ctx default, Engram ON + Deep-SAM + WMMA Adaptive Tree `T=6/T=8` + `0-TV` DICE)
+
+End-to-end `/v1/chat/completions` SSE requests through `dsv41-loom-serve 0.0.1` at the shipped default 1M-context profile (`--max-seq-len 1048576 --max-seqs 2 --engram-dir <model_dir> --engram-meta build/engram_meta.bin --engram-cache-mib 2048 --dspark-k 5`, `--prefix-cache-mib 0 --no-kv-cache` for cold-prefill honesty) with the full 3-tier speculative stack active (Tier-1 `|DSML|` FSM → Tier-2 Deep-SAM suffix matcher up to `K=47` → Tier-3 DSpark-5 FullVocab BF16 WMMA Post-Markov Adaptive Tree `T=6/T=8` + `0-TV` DICE):
+
+| Workload (`dsv41-loom-serve 0.0.1`, Engram ON) | Prompt / Gen | Wall Speed | Pure Decode | Draft Accept | Notes |
+|---|---:|---:|---:|---:|---|
+| Code refactor / edit *(Deep-SAM + Tree, greedy)* | `587` / `512` tok | `48.88 tok/s` | `54.39 tok/s` | `440 / 789` (`55.8%`) | Up to `67.60 tok/s` decode (`AL=7.53`) on 4-prompt multi-file edit suite |
+| Python code generation *(LRU cache, greedy)* | `40` / `512` tok | `46.90 tok/s` | `48.56 tok/s` | `400 / 635` (`63.0%`) | `+26.0%` wall / `+26.8%` decode vs. `v0.0.0` (`37.23 / 38.30 tok/s`) |
+| Python code generation *(official DeepSeek `T=1.0`, `top_p=1.0`)* | `40` / `512` tok | `39.92–44.13 tok/s` | `41.02–45.45 tok/s` | `385 / 746` (`51.6%`) | Official DeepSeek sampling, `0-TV` exact DICE |
+| Reasoning / thinking *(`T=0.6`, `top_p=0.95`, `thinking=ON`)* | `65` / `512` tok | `34.80–38.52 tok/s` | `36.20–40.22 tok/s` | `357 / 872` (`40.9%`) | `+9%–21%` wall vs. `v0.0.0` (`31.86 tok/s`) |
+| Technical explanation *(x86-64 virtual memory, greedy)* | `44` / `512` tok | `34.50 tok/s` | `35.44 tok/s` | `359 / 862` (`41.6%`) | `+11.9%` wall vs. `v0.0.0` (`30.83 / 31.66 tok/s`) |
+| Creative prose *(`T=0.7`, `top_p=0.95`, `0-TV` DICE)* | `29` / `512` tok | `24.65 tok/s` | `24.94 tok/s` | `277 / 1185` (`23.4%`) | High-entropy fiction, exact `top_p`-matched DICE |
+
+Controlled 8-prompt × 256-token Dynamic Tree-Shrink DP ABBA (Engram ON, LM4 W-TinyLFU, 85W steady-state STAPM, thermally guarded NVMe, single warm process):
+
+| Tree Policy (same weights, lossless target verify) | Mean `T` | Greedy AL | Greedy Decode / E2E | `T=1.0` AL | `T=1.0` Decode / E2E | Draft Proposed (`G` / `S`) |
+|---|---:|---:|---:|---:|---:|---:|
+| Adaptive Expand `T=6/T=8` (`DSV41_TREE_SHRINK=0`, warm ABBA repeat) | `6.32` | `3.460` | `42.67` / `40.09 tok/s` | `3.287` | `38.83` / `36.44 tok/s` | `3,322` / `3,371` |
+| Dynamic Tree-Shrink DP `T ∈ {2..6}` (`scale=0.65`, shipped default) | `4.52` | `3.210` | `45.49` / `42.55 tok/s` (`+6.6%`) | `3.215`–`3.220` | `41.74–42.03` / `38.99–39.26 tok/s` (`+7.5%–14.2%`) | `2,312` / `2,631` (`-22%–30%`) |
+| Shipped live production confirmation (`scale=0.65`, fresh unit restart) | `~4.5` | `3.210` | `43.91` / `41.12 tok/s` | `3.066` | `39.67` / `37.16 tok/s` | `2,312` / `2,680` |
+
+*Measured live `gfx1151` MoE+Engram tree verify step latency (`ms/step`): `T=1: 47.63`, `T=2: 57.31`, `T=3: 62.43`, `T=4: 69.76`, `T=5: 76.67`, `T=6: 83.59`, `T=8: 92.85`.*
+
+Controlled 9-prompt × 128-token Speculative Decode Ablation (Engram ON, warmed, identical prompts):
+
+| Drafter Stack (same weights, zero weight mutation) | Greedy AL | Greedy tok/s | `T=1.0` AL | `T=1.0` tok/s |
+|---|---:|---:|---:|---:|
+| `v0.0.0` Stock FrSpec-16K Linear `K=5` | `3.029` | `33.69` | `2.789` | `31.17` |
+| FullVocab BF16 Linear `K=5` + `tau=0.75` | `3.554` | `40.32` | `3.350` | `36.64` |
+| `v0.0.1` WMMA Post-Markov Adaptive Tree `T=6/T=8` + Deep-SAM | `3.827–3.849` | `42.29–42.93` (`+27.4%`) | `3.459–3.502` | `37.70` (`+21.0%`) |
+
+<details>
+<summary>Earlier published <code>v0.0.0</code> live HTTP measurements (superseded)</summary>
+
+| Workload (`dsv41-loom-serve 0.0.0`, Engram ON) | Prompt / Gen | Wall Speed | Pure Decode | Draft Accept | Speedup vs. Target-Only |
+|---|---:|---:|---:|---:|---:|
+| Code refactor / edit (high-overlap Deep-SAM `K≤47` + DSpark-5, greedy) | `578` / `561` tok | `59.47 tok/s` | `67.75 tok/s` | `511 / 806` (`63.4%`) | `~2.6×` *(68.48 dec w/ `--no-engram`)* |
+| Python code generation (LRU cache, greedy) | `43` / `512` tok | `37.23 tok/s` | `38.30 tok/s` | `330 / 527` (`62.6%`) | `1.46×` *(vs. `25.51` base)* |
+| Reasoning / thinking (`T=0.6`, `top_p=0.95`, `thinking=ON`) | `58` / `382` tok | `31.86 tok/s` | — | — | `1.36×` *(vs. `23.34` base)* |
+| Technical explanation (virtual memory, greedy) | `49` / `512` tok | `30.83 tok/s` | `31.66 tok/s` | `262 / 439` (`59.7%`) | `1.35×` *(vs. `23.51` base)* |
+| Creative prose (`T=0.7`, `top_p=0.95`, `0-TV` DICE) | `38` / `512` tok | `26.53 tok/s` | `27.06 tok/s` | `218 / 425` (`51.3%`) | `1.18×` *(vs. `23.17` base)* |
+
+</details>
+
+### Engine Microbenchmarks (`test_dsv41_batch_graph`, `--no-engram`)
+
+Bare C++ engine loops (without scheduler / Deep-SAM / Adaptive PAV):
+
+| Benchmark | Config | Latency | Throughput | Parity |
+|---|---|---:|---:|---|
+| Cold model load (40L, 106.2 GiB + DSpark 3.54 GiB) | `max_seqs=32`, `max_seq_len=32768` | `48.5 s` | — | — |
+| Decode `B=1` (`HrxGraph` ON vs OFF) | `T=1`, `dspark=OFF` / `ON` | `37.8–39.8 ms/tok` | `25.1–26.4 tok/s` | `min_cos=1.000000`, `tok_match=YES` |
+| Decode `B=1` raw DSpark-5 smoke (no Deep-SAM/PAV) | `K=5`, 28-tok prompt, `draft=5.3 ms` (`996 tok/s`), `verify=76.7 ms` | `35.4 ms/tok` eff. | `28.25 tok/s` (`1.12×`) | `self=OK`, `mean_acc=1.37` |
+| Decode `B=4` (`SuperGraph` ON) | 4 concurrent slots | `67.5 ms/step` | `59.3 tok/s` agg. | `min_cos=0.9984` vs `B=1`, `1.0000` graph |
+| Decode `B=8` (`SuperGraph` ON) | 8 concurrent slots | `95.6 ms/step` | `83.7 tok/s` agg. | `min_cos=0.9984` vs `B=1`, `1.0000` graph |
+| Decode `B=16` steady-state (`SuperGraph` ON) | 16 concurrent slots | `126.4–130.3 ms/step` | `122.8–126.6 tok/s` agg. | `min_cos=0.9969` vs `B=1`, `0/16` argmax diff |
+| Decode `B=32` steady-state (`SuperGraph` + GPU argmax) | 32 concurrent slots | `233.5–241.6 ms/step` | `132.5–137.0 tok/s` agg. | `min_cos=1.0000` graph, `0/32` argmax diff |
+
+### Prefill (`bench_prefill_depths --no-engram`, `ced_tail=256`)
+
+| Prompt Length | Host Default (`dpm=auto`, `EPP=balance_performance`) | External Host Boost (`tools/strix-halo-power.sh boost`) | Delta |
+|---:|---:|---:|---:|
+| `T=512` | `789.3 ms` (`648.7 tok/s`) | `738.7 ms` (`693.1 tok/s`) | `+6.8%` |
+| `T=1024` | `1,176.5 ms` (`870.4 tok/s`) | `1,096.2 ms` (`934.1 tok/s`) | `+7.3%` |
+| `T=2048` | `2,154.8 ms` (`950.5 tok/s`) | `2,073.0 ms` (`987.9 tok/s`) | `+3.9%` |
+| `T=4096` | `3,754.9 ms` (`1,090.8 tok/s`) | `3,767.0 ms` (`1,087.3 tok/s`) | `-0.3%` |
+
+Batched prefill (`prefill_batch_slots` vs serial `prefill_slot`, `min_cos=1.000000`, `tok_match=YES`):
+- `B=8 × 35` (280 tok): `248.0 tok/s` (`2.27×` vs serial)
+- `B=16 × 35` (560 tok): `296.8 tok/s` (`2.72×` vs serial)
+- `B=16 × 65` (1,040 tok): `349.4 tok/s` (`2.35×` vs serial)

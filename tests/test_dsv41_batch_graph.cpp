@@ -712,7 +712,7 @@ int main(int argc, char** argv) {
     // -----------------------------------------------------------------------
     // Test 4A: Pure T=1 exact rollback
     //   decode(3) -> decode(3) -> rollback(-3) -> decode(1) vs decode(3) -> decode(1)
-    //   Stops at odd pos=9 to exercise cr=2 comp_carry_kv/sc ring restoration!
+    //   Stops at odd pos=9 to exercise cr=2 comp_carry_kv/sc ring restoration
     // -----------------------------------------------------------------------
     {
       std::vector<float> rb_t1_logits(V);
@@ -1138,7 +1138,7 @@ int main(int argc, char** argv) {
   run_batched_prefill_test("TEST 6C", 8, 35, /*require_single_shot=*/false);
   run_batched_prefill_test("TEST 6D", 16, 35, /*require_single_shot=*/true);
   // Exact prompt length matching bench_concurrent_http.py B=16 single-shot (1040 tok).
-  // Wave 6: check ALL 16 rows (was {0, 7, 15}).
+  // Check ALL 16 rows (was {0, 7, 15}).
   run_batched_prefill_test("TEST 6E", 16, 65, /*require_single_shot=*/true);
 
   std::printf("[BATCH_GRAPH] DONE failures=%d\n", failures);

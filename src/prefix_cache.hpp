@@ -28,7 +28,7 @@ namespace dsv41 {
 //   finished requests unpin pages (refcount == 0) so they remain warm in the radix DAG until
 //   reused (0 B copied) or evicted in O(1) LRU order.
 // - Optional NVMe Tier-2 uses O_DIRECT + raw io_uring (READ_FIXED/WRITE_FIXED with O_DIRECT
-//   READ/WRITE and pread/pwrite fallbacks — ZERO std::fopen/setvbuf/fwrite/fread, ZERO page cache!)
+//   READ/WRITE and pread/pwrite fallbacks — ZERO std::fopen/setvbuf/fwrite/fread, ZERO page cache)
 //   with a single 4 KiB-aligned staging buffer, 4 KiB-aligned SSE4.2 CRC32C header, and pages
 //   padded to 29 * 4096 = 118,784 B on disk.
 
@@ -181,9 +181,9 @@ class Dsv41PrefixCache {
   const KvPage128* page_ptr(uint32_t page_id) const noexcept;
   PageMeta page_meta(uint32_t page_id) const;
 
-  // Seal a filled 128-token page in place (zero copy!) and register it in the radix DAG.
+  // Seal a filled 128-token page in place (zero copy) and register it in the radix DAG.
   // If an identical sealed page (same parent, block_idx, chained digest, and exact 128 tokens)
-  // already exists, returns a handle to the existing page (dedup!) and unpins the caller's duplicate.
+  // already exists, returns a handle to the existing page (dedup) and unpins the caller's duplicate.
   KvPageHandle seal_and_insert_page(KvPageHandle page,
                                     const int32_t* tokens_128,
                                     int32_t block_idx,
@@ -368,7 +368,7 @@ class Dsv41PrefixCache {
   uint64_t model_fp_ = 0;
   uint64_t tick_ = 1;
 
-  // Slab storage: KvPage128* pointers stay stable across growth!
+  // Slab storage: KvPage128* pointers stay stable across growth
   std::vector<std::unique_ptr<uint8_t, void (*)(void*)>> slabs_;
   std::vector<SlotRec> slots_;
   std::vector<uint32_t> free_list_;

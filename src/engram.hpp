@@ -70,10 +70,10 @@ class EngramReader {
   // Start async SSD reads for the last `n` tokens in history across both Engram layers.
   void start_read_async(int n);
 
-  // Wave 36: Start async SSD reads for a specific span [end_hist_len - n .. end_hist_len) & optional single layer (0 or 1).
+  // Start async SSD reads for a specific span [end_hist_len - n .. end_hist_len) & optional single layer (0 or 1).
   void start_read_span_async(int end_hist_len, int n, int only_li = -1);
 
-  // Wave 59B (Brief #8 §2 / Guardrail #42): Zero-contamination per-branch 4-gram tail Engram reads for Best-of-N!
+  // Zero-contamination per-branch 4-gram tail Engram reads for Best-of-N
   int64_t compress_token(int32_t tid) const;
   std::array<int64_t, 4> current_tail4() const;
   // tails[b] = {cur_cid, prev1_cid, prev2_cid, prev3_cid} (-1 = start-of-seq / DEAD)
@@ -98,7 +98,7 @@ class EngramReader {
 
   const std::vector<uint16_t>& wait_and_get(int li);
 
-  // Wave 36: Reclaim large prefill staging buffers (~486 MiB) once prefill completes.
+  // Reclaim large prefill staging buffers (~486 MiB) once prefill completes.
   void shrink_staging();
 
   void set_strict_odirect(bool strict) { ple_strict_odirect_ = strict; }
@@ -225,10 +225,10 @@ class EngramReader {
   float lm4_lut_[16] = {};
   std::vector<float> f16_lut_; // [65536] exact IEEE binary16 -> binary32
 
-  // Disjoint per-layer O(1) bounded hot-row BF16 LRU caches (accessed solely by worker_[li]!)
+  // Disjoint per-layer O(1) bounded hot-row BF16 LRU caches (accessed solely by worker_[li])
   LayerLru lru_[2];
 
-  // Per-layer persistent io_uring + reusable scratch buffers (owned solely by worker_[li]!)
+  // Per-layer persistent io_uring + reusable scratch buffers (owned solely by worker_[li])
   UringCtx uring_[2]{};
   bool uring_dontcache_[2] = {true, true};
   bool worker_fixed_ok_[2] = {false, false};
@@ -237,7 +237,7 @@ class EngramReader {
   std::vector<uint64_t> row_ids_buf_[2];
   std::vector<uint8_t> raw_w_buf_[2];
   std::vector<uint8_t> raw_s_buf_[2];
-  // Generation-stamped open-addressed in-batch dedup scratch (zero per-miss heap allocations!)
+  // Generation-stamped open-addressed in-batch dedup scratch (zero per-miss heap allocations)
   std::vector<uint64_t> dedup_keys_[2];
   std::vector<uint32_t> dedup_vals_[2];
   std::vector<uint32_t> dedup_tags_[2];
@@ -245,7 +245,7 @@ class EngramReader {
 
   std::vector<int64_t> history_;
   std::vector<int64_t> snap_hist_; // immutable while workers run
-  std::vector<std::array<int64_t, 4>> snap_batch_tails_; // Wave 59B: per-branch 4-gram tails
+  std::vector<std::array<int64_t, 4>> snap_batch_tails_; // per-branch 4-gram tails
   std::vector<uint16_t> stage_bf16_[2]; // [n * 24 * 256]
   uint16_t* direct_dst_[2] = {nullptr, nullptr};
   size_t direct_cap_[2] = {0, 0};

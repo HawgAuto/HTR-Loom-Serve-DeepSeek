@@ -259,7 +259,7 @@ class Dsv41OpsHrx {
                           int T, int comp_len, int n_blks, int cb_stride,
                           int start_pos, int cr, int target_k, int is_blk8) const;
 
-  // Pure-BF16 Sparse Attention (no FP8 AQ; caller applies Q-RoPE before & inv O-RoPE after!).
+  // Pure-BF16 Sparse Attention (no FP8 AQ; caller applies Q-RoPE before & inv O-RoPE after).
   void sparse_attn_off(const htr::HrxContext& ctx,
                        const htr::HrxBuffer& out_bf16, size_t out_off,
                        const htr::HrxBuffer& q_bf16, size_t q_off,
@@ -413,7 +413,7 @@ class Dsv41OpsHrx {
                   const htr::HrxBuffer& logits_f32,
                   int N) const;
 
-  // Wave 6: Wired Swarm Attn B1 (RoPE-CW, fused mHC, BMW-CSA2 v2) & B2 (Ragged BatchSeqMeta[G]).
+  // Wired Attention B1 (RoPE-CW, fused mHC, BMW-CSA2 v2) & B2 (Ragged BatchSeqMeta[G]).
   bool has_attn_b1() const { return has_attn_b1_; }
   bool has_mhc_t1_sink_pre() const { return has_mhc_t1_sink_pre_; }
   bool has_mhc_sink_pre_b() const { return has_mhc_sink_pre_b_; }

@@ -210,13 +210,13 @@ bool verify_ref_dir(const fs::path& ref_dir, const std::string& meta_bin, bool a
     uint64_t misses_after_cold = reader.lru_misses();
     uint64_t hits_after_cold = reader.lru_hits();
 
-    // Hot read (should be 100% LRU hits!)
+    // Hot read (should be 100% LRU hits)
     reader.start_read_async(n);
     const std::vector<uint16_t> l0_hot = reader.wait_and_get(0);
     const std::vector<uint16_t> l1_hot = reader.wait_and_get(1);
     uint64_t hits_after_hot = reader.lru_hits();
 
-    // Batch tails read for last token (should match last row of seq output bit-for-bit!)
+    // Batch tails read for last token (should match last row of seq output bit-for-bit)
     auto tail = reader.current_tail4();
     reader.start_read_batch_tails_async(&tail, 1);
     const std::vector<uint16_t> l0_tail = reader.wait_and_get(0);

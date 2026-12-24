@@ -19,6 +19,17 @@ CXXFLAGS    := -O3 -std=c++20 -Wall -Wextra -march=native -I$(HRX_INC) -Isrc
 LDFLAGS     := -L$(HRX_LIB) -Wl,-rpath,$(HRX_LIB) -lhrx -lpthread -lm
 HIP_FLAGS   := --offload-arch=$(GPU_ARCH) -O3 -std=c++20 --genco -Isrc -Ikernels
 
+# Adapt kernel sources to the installed loom-compile:
+#  - older builds spell the SGPR-selector permlanex16 form without its suffix;
+#  - upstream has no s_setprio yet. It is a wave-priority hint with no effect on
+#    results, so drop it when the compiler does not know it.
+loom_lacks   = $(shell grep -qa $(1) "$(LOOM_COMP)" 2>/dev/null || echo 1)
+LOOM_SED    := $(if $(call loom_lacks,v_permlanex16_b32_src12_sgpr),-e 's/v_permlanex16_b32_src12_sgpr/v_permlanex16_b32/') \
+               $(if $(call loom_lacks,s_setprio),-e '/^ *s_setprio /d')
+LOOM_SED    := $(strip $(LOOM_SED))
+loom_input   = $(if $(LOOM_SED),$@.loom,$<)
+loom_prepare = $(if $(LOOM_SED),@sed $(LOOM_SED) $< > $@.loom,@:)
+
 LOOM_SRCS := \
 	kernels/htr_w11_rht128.loom \
 	kernels/htr_w11_dense.loom \
@@ -67,9 +78,24 @@ SRV_OBJS := \
 	$(BUILD)/dsv41_scheduler.o \
 	$(BUILD)/dsv41_http_server.o
 
-.PHONY: all hsaco loom-hsaco hip-hsaco xdna server tools tests clean
+.PHONY: all help hsaco loom-hsaco hip-hsaco xdna server tools tests clean
 
 all: hsaco server
+
+help:
+	@echo "Targets:"
+	@echo "  all      GPU code objects + build/dsv41-loom-serve (default)"
+	@echo "  hsaco    GPU code objects only (19 Loom + 3 HIP modules)"
+	@echo "  server   build/dsv41-loom-serve only"
+	@echo "  xdna     optional XDNA2 NPU shared-expert binaries"
+	@echo "  tests    test and benchmark binaries"
+	@echo "  tools    Engram FP8-to-LM4 converter"
+	@echo "  clean    remove build/"
+	@echo "Variables (current value):"
+	@echo "  HRX_ROOT=$(HRX_ROOT)"
+	@echo "  LOOM_COMP=$(LOOM_COMP)"
+	@echo "  HIPCC=$(HIPCC)"
+	@echo "  AUDIT_ISA=$(AUDIT_ISA)"
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -78,11 +104,13 @@ $(BUILD)/%.o: src/%.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD)/htr_w11_moe.hsaco: kernels/htr_w11_moe.loom | $(BUILD)
-	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $< --output=$@
+	$(loom_prepare)
+	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 $(BUILD)/%.hsaco: kernels/%.loom | $(BUILD)
-	$(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $< --output=$@
+	$(loom_prepare)
+	$(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
 
 $(BUILD)/dsv41_ops.hsaco: kernels/dsv41_kernels_ops.hip | $(BUILD)

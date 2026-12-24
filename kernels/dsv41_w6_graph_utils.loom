@@ -1,4 +1,4 @@
-// Pure-Loom Wave 6 graph utility kernel (gfx1151): kills B1/B2 ctx_->sync() + CPU cids fill.
+// Pure-Loom graph utility kernel (gfx1151): kills B1/B2 ctx_->sync() + CPU cids fill.
 // Branchless safe clamp on tail lanes: jbase < comp_len guarantees >=1 valid lane; OOB lanes
 // rewrite col (comp_len-1) with its exact value (0 extra memory, 0 divergence, 0 v_div).
 amdgpu.target<gfx1151> @w6_gfx1151 {subgroup_size = 32}

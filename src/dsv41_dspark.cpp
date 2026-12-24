@@ -118,7 +118,7 @@ void Dsv41DSpark::init_frspec_markov_q4(const htr::HrxContext& ctx,
   }
   if (!loaded_file) {
     // DeepSeek-V4.1 BPE vocab IDs 0..16383 are already ordered by BPE merge frequency,
-    // which maps 1:1 to the first 256 x 64-row Wave32-SoA blocks of weights.head() (0 extra VRAM!).
+    // which maps 1:1 to the first 256 x 64-row Wave32-SoA blocks of weights.head() (0 extra VRAM).
     hot_ids.resize(kFrSpecBase);
     for (int i = 0; i < kFrSpecBase; ++i) hot_ids[static_cast<size_t>(i)] = i;
     frspec_contiguous_ = true;
@@ -201,7 +201,7 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
     if (t > 0.05f && t <= 4.0f) draft_tau_ = t;
   }
 
-  // Support --dspark-layers 1|2|3 (instant 1L k4=8 = 1.166 GiB zero-requant mode!).
+  // Support --dspark-layers 1|2|3 (instant 1L k4=8 = 1.166 GiB zero-requant mode).
   int valid_layers = 0;
   for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
     if (weights.dspark().layers[static_cast<size_t>(dl)].wq_a.valid()) ++valid_layers;
@@ -294,7 +294,7 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   b_mtp_h_        = alloc(static_cast<size_t>(B) * Config::HC_DIM * sizeof(uint16_t));
   b_x_            = alloc(static_cast<size_t>(B) * D * sizeof(uint16_t));
   b_sub_          = alloc(static_cast<size_t>(B) * D * sizeof(uint16_t));
-  // mt (2<=T<=6) fused mhc_post_mixes_nt writes 40 splits/token!
+  // mt (2<=T<=6) fused mhc_post_mixes_nt writes 40 splits/token
   b_mhc_pmix_     = alloc(static_cast<size_t>(B) * Config::HC_MIX * 40 * sizeof(float));
   b_mhc_pss_      = alloc(static_cast<size_t>(B) * 40 * sizeof(float));
   b_mhc_pre_      = alloc(static_cast<size_t>(B) * Config::HC_MULT * sizeof(float));
@@ -393,7 +393,7 @@ void Dsv41DSpark::reset_slot(int slot) {
       std::memset(buf.host_ptr(), 0, buf.size());
     }
   }
-  // Otherwise rely on slot_pos_==0 / k_pos < main_pos mask invariant (zero host memset stall!).
+  // Otherwise rely on slot_pos_==0 / k_pos < main_pos mask invariant (zero host memset stall).
 }
 
 void Dsv41DSpark::reset_slot_async(const htr::HrxContext& ctx, int slot) {
@@ -434,7 +434,7 @@ void Dsv41DSpark::rollback_slot(int slot, int n_tokens) {
       }
     }
   }
-  // Otherwise slot_pos_ invariant already protects k_pos < main_pos with 0 host stall!
+  // Otherwise slot_pos_ invariant already protects k_pos < main_pos with 0 host stall
 }
 
 void Dsv41DSpark::rollback_slot_async(const htr::HrxContext& ctx, int slot, int n_tokens) {
@@ -596,7 +596,7 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
   const bool use_fused_mhc = dspark_fused_mhc_enabled(ops);
   const bool use_graph = !dspark_graph_disabled() && htr.has_moe_dedup();
 
-  // Decide FrSpec-16K zero-copy lm_head slice (52.4 MB vs 413.7 MB full K5 head!).
+  // Decide FrSpec-16K zero-copy lm_head slice (52.4 MB vs 413.7 MB full K5 head).
   const bool use_frspec = !frspec_disabled_ && frspec_ready_ && mod_fast_loaded_ && frspec_contiguous_ &&
                           !frspec_oov_fallback(slot) &&
                           weights.head().is_soa && weights.head().k4 == 20 &&
@@ -611,7 +611,7 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
     ~HeadMGuard() { w.M = orig_m; }
   };
 
-  // Double-buffered 24-B draft metadata + 10-KiB last_emb (0 extra ctx.sync() before draft!).
+  // Double-buffered 24-B draft metadata + 10-KiB last_emb (0 extra ctx.sync() before draft).
   const int mslot = static_cast<int>(meta_ring_idx_ & 1u);
   ++meta_ring_idx_;
   out_meta_slot = mslot;
@@ -792,7 +792,7 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
                      rope_pos, 1, /*inverse=*/true);
   };
 
-  // NOTE: No ctx.sync() before seed! dspark_seed_mtp_h runs directly on GPU stream from
+  // NOTE: No ctx.sync() before seed dspark_seed_mtp_h runs directly on GPU stream from
   // double-buffered host-mapped b_last_emb_[mslot] + 24-B b_draft_meta_[mslot].
   if (use_graph && active_layers_ >= 1 && active_layers_ <= 3) {
     emit_seed_mtp_h();
@@ -895,7 +895,7 @@ int Dsv41DSpark::draft_slot(const htr::HrxContext& ctx,
   const int n_hot_eff = use_frspec ? kFrSpecBase : frspec_n_hot_;
   const int out_mode = use_frspec ? 0 : 1;
 
-  // Chained Markov head addition + argmax + confidence head (ZERO intermediate CPU syncs!).
+  // Chained Markov head addition + argmax + confidence head (ZERO intermediate CPU syncs).
   for (int step = 0; step < take; ++step) {
     if (use_q4_mkv) {
       hrx_buffer_ref_t refs[6] = {
@@ -1009,7 +1009,7 @@ int Dsv41DSpark::draft_slot_dice(const htr::HrxContext& ctx,
   const bool gpu_dice_ok = mod_fast_loaded_ && (sp.top_k == 0) && (sp.top_p >= 0.9999f) &&
                            (sp.temperature > 1e-6f);
 
-  // Fast 100% GPU Philox-Gumbel DICE loop: ZERO ctx.sync() inside the 5-step loop!
+  // Fast 100% GPU Philox-Gumbel DICE loop: ZERO ctx.sync() inside the 5-step loop
   if (gpu_dice_ok && (use_q4_mkv || !use_frspec)) {
     const int V_eff = use_frspec ? kFrSpecBase : V;
     const int n_hot_eff = use_frspec ? kFrSpecBase : frspec_n_hot_;

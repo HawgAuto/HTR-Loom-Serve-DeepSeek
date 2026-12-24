@@ -29,7 +29,7 @@ __device__ __forceinline__ float dot2_bf16(uint32_t a, uint32_t b, float c) {
                                          __builtin_bit_cast(bf16x2, b), c, false);
 }
 
-// Wave 48 (TileKernels): 3-op pure-integer exact UE8M0 scale + inv (0 diffs across all 32,640 BF16s!)
+// TileKernels: 3-op pure-integer exact UE8M0 scale + inv (0 diffs across all 32,640 BF16s)
 __device__ __forceinline__ void ue8m0_scale_inv_e4m3(float amax, float& s, float& inv_s) {
   uint32_t s_u = (__float_as_uint(amax) + 0xFC1FFFFFu) & 0x7F800000u;
   s     = __uint_as_float(s_u);
@@ -41,7 +41,7 @@ __device__ __forceinline__ void ue8m0_scale_inv_e2m1(float amax, float& s, float
   inv_s = __uint_as_float((254u << 23) - s_u);
 }
 
-// Wave 46A (Brief #6 §2 Guardrail #68): 0-VGPR K$-bypassing uniform scalar bailout check!
+// 0-VGPR K$-bypassing uniform scalar bailout check
 __device__ __forceinline__ bool supergraph_bailed(const uint32_t* bail_failed) {
   uint32_t v;
   asm volatile(
@@ -176,12 +176,12 @@ void k_bf16_linear(
 
 // ---------------------------------------------------------------------------
 // 2. High-BW 40-CU Parallel mHC Mixes + Sinkhorn-20 (exact match to hc_split_sinkhorn)
-// Pass 1: Grid (24 * 8 = 192, T), Block 256 -> saturates all 40 CUs (~200+ GB/s!)
-//   Computes 8 split-K partial dots for each of 24 rows + 8 split-K partial sum-of-squares!
-// Pass 2: Grid (T), Block 32 (1 wave) -> reduces 8 partials + Sinkhorn-20 (< 2 us!)
+// Pass 1: Grid (24 * 8 = 192, T), Block 256 -> saturates all 40 CUs (~200+ GB/s)
+//   Computes 8 split-K partial dots for each of 24 rows + 8 split-K partial sum-of-squares
+// Pass 2: Grid (T), Block 32 (1 wave) -> reduces 8 partials + Sinkhorn-20 (< 2 us)
 // ---------------------------------------------------------------------------
 // 4-slot device BSS scratch for T <= 16: zero hipMalloc, 100% HIP Graph capture safe,
-// and race-free across concurrent streams (stream_main_ vs stream_look_)!
+// and race-free across concurrent streams (stream_main_ vs stream_look_)
 __device__ float g_mhc_part_mix[4][16 * 24 * 8];
 __device__ float g_mhc_part_ss[4][16 * 8];
 
@@ -300,8 +300,8 @@ void k_mhc_mixes_part(
 }
 
 // ---------------------------------------------------------------------------
-// 1B. Prefill BF16 WMMA GEMM (TILE_M=64, TILE_N=32, TILE_K=64 -> 4 WMMAs/barrier!)
-// Eliminates 1.28 TB of 1-tok GEMV traffic on gate_w, comp_wkv/wgate, idx_wk, idx_weights_proj!
+// 1B. Prefill BF16 WMMA GEMM (TILE_M=64, TILE_N=32, TILE_K=64 -> 4 WMMAs/barrier)
+// Eliminates 1.28 TB of 1-tok GEMV traffic on gate_w, comp_wkv/wgate, idx_wk, idx_weights_proj
 // ---------------------------------------------------------------------------
 template <bool OUT_BF16>
 __device__ __forceinline__ void bf16_wmma_gemm_impl(
@@ -309,8 +309,8 @@ __device__ __forceinline__ void bf16_wmma_gemm_impl(
     const uint16_t* __restrict__ x_bf16,
     const uint16_t* __restrict__ w_bf16,
     int M, int N, int K) {
-  __shared__ __align__(16) uint16_t sA[64][72]; // 9 KiB (0-bank-conflict!)
-  __shared__ __align__(16) uint16_t sB[32][72]; // 4.5 KiB -> 13.5 KiB total LDS!
+  __shared__ __align__(16) uint16_t sA[64][72]; // 9 KiB (0-bank-conflict)
+  __shared__ __align__(16) uint16_t sB[32][72]; // 4.5 KiB -> 13.5 KiB total LDS
 
   const int tid = threadIdx.x;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -403,9 +403,9 @@ void k_bf16_wmma_gemm_bf16(void* __restrict__ y, const uint16_t* __restrict__ x,
   bf16_wmma_gemm_impl<true>(y, x, w, M, N, K);
 }
 
-// Wave 31A: High-AI Zero-Bank-Conflict 128x128 BK=64 BF16 WMMA GEMM (32 WMMAs/barrier, 4x less p_x DRAM on gate_w/comp!)
-// Kills -117 GiB DRAM traffic on 16K prefill (gate_w N=384 = 3x128 exact, comp_wkv/wgate N=512 = 4x128 exact!)
-// LDS: sA[128][72] + sB[128][72] = 36,864 B (0 bank conflicts!), ~144 VGPRs (W/SIMD=10), 2xM swizzle + kt_phase stagger!
+// High-AI Zero-Bank-Conflict 128x128 BK=64 BF16 WMMA GEMM (32 WMMAs/barrier, 4x less p_x DRAM on gate_w/comp)
+// Kills -117 GiB DRAM traffic on 16K prefill (gate_w N=384 = 3x128 exact, comp_wkv/wgate N=512 = 4x128 exact)
+// LDS: sA[128][72] + sB[128][72] = 36,864 B (0 bank conflicts), ~144 VGPRs (W/SIMD=10), 2xM swizzle + kt_phase stagger
 template <bool OUT_BF16>
 __device__ __forceinline__ void bf16_wmma_gemm_128_impl(
     void* __restrict__ y_out,
@@ -564,9 +564,9 @@ void k_bf16_wmma_gemm_128_bf16(void* __restrict__ y, const uint16_t* __restrict_
 }
 
 // ---------------------------------------------------------------------------
-// 2B. Prefill Tiled Multi-Token mHC Mixes (16 tokens/WG -> 16x less hc_fn DRAM, 100% MALL-hit!)
-// Grid: ((T+15)/16, 8, 1), Block: (256, 1, 1) -> feeds directly into k_mhc_sinkhorn_finish!
-// Eliminates 1.29 TB of redundant hc_fn reads at M=8192 while staying 100% bit-exact FP32!
+// 2B. Prefill Tiled Multi-Token mHC Mixes (16 tokens/WG -> 16x less hc_fn DRAM, 100% MALL-hit)
+// Grid: ((T+15)/16, 8, 1), Block: (256, 1, 1) -> feeds directly into k_mhc_sinkhorn_finish
+// Eliminates 1.29 TB of redundant hc_fn reads at M=8192 while staying 100% bit-exact FP32
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_mhc_mixes_prefill_f32(
@@ -575,7 +575,7 @@ void k_mhc_mixes_prefill_f32(
     const uint16_t* __restrict__ x_bf16,
     const uint16_t* __restrict__ hc_fn,
     int T, int D) {
-  __shared__ uint16_t s_x[16][64]; // 2 KiB LDS!
+  __shared__ uint16_t s_x[16][64]; // 2 KiB LDS
   __shared__ float s_ss[16][16];   // 1 KiB LDS for 16-lane ss reduction
 
   const int t0 = blockIdx.x * 16;
@@ -585,7 +585,7 @@ void k_mhc_mixes_prefill_f32(
   const int lane = tid & 31;
 
   const int total_k = 4 * D;       // 20480
-  const int chunk = total_k >> 3;  // 2560 (exact multiple of 64!)
+  const int chunk = total_k >> 3;  // 2560 (exact multiple of 64)
   const int i0 = sk * chunk;
   const int i1 = i0 + chunk;
 
@@ -608,7 +608,7 @@ void k_mhc_mixes_prefill_f32(
 
 #pragma unroll 1
   for (int k = i0; k < i1; k += 64) {
-    // 1. Coalesced 64-bit NT load (4 BF16s) per thread -> keeps hc_fn (1 MiB) 100% pinned in GL2/MALL!
+    // 1. Coalesced 64-bit NT load (4 BF16s) per thread -> keeps hc_fn (1 MiB) 100% pinned in GL2/MALL
     uint64_t xv = t_valid ? __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(x_row + k + tc * 4)) : 0ULL;
     *reinterpret_cast<uint64_t*>(&s_x[tr][tc * 4]) = xv;
     if (t_valid) {
@@ -617,7 +617,7 @@ void k_mhc_mixes_prefill_f32(
     }
     __syncthreads();
 
-    // 2. Load 3 rows x 2 BF16s (128 B/wave coalesced!) of BF16 hc_fn ONCE, dot2 across all 16 tokens in LDS!
+    // 2. Load 3 rows x 2 BF16s (128 B/wave coalesced) of BF16 hc_fn ONCE, dot2 across all 16 tokens in LDS
     uint32_t w0 = reinterpret_cast<const uint32_t*>(wr0 + k)[lane];
     uint32_t w1 = reinterpret_cast<const uint32_t*>(wr1 + k)[lane];
     uint32_t w2 = reinterpret_cast<const uint32_t*>(wr2 + k)[lane];
@@ -658,10 +658,10 @@ void k_mhc_mixes_prefill_f32(
   }
 }
 
-// Wave 24C: Zero-Reread NT-Store Fused Prefill mHC Post + Next Mix Projection!
-// Computes h_next[t, 0..3, d] ONCE, streams with NT store (zero RFO!), caches 64-col chunk in 8 KiB LDS,
-// and projects all 24 hc_fn rows + ss across 16-token tiles (kills 40+ GiB DRAM on 8K, 80+ GiB on 16K!).
-// Grid: ((T+15)/16, 8, 1), Block: (256, 1, 1) -> exact drop-in for k_mhc_sinkhorn_finish(slot=0, n_sk=8)!
+// Zero-Reread NT-Store Fused Prefill mHC Post + Next Mix Projection
+// Computes h_next[t, 0..3, d] ONCE, streams with NT store (zero RFO), caches 64-col chunk in 8 KiB LDS,
+// and projects all 24 hc_fn rows + ss across 16-token tiles (kills 40+ GiB DRAM on 8K, 80+ GiB on 16K).
+// Grid: ((T+15)/16, 8, 1), Block: (256, 1, 1) -> exact drop-in for k_mhc_sinkhorn_finish(slot=0, n_sk=8)
 template <bool SUB_F32>
 __device__ __forceinline__ void d_mhc_post_mixes_prefill_nt_impl(
     uint16_t* __restrict__ out_h_bf16,
@@ -676,7 +676,7 @@ __device__ __forceinline__ void d_mhc_post_mixes_prefill_nt_impl(
   __shared__ uint16_t s_x[4][16][64]; // 8 KiB LDS
   __shared__ float s_ss[16][16];      // 1 KiB LDS
   __shared__ float s_post[16][4];     // 256 B
-  __shared__ float s_comb[16][16];    // 1 KiB -> 10.25 KiB total (6 WGs/CU!)
+  __shared__ float s_comb[16][16];    // 1 KiB -> 10.25 KiB total (6 WGs/CU)
 
   const int t0 = blockIdx.x * 16;
   const int sk = blockIdx.y; // 0..7
@@ -684,7 +684,7 @@ __device__ __forceinline__ void d_mhc_post_mixes_prefill_nt_impl(
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int lane = tid & 31;
 
-  // Load cur_post[16][4] & cur_comb[16][16] ONCE into LDS!
+  // Load cur_post[16][4] & cur_comb[16][16] ONCE into LDS
   if (tid < 64) {
     int ti = tid >> 2;
     int c  = tid & 3;
@@ -698,7 +698,7 @@ __device__ __forceinline__ void d_mhc_post_mixes_prefill_nt_impl(
   __syncthreads();
 
   const int total_k = 4 * D;
-  const int d_chunk = D >> 3; // 640 for D=5120 (exact multiple of 64!)
+  const int d_chunk = D >> 3; // 640 for D=5120 (exact multiple of 64)
   const int d0 = sk * d_chunk;
   const int d1 = d0 + d_chunk;
 
@@ -915,7 +915,7 @@ void k_mhc_sinkhorn_finish(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Fused mHC pre + RMSNorm (Wave 16C: vectorized uint64_t loads + 10 KiB LDS, zero global re-read!)
+// 3. Fused mHC pre + RMSNorm (vectorized uint64_t loads + 10 KiB LDS, zero global re-read)
 // ---------------------------------------------------------------------------
 __global__ __launch_bounds__(256, 4)
 void k_mhc_pre_rmsnorm(
@@ -1019,7 +1019,7 @@ void k_mhc_pre_rmsnorm(
 // 4. mHC post: out[t, i, d] = post[t, i]*sub[t, d] + sum_j comb[t, j, i]*res[t, j, d]
 //    (exact match to official model.py: torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=2))
 // ---------------------------------------------------------------------------
-// Wave 28C + 32C: Vectorized 4xBF16 NT-Store k_mhc_post + F32-Sub overload (deletes k_f32_to_bf16 = -26.8 GiB DRAM!)
+// Vectorized 4xBF16 NT-Store k_mhc_post + F32-Sub overload (deletes k_f32_to_bf16 = -26.8 GiB DRAM)
 template <bool SUB_F32>
 __device__ __forceinline__ void d_mhc_post_impl(
     uint16_t* __restrict__ out_bf16,
@@ -1079,7 +1079,7 @@ __device__ __forceinline__ void d_mhc_post_impl(
     h[2][e] = f32_to_bf16_rne(fmaf(p2, s_v, fmaf(c02, r0, fmaf(c12, r1, fmaf(c22, r2, c32 * r3)))));
     h[3][e] = f32_to_bf16_rne(fmaf(p3, s_v, fmaf(c03, r0, fmaf(c13, r1, fmaf(c23, r2, c33 * r3)))));
   }
-  asm volatile("" ::: "memory"); // Wave 36: guarantees 100% load-before-store safety for in-place (out_bf16 == res_bf16)!
+  asm volatile("" ::: "memory"); // Guarantees 100% load-before-store safety for in-place (out_bf16 == res_bf16)
   uint16_t* obase = out_bf16 + (size_t)t * 4 * D + d4;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -1148,8 +1148,8 @@ void k_rmsnorm(uint16_t* __restrict__ out, const uint16_t* __restrict__ x,
 }
 
 // ---------------------------------------------------------------------------
-// 6. Wave 50 (W6-L6): Table-Free FP64-Octant Cody-Waite RoPE (-512.01 MiB @ 1M!)
-//    cos_tab stores 32 precomputed double frequencies (256 B total; 0/106,496 BF16 flips @ 1M!)
+// 6. Table-Free FP64-Octant Cody-Waite RoPE (-512.01 MiB @ 1M)
+//    cos_tab stores 32 precomputed double frequencies (256 B total; 0/106,496 BF16 flips @ 1M)
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ void rope_cos_sin_cw64(
     const float* __restrict__ freq_buf, int pos, int p, float& c_out, float& s_out) {
@@ -1176,7 +1176,7 @@ __device__ __forceinline__ void rope_cos_sin_cw64(
 }
 
 // Interleaved Adjacent-Pair RoPE (forward & inverse) on trailing rope_dim
-// Wave 50 (B12): size_t idx/total + power-of-2 bitshifts (0 v_div, 0 INT32 overflow @ 1M!)
+// size_t idx/total + power-of-2 bitshifts (0 v_div, 0 INT32 overflow @ 1M)
 __global__ void k_rope_inplace(
     uint16_t* __restrict__ x,
     const float* __restrict__ cos_tab,
@@ -1252,7 +1252,7 @@ __global__ void k_hc_mean(uint16_t* __restrict__ out, const uint16_t* __restrict
 
 // ---------------------------------------------------------------------------
 // 8. Router: sqrt(softplus(logits)) + bias -> Top-K + ranked predictions
-// Wave 16A: 1-Wave32 Parallel Register Argmax (ZERO barriers, 21x faster: 43 us -> ~2 us, -1.65 ms/pass!)
+// 1-Wave32 Parallel Register Argmax (ZERO barriers, 21x faster: 43 us -> ~2 us, -1.65 ms/pass)
 // ---------------------------------------------------------------------------
 __global__ __launch_bounds__(32, 4)
 void k_router_topk(
@@ -1324,18 +1324,18 @@ void k_router_topk(
     for (int k = 0; k < K; ++k) {
       topk_w[(size_t)t * K + k] = w_tmp[k] * inv;
     }
-    // Wave 45B-1 (Guardrail #72): Drain vector stores to MTYPE_UC mailbox BEFORE wave exits!
+    // Drain vector stores to MTYPE_UC mailbox BEFORE wave exits
     asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
 
 // ---------------------------------------------------------------------------
 // 9. DeepSeek-V4.1 Sparse Attention (SWA window + optional compressed KV top-K)
-// Grid: (H=64, T, 1), Block: (128, 1, 1) -> 4 waves per (query, head)!
-// D = 512: each of 128 threads owns 4 contiguous dims (d = tid*4 .. tid*4+3) in registers!
-// Online FlashAttention softmax + exact attn_sink[h] bias!
+// Grid: (H=64, T, 1), Block: (128, 1, 1) -> 4 waves per (query, head)
+// D = 512: each of 128 threads owns 4 contiguous dims (d = tid*4 .. tid*4+3) in registers
+// Online FlashAttention softmax + exact attn_sink[h] bias
 // ---------------------------------------------------------------------------
-// Bit-exact NVFP4 (E2M1 + block-16 E4M3FN) helpers for 3.56x compressed global KV!
+// Bit-exact NVFP4 (E2M1 + block-16 E4M3FN) helpers for 3.56x compressed global KV
 __device__ __forceinline__ float e4m3_u8_to_f32(uint8_t b) {
   uint32_t body = b & 0x7fu;
   if ((body & 0x78u) != 0u) return __uint_as_float((body << 20) + 0x3c000000u);
@@ -1378,8 +1378,8 @@ __device__ __forceinline__ uint8_t f32_to_e4m3_u8_pos(float s) {
   return static_cast<uint8_t>((exp4 << 3) | man3);
 }
 
-// 1-wave/row direct BF16 -> (optional fused YaRN RoPE) -> packed NVFP4 (288 B/slot) compressed KV writer!
-// Wave 52 (W4-L5 §4.4): Fuses rope_inplace(p_clat) + pack_nvfp4_kv -> 2->1 launches, -5.0 GiB DRAM @ 1M, 100% bit-exact!
+// 1-wave/row direct BF16 -> (optional fused YaRN RoPE) -> packed NVFP4 (288 B/slot) compressed KV writer
+// Fuses rope_inplace(p_clat) + pack_nvfp4_kv -> 2->1 launches, -5.0 GiB DRAM @ 1M, 100% bit-exact
 extern "C" __global__ __launch_bounds__(32, 4)
 void k_pack_nvfp4_kv(
     uint8_t* __restrict__ dst_kv,
@@ -1387,7 +1387,7 @@ void k_pack_nvfp4_kv(
     const float* __restrict__ cos_tab,
     int lat_count, int D, int start_pos, int pos_stride) {
   const int r = blockIdx.x;
-  const int b = threadIdx.x; // 0..31 (each lane owns 1 block of 16 dims -> 32*16 = 512!)
+  const int b = threadIdx.x; // 0..31 (each lane owns 1 block of 16 dims -> 32*16 = 512)
   if (r >= lat_count || (b * 16) >= D) return;
 
   const uint16_t* xb = src_bf16 + (size_t)r * D + (size_t)b * 16;
@@ -1397,7 +1397,7 @@ void k_pack_nvfp4_kv(
   for (int i = 0; i < 16; ++i) {
     vals[i] = bf16_to_f32(xb[i]);
   }
-  // In-register fused trailing-64 YaRN RoPE on lanes 28..31 (0 LDS, 0 extra launches, 0-ULP bit-exact!)
+  // In-register fused trailing-64 YaRN RoPE on lanes 28..31 (0 LDS, 0 extra launches, 0-ULP bit-exact)
   if (pos_stride > 0 && (b * 16) >= (D - 64)) {
     const int pos = start_pos + r * pos_stride;
     const int p_base = ((b * 16) - (D - 64)) >> 1;
@@ -1442,9 +1442,9 @@ void k_pack_nvfp4_kv(
   }
 }
 
-// Wave 52 (W4-L5 §4.4): Fused RMSNorm + Trailing-64 YaRN RoPE + 68 B Packed FP4 Indexer-K Writer!
-// Replaces 3 launches (rmsnorm + rope_inplace + pack_idx_k_fp4) with 1 single launch (0-ULP bit-exact, 16 B LDS!)
-// Grid: (count, 1, 1), Block: (128, 1, 1) -> 4 waves = exact 4 blocks of 32 dims!
+// Fused RMSNorm + Trailing-64 YaRN RoPE + 68 B Packed FP4 Indexer-K Writer
+// Replaces 3 launches (rmsnorm + rope_inplace + pack_idx_k_fp4) with 1 single launch (0-ULP bit-exact, 16 B LDS)
+// Grid: (count, 1, 1), Block: (128, 1, 1) -> 4 waves = exact 4 blocks of 32 dims
 extern "C" __global__ __launch_bounds__(128, 4)
 void k_idx_k_norm_rope_pack_fp4(
     uint8_t* __restrict__ dst_idx_k,
@@ -1499,8 +1499,8 @@ __device__ __forceinline__ uint32_t e2m1_pair_to_bf16x2(uint32_t byte_val, float
   return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
 
-// Wave 51 (W6-L6): Direct BF16 -> 68 B packed FP4 E2M1+E8M0 indexer K writer (-470 MiB @ 1M, 3.76x less DRAM!)
-// Grid: ((count + 1) / 2, 1, 1), Block: (256, 1, 1) -> 8 waves = 2 slots/WG, 1 wave = 1 exact block of 32 dims!
+// Direct BF16 -> 68 B packed FP4 E2M1+E8M0 indexer K writer (-470 MiB @ 1M, 3.76x less DRAM)
+// Grid: ((count + 1) / 2, 1, 1), Block: (256, 1, 1) -> 8 waves = 2 slots/WG, 1 wave = 1 exact block of 32 dims
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_pack_idx_k_fp4(
     uint8_t* __restrict__ dst_idx_k,
@@ -1546,7 +1546,7 @@ void k_sparse_attn(
   const int lane = tid & 31;
   const int pos = start_pos + t;
 
-  // Load Q[t, h, 0..511] into registers (4 floats/thread!)
+  // Load Q[t, h, 0..511] into registers (4 floats/thread)
   const uint16_t* qp = q_bf16 + ((size_t)t * H + h) * D + tid * 4;
   float q0 = bf16_to_f32(qp[0]);
   float q1 = bf16_to_f32(qp[1]);
@@ -1585,7 +1585,7 @@ void k_sparse_attn(
     attend_vals(bf16_to_f32(kp[0]), bf16_to_f32(kp[1]), bf16_to_f32(kp[2]), bf16_to_f32(kp[3]));
   }
 
-  // 2. Selected compressed KV positions (bit-exact packed NVFP4: 288 B/slot -> 3.56x less DRAM!)
+  // 2. Selected compressed KV positions (bit-exact packed NVFP4: 288 B/slot -> 3.56x less DRAM)
   if (comp_kv && comp_idxs && n_comp_sel > 0) {
     const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv);
     const size_t slot_bytes = (size_t)(D >> 1) + (size_t)(D >> 4); // 288 B for D=512
@@ -1619,7 +1619,7 @@ void k_sparse_attn(
   op[3] = f32_to_bf16_rne(o3 * inv_d);
 }
 
-// Wave 30B + 34B: Cleaned bit-exact v_perm_b32 E2M1 x E4M3 direct BF16 table unpack + Guardrail #44 WMMA helper
+// Cleaned bit-exact v_perm_b32 E2M1 x E4M3 direct BF16 table unpack + WMMA helper
 __device__ __forceinline__ void unpack_nvfp4_8_e4m3_v2(
     uint32_t w, float sf, uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
   const uint32_t nz       = (sf > 0.0f) ? 0xffffu : 0u;
@@ -1650,7 +1650,7 @@ __device__ __forceinline__ void unpack_nvfp4_8_e4m3_v2(
   p3 = __builtin_amdgcn_perm(hi47, lo47, 0x07030602u);
 }
 
-// Wave 44 (Brief #5 §2 Step 3 / Lane 2 §3.2): 1x-Scale 16-elem NVFP4 -> 8 u32 (16 BF16) direct table unpack
+// 1x-Scale 16-elem NVFP4 -> 8 u32 (16 BF16) direct table unpack
 __device__ __forceinline__ void unpack_nvfp4_16_e4m3_v2(
     uint2 pk, float sf, uint32_t out[8]) {
   const uint32_t nz       = (sf > 0.0f) ? 0xffffu : 0u;
@@ -1686,11 +1686,11 @@ __device__ __forceinline__ void unpack_nvfp4_16_e4m3_v2(
 }
 
 // ---------------------------------------------------------------------------
-// 9B. Wave 44 (Brief #5 §2 Step 3 / Lane 2 §3.2): Prefill MQA v4-Dual
-//     52.9 KiB Dual Zero-Conflict LDS (s_k_row[16][520] + XOR s_v_xor[16][16][16], 2 WGs/WGP = 8w/SIMD!)
-//     + 2x ds_load_b128 QK (0 v_perm!) + 2x ds_load_b128 PV (4x fewer LDS ops, 0 v_perm!)
+// 9B. Prefill MQA v4-Dual
+//     52.9 KiB Dual Zero-Conflict LDS (s_k_row[16][520] + XOR s_v_xor[16][16][16], 2 WGs/WGP = 8w/SIMD)
+//     + 2x ds_load_b128 QK (0 v_perm) + 2x ds_load_b128 PV (4x fewer LDS ops, 0 v_perm)
 //     + 1x NVFP4 Scale+Table Unpack + Half-Wave Exchange (4 shuffles) + 3 Barriers/Tile Pipelined Loop
-//     + Lockstep sched_group_barrier + 1-Pass Direct-Register NT O-RoPE+AQ Epilogue!
+//     + Lockstep sched_group_barrier + 1-Pass Direct-Register NT O-RoPE+AQ Epilogue
 // ---------------------------------------------------------------------------
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(4, 8)))
 void k_sparse_attn_mqa_wmma(
@@ -1708,21 +1708,21 @@ void k_sparse_attn_mqa_wmma(
   __shared__ struct {
     union {
       struct {
-        __align__(16) uint16_t s_k_row[16][520];     // 16,640 B (stride 260 dw -> 1.00x bank-conflict-free QK!)
+        __align__(16) uint16_t s_k_row[16][520];     // 16,640 B (stride 260 dw -> 1.00x bank-conflict-free QK)
         __align__(16) struct {
           uint32_t v[16][16];
-          uint32_t pad[4];                           // stride 260 dw (+4 mod 32 -> kills 8-way write conflict!)
-        } s_v_xor[16];                               // 16,640 B ([d_blk32].v[d_in][phys_dw], 1.00x conflict-free PV!)
+          uint32_t pad[4];                           // stride 260 dw (+4 mod 32 -> kills 8-way write conflict)
+        } s_v_xor[16];                               // 16,640 B ([d_blk32].v[d_in][phys_dw], 1.00x conflict-free PV)
         __align__(16) float    s_s[4][4][256];       // 16,384 B (4 m_grp x 4 d_grp x 16x16 FP32)
         __align__(16) uint16_t s_p[64][20];          //  2,560 B (16 BF16 weights/head, stride 10 dw -> 1.00x)
       } mm;
-      __align__(16) uint16_t ep_u16[32][528];        // 33,792 B (aliased over dead mm -> 0 extra LDS!)
+      __align__(16) uint16_t ep_u16[32][528];        // 33,792 B (aliased over dead mm -> 0 extra LDS)
     } u;
     float   s_m[64];
     float   s_l[64];
     float   s_alpha[64];
     int32_t s_cid[16];
-  } smem; // TOTAL = 53,056 B (51.8 KiB <= 64 KiB -> 2 WGs/WGP = 8w/SIMD!)
+  } smem; // TOTAL = 53,056 B (51.8 KiB <= 64 KiB -> 2 WGs/WGP = 8w/SIMD)
 
   const int h0 = blockIdx.x * 64;
   const int t = blockIdx.y;
@@ -1739,7 +1739,7 @@ void k_sparse_attn_mqa_wmma(
 
   struct FragPack { u32x4 lo, hi; };
 
-  // 1. Load Q[16x128] ONCE into VGPR-resident q_reg[8] + in-register Forward Q-RoPE (0 LDS, 0 barriers!)
+  // 1. Load Q[16x128] ONCE into VGPR-resident q_reg[8] + in-register Forward Q-RoPE (0 LDS, 0 barriers)
   const uint16_t* q_tok = q_bf16 + (size_t)t * q_stride;
   const uint16_t* q_row = q_tok + (size_t)(h0 + mh0 + lane16) * D + d_wave;
   const int half_q = rdim >> 1;
@@ -1791,7 +1791,7 @@ void k_sparse_attn_mqa_wmma(
 
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-  // 2. Single-Copy Unified Tile Loop (0 live vbuf -> <=184 VGPRs, true 2-buffer ds_load/WMMA overlap!)
+  // 2. Single-Copy Unified Tile Loop (0 live vbuf -> <=184 VGPRs, true 2-buffer ds_load/WMMA overlap)
 #pragma unroll 1
   for (int tile_i = 0; tile_i < total_tiles; ++tile_i) {
     const bool is_w = (tile_i < n_win_tiles);
@@ -1823,11 +1823,11 @@ void k_sparse_attn_mqa_wmma(
           unpack_nvfp4_16_e4m3_v2(pk, sf, own);
         }
       }
-      // 1. Direct row-major write to s_k_row (2x ds_store_b128, 0 perms!)
+      // 1. Direct row-major write to s_k_row (2x ds_store_b128, 0 perms)
       u32x4* dst_k = reinterpret_cast<u32x4*>(&smem.u.mm.s_k_row[row_ld][blk16_ld * 16]);
       dst_k[0] = u32x4{own[0], own[1], own[2], own[3]};
       dst_k[1] = u32x4{own[4], own[5], own[6], own[7]};
-      // 2. Half-wave exchange (only 4 shuffles!) + direct write to padded s_v_xor
+      // 2. Half-wave exchange (only 4 shuffles) + direct write to padded s_v_xor
       const int d_blk32_w = blk16_ld >> 1;
       const int log_c_w   = ((blk16_ld & 1) << 1) | (kp_ld >> 2);
       const int dw_in_c_w = kp_ld & 3;
@@ -1847,7 +1847,7 @@ void k_sparse_attn_mqa_wmma(
 
     if (!is_w && !__any(smem.s_cid[lane16] >= 0)) continue;
 
-    // QK^T: 2-Buffer Unrolled Pair (k0 || k1 ds_load_b128 -> lgkmcnt(2) overlap, local zero kills 8 LICM VGPRs!)
+    // QK^T: 2-Buffer Unrolled Pair (k0 || k1 ds_load_b128 -> lgkmcnt(2) overlap, local zero kills 8 LICM VGPRs)
     {
       const u32x4* kb = reinterpret_cast<const u32x4*>(&smem.u.mm.s_k_row[lane16][d_wave]);
       f32x8 s_acc;
@@ -1908,7 +1908,7 @@ void k_sparse_attn_mqa_wmma(
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-    // Rescale + PV: 2-Buffer Unrolled Pair (v0 || v1 ds_load_b128 -> lgkmcnt(2) overlap behind v_wmma!)
+    // Rescale + PV: 2-Buffer Unrolled Pair (v0 || v1 ds_load_b128 -> lgkmcnt(2) overlap behind v_wmma)
     {
       float al_v[8];
       bool need_rs = false;
@@ -1946,7 +1946,7 @@ void k_sparse_attn_mqa_wmma(
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
 
-  // 4. Finalize + 1-Pass Direct-Register NT O-RoPE + Block-32 AQ Epilogue (-50% LDS traffic, -2 barriers!)
+  // 4. Finalize + 1-Pass Direct-Register NT O-RoPE + Block-32 AQ Epilogue (-50% LDS traffic, -2 barriers)
   if (tid < 64) {
     float sink_v = attn_sink[h0 + tid] * kLog2E;
     float cur_m = smem.s_m[tid];
@@ -1977,7 +1977,7 @@ void k_sparse_attn_mqa_wmma(
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
     if (rdim > 0) {
-      // 1-Pass Direct-Register O-RoPE + Block-32 AQ -> staggered 8/8 LPDDR5X u32x4 NT store (Guardrail #76!)
+      // 1-Pass Direct-Register O-RoPE + Block-32 AQ -> staggered 8/8 LPDDR5X u32x4 NT store
       for (int h_loc = wave; h_loc < 32; h_loc += 16) {
         uint16_t* dst_row = out_bf16 + t_base + (size_t)(h0 + hp * 32 + h_loc) * D;
         const int blk_stagger = ((wave >> 1) & 3) << 2;
@@ -2022,7 +2022,7 @@ void k_sparse_attn_mqa_wmma(
   }
 }
 
-// 1-launch batched compressor_pool2 (eliminates 7,680-30,720 serial DMAs & dispatches!)
+// 1-launch batched compressor_pool2 (eliminates 7,680-30,720 serial DMAs & dispatches)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_compressor_pool2_batch(
     uint16_t* __restrict__ out,
@@ -2069,7 +2069,7 @@ void k_compressor_pool2_batch(
   }
 }
 
-// 1-launch strided hc_mean (eliminates 3*M serial k_hc_mean launches for DSpark main_hiddens!)
+// 1-launch strided hc_mean (eliminates 3*M serial k_hc_mean launches for DSpark main_hiddens)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_hc_mean_strided(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ h,
@@ -2085,7 +2085,7 @@ void k_hc_mean_strided(
   out[((size_t)t * 3 + ti_slot) * D + d] = f32_to_bf16_rne(v);
 }
 
-// 1-launch window history assembler (eliminates up to 5,080 serial 1 KiB ring-copy DMAs!)
+// 1-launch window history assembler (eliminates up to 5,080 serial 1 KiB ring-copy DMAs)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_copy_window_hist(
     uint16_t* __restrict__ dst_whist,
@@ -2144,15 +2144,15 @@ __global__ void k_scatter_add_weighted_f32(
 }
 
 // ---------------------------------------------------------------------------
-// Certified 6-bit Output Head Screen (100% mathematically bit-exact greedy argmax!)
+// Certified 6-bit Output Head Screen (100% mathematically bit-exact greedy argmax)
 // Block-32 signed symmetric 6-bit: q in [-31, +31], stored as q_u = q + 32 in [1, 63]
-// Split into lo4 (16B/blk) + hi2 (8B/blk) + BF16 scale (2B/blk) + per-row L2 error bound!
+// Split into lo4 (16B/blk) + hi2 (8B/blk) + BF16 scale (2B/blk) + per-row L2 error bound
 // ---------------------------------------------------------------------------
-// Wave 17C: Progressive 4+2 Bit Certified Head Builder!
+// Progressive 4+2 Bit Certified Head Builder
 // Stores w_hi4 = top 4 bits (qu >> 2) and w_lo2 = bottom 2 bits (qu & 3) so:
-//   - DSpark 65K Draft Head reads ONLY w_hi4 + w_scale (180 MiB vs 268 MiB -> -0.35 ms/p!)
-//   - Main 131K Certified Head screens in 4-bit (360 MiB) -> refines ONLY survivors with w_lo2 -> exact BF16 verify (-1.0 ms/p!)
-//   - row_err_l2[0..V-1] = exact 6-bit L2 error; row_err_l2[V..2V-1] = exact 4-bit L2 error!
+//   - DSpark 65K Draft Head reads ONLY w_hi4 + w_scale (180 MiB vs 268 MiB -> -0.35 ms/p)
+//   - Main 131K Certified Head screens in 4-bit (360 MiB) -> refines ONLY survivors with w_lo2 -> exact BF16 verify (-1.0 ms/p)
+//   - row_err_l2[0..V-1] = exact 6-bit L2 error; row_err_l2[V..2V-1] = exact 4-bit L2 error
 __global__ __launch_bounds__(256, 4)
 void k_build_head_6bit(
     uint8_t* __restrict__ w_hi4,
@@ -2216,7 +2216,7 @@ void k_build_head_6bit(
   }
 }
 
-// Compute x_norm = ||x||_2 and per-block sum_x[160] (1 WG!)
+// Compute x_norm = ||x||_2 and per-block sum_x[160] (1 WG)
 __global__ void k_head_prep_x(
     float* __restrict__ x_stats, // [0] = ||x||_2, [1..160] = 160.0f * sum(x_blk)
     const uint16_t* __restrict__ x_bf16, int D) {
@@ -2243,7 +2243,7 @@ __global__ void k_head_prep_x(
   }
 }
 
-// Pass 1: Fast 6-bit screen over all V=129280 rows -> writes upper_bound[row] & block max lower_bound!
+// Pass 1: Fast 6-bit screen over all V=129280 rows -> writes upper_bound[row] & block max lower_bound
 __global__ __launch_bounds__(256, 4)
 void k_head_screen_6bit(
     float* __restrict__ out_upper,   // [V]
@@ -2283,7 +2283,7 @@ void k_head_screen_6bit(
       const u32x4* xp = x4 + (size_t)blk * 4;
       u32x4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
 
-      // Unpack 32x 6-bit unsigned q_u -> bf16(0x4300 | q_u) = 128 + q_u EXACT!
+      // Unpack 32x 6-bit unsigned q_u -> bf16(0x4300 | q_u) = 128 + q_u EXACT
       auto dot8 = [&](uint32_t lw, uint32_t hw16, u32x4 xv, float& b0, float& b1) {
         uint32_t q0 = (lw & 0xfu) | ((hw16 & 3u) << 4);
         uint32_t q1 = ((lw >> 4) & 0xfu) | (((hw16 >> 2) & 3u) << 4);
@@ -2326,7 +2326,7 @@ void k_head_screen_6bit(
   }
 }
 
-// Pass 2: Reduce global L_max (1 WG!)
+// Pass 2: Reduce global L_max (1 WG)
 __global__ void k_head_reduce_lmax(float* __restrict__ out_lmax, const float* __restrict__ blk_lmax, int n_blks) {
   __shared__ float s_m[8];
   const int tid = threadIdx.x;
@@ -2356,7 +2356,7 @@ __global__ void k_head_filter_cands(
   }
 }
 
-// Pass 4: Exact BF16 dot product ONLY on surviving candidates + exact argmax!
+// Pass 4: Exact BF16 dot product ONLY on surviving candidates + exact argmax
 __global__ void k_head_verify_exact(
     int32_t* __restrict__ out_id,
     const int32_t* __restrict__ cands, const int32_t* __restrict__ cnt_ptr,
@@ -2411,8 +2411,8 @@ __global__ void k_head_verify_exact(
 }
 
 // ---------------------------------------------------------------------------
-// 9b. Multi-Row Certified 6-Bit Head Screen (T=1..8, reads 0.50 GiB ONCE!)
-//     + Fast 6-Bit Draft Logits for DSpark-5 (B=5 -> 2.64x less DRAM traffic!)
+// 9b. Multi-Row Certified 6-Bit Head Screen (T=1..8, reads 0.50 GiB ONCE)
+//     + Fast 6-Bit Draft Logits for DSpark-5 (B=5 -> 2.64x less DRAM traffic)
 // ---------------------------------------------------------------------------
 __global__ void k_head_prep_x_multi(
     float* __restrict__ x_stats, // [T, 256]: [t, 0]=||x_t||_2, [t, 1..nblk]=raw sum(x_blk)
@@ -2483,7 +2483,7 @@ void k_head_screen_6bit_multi(
     const int full_chunks = nblk >> 5;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B ([8,8,0,0,8,8,0,0] -> [4,4,4,4,4,4,4,4])!
+    // phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B ([8,8,0,0,8,8,0,0] -> [4,4,4,4,4,4,4,4])
     int cur_c = 0;
     int blk = (cur_c << 5) + lane;
     u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
@@ -2504,7 +2504,7 @@ void k_head_screen_6bit_multi(
         sf_n = bf16_to_f32(sc_r[nblk_i]);
       }
 
-      // Unpack 32x 6-bit weights from (hi4 << 2) | lo2 ONCE and reuse across all T tokens!
+      // Unpack 32x 6-bit weights from (hi4 << 2) | lo2 ONCE and reuse across all T tokens
       uint32_t p[16];
       auto unpack8 = [&](uint32_t hw, uint32_t lw16, int base) {
         uint32_t q0 = ((hw & 0xfu) << 2)         | (lw16 & 3u);
@@ -2573,7 +2573,7 @@ void k_head_screen_6bit_multi(
   }
 }
 
-// Wave 35C: 9-op bit-exact v_perm_b32(0x43434343u) 8-nibble -> 4x BF16x2 {0x4300|q} unpack!
+// 9-op bit-exact v_perm_b32(0x43434343u) 8-nibble -> 4x BF16x2 {0x4300|q} unpack
 __device__ __forceinline__ void unpack_hi4_8_perm(
     uint32_t hw, uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
   const uint32_t ev  = hw & 0x0f0f0f0fu;
@@ -2587,7 +2587,7 @@ __device__ __forceinline__ void unpack_hi4_8_perm(
   p3 = __builtin_amdgcn_perm(c43, hi4, 0x04030402u);
 }
 
-// Wave 17C + 18E + 26B + 35C: Compile-Time Specialized 4-Bit-Only DSpark Draft Logits (v_perm + NT scale!)
+// Compile-Time Specialized 4-Bit-Only DSpark Draft Logits (v_perm + NT scale)
 template <int NT>
 __device__ __forceinline__ void d_head_logits_4bit_impl(
     float* __restrict__ out_logits,
@@ -2618,7 +2618,7 @@ __device__ __forceinline__ void d_head_logits_4bit_impl(
 #pragma unroll
   for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
-  // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B!
+  // phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B
   int cur_c = 0;
   int blk = (cur_c << 5) + lane;
   u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
@@ -2698,7 +2698,7 @@ void k_head_logits_4bit_multi(
   }
 }
 
-// Wave 49 (FrSpec-32K/16K + 512 dyn): Zero-extra-RAM dynamic prompt tail 4-bit draft head!
+// FrSpec-32K/16K + 512 dyn: Zero-extra-RAM dynamic prompt tail 4-bit draft head
 template <int NT>
 __device__ __forceinline__ void d_head_logits_4bit_frspec_impl(
     float* __restrict__ out_logits,
@@ -2801,7 +2801,7 @@ DEF_HEAD_LOGITS_4BIT_FRSPEC(4)
 DEF_HEAD_LOGITS_4BIT_FRSPEC(5)
 #undef DEF_HEAD_LOGITS_4BIT_FRSPEC
 
-// Wave 18E: Specialized T=1 VOPD 4-Bit Certified Head Screen (640 B LDS, 16 W/SIMD, ZERO p[16], VOPD dual_dot2_4!)
+// Specialized T=1 VOPD 4-Bit Certified Head Screen (640 B LDS, 16 W/SIMD, ZERO p[16], VOPD dual_dot2_4)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_screen_4bit_t1(
     float* __restrict__ out_est4,
@@ -2835,7 +2835,7 @@ void k_head_screen_4bit_t1(
     const int full_chunks = nblk >> 5;
     float acc = 0.0f;
 
-    // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B!
+    // phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B
     int cur_c = 0;
     int blk = (cur_c << 5) + lane;
     u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
@@ -2889,7 +2889,7 @@ void k_head_screen_4bit_t1(
   }
 }
 
-// Wave 17C: Stage 1 of 2-Stage Progressive Certified Head (4-bit hi4 screen = 360 MiB vs 538 MiB!)
+// Stage 1 of 2-Stage Progressive Certified Head (4-bit hi4 screen = 360 MiB vs 538 MiB)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_screen_4bit_multi(
     float* __restrict__ out_est4,
@@ -2927,7 +2927,7 @@ void k_head_screen_4bit_multi(
     const int full_chunks = nblk >> 5;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B!
+    // phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B
     int cur_c = 0;
     int blk = (cur_c << 5) + lane;
     u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
@@ -2990,7 +2990,7 @@ void k_head_screen_4bit_multi(
   }
 }
 
-// Wave 17C: Filter Stage-1 4-bit candidates (cap=32768/tok; exact total written to cnt4[t] for overflow check!)
+// Filter Stage-1 4-bit candidates (cap=32768/tok; exact total written to cnt4[t] for overflow check)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_filter_cands4(
     int32_t* __restrict__ cands4,
@@ -3008,11 +3008,11 @@ void k_head_filter_cands4(
   }
 }
 
-// Wave 17C: Stage 2 Lo2-Only Refinement on Stage-1 Survivors (32 WGs/tok, reads ONLY w_lo2 + w_scale = 1.6 KiB/cand!)
-// Automatically falls back to scanning all V rows if cnt4[t] > 32768 -> 100.000% certified for EVERY input!
+// Stage 2 Lo2-Only Refinement on Stage-1 Survivors (32 WGs/tok, reads ONLY w_lo2 + w_scale = 1.6 KiB/cand)
+// Automatically falls back to scanning all V rows if cnt4[t] > 32768 -> 100.000% certified for EVERY input
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_refine_lo2_part(
-    float* __restrict__ out_upper6,   // [T, V] (reuses dead upper4 buffer!)
+    float* __restrict__ out_upper6,   // [T, V] (reuses dead upper4 buffer)
     float* __restrict__ part_lmax6,   // [T, 32]
     const float* __restrict__ est4,   // [T, V]
     const int32_t* __restrict__ cands4,
@@ -3090,7 +3090,7 @@ void k_head_refine_lo2_part(
   }
 }
 
-// Wave 17C: Reduce 32 part_lmax6 -> filter cands4 -> cands6 (1 WG/tok, <5 us!)
+// Reduce 32 part_lmax6 -> filter cands4 -> cands6 (1 WG/tok, <5 us)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_refine_filter(
     int32_t* __restrict__ cands6,
@@ -3218,7 +3218,7 @@ __global__ void k_head_verify_exact_multi(
   }
 }
 
-// Wave 16D: Parallel 32-WG Exact Candidate Verifier (uses 32 CUs instead of 1 CU -> ~25 us instead of ~600 us!)
+// Parallel 32-WG Exact Candidate Verifier (uses 32 CUs instead of 1 CU -> ~25 us instead of ~600 us)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_verify_exact_part(
     float* __restrict__ part_val,
@@ -3309,15 +3309,15 @@ void k_head_verify_exact_finish(
   }
   if (lane == 0) {
     out_id[t] = r;
-    // Wave 49 (MoE-SSP-Stop): 0.00 ms top-1 vs top-2 target margin at out_id[16 + t]!
+    // MoE-SSP-Stop: 0.00 ms top-1 vs top-2 target margin at out_id[16 + t]
     reinterpret_cast<float*>(out_id + 16)[t] = (v2 > -1e20f) ? (v - v2) : 10.0f;
     asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
 
 // ---------------------------------------------------------------------------
-// Wave 45B-2 (Brief #6 §0.2): Certified TVD=0 Stochastic LM Head Kernels!
-//   1. k_head_screen_6bit_gumbel_multi: Pure Temp (T>0, top_p=1) Gumbel-Max screen (0% fallback!)
+// Certified TVD=0 Stochastic LM Head Kernels
+//   1. k_head_screen_6bit_gumbel_multi: Pure Temp (T>0, top_p=1) Gumbel-Max screen (0% fallback)
 //   2. k_head_verify_gumbel_part: Exact BF16 Gumbel-Max verifier on tiny survivor set
 //   3. k_head_screen_6bit_bounds_multi: Dual [U, L] screen for Theorem 4 v2 Zero-sigma_max Top-P
 //   4. k_head_eval_subset_bf16: Exact BF16 logit evaluator for candidate subset S / S_gm
@@ -3669,14 +3669,14 @@ void k_head_eval_subset_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// Wave 46B-1 (Brief #6 §1): 100% Bit-Exact Lossless ZipFusion-12 BF16 Kernels!
+// 100% Bit-Exact Lossless ZipFusion-12 BF16 Kernels
 //   - Zero LDS LUT (15-entry exponent palette in 4 SGPRs + v_perm_b32 + v_bfi_b32)
-//   - Exact CSR escape epilogue (0.0159% escapes on real head.weight -> 0.81/row!)
-//   - Mandatory phase = row & 7 on K=5120 (exact 8/8 LPDDR5X balance, Guardrail #68!)
-//   - Reclaims ~362 MiB UMA (+21 cached experts) + 1.33x faster head/gate/comp GEMV!
+//   - Exact CSR escape epilogue (0.0159% escapes on real head.weight -> 0.81/row)
+//   - Mandatory phase = row & 7 on K=5120 (exact 8/8 LPDDR5X balance)
+//   - Reclaims ~362 MiB UMA (+21 cached experts) + 1.33x faster head/gate/comp GEMV
 // ---------------------------------------------------------------------------
-// Wave 54B (Brief #7 §0.3 ZipFusion-12 v2): 12-cycle full-rate unpack (0 v_mul_lo_u32, 0 esc_m, 0 LDS LUT!)
-// Requires pal[15]==0 and sm==0 on escape nibbles (15) -> unpacks exact BF16 +0.0f with ZERO masking!
+// 12-cycle full-rate unpack (0 v_mul_lo_u32, 0 esc_m, 0 LDS LUT)
+// Requires pal[15]==0 and sm==0 on escape nibbles (15) -> unpacks exact BF16 +0.0f with ZERO masking
 __device__ __forceinline__ void unpack_zf12_4(
     uint32_t sm_u32, uint32_t nb_4b,
     uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
@@ -3722,7 +3722,7 @@ __device__ __forceinline__ float d_zf12_dot_row(
   u32x4 sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
   uint64_t nb_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(cp + 512) + lane);
 
-  // Wave 54B: Peeled loop (0 diamond CFG vmcnt(0)!) + vmcnt-clean xv0,xv1 BEFORE sm_n,nb_n + prefetched esc_row_off!
+  // Peeled loop (0 diamond CFG vmcnt(0)) + vmcnt-clean xv0,xv1 BEFORE sm_n,nb_n + prefetched esc_row_off
 #pragma unroll 1
   for (int c = 0; c < full_chunks - 1; ++c) {
     int next_c = cur_c + 1;
@@ -3793,7 +3793,7 @@ __device__ __forceinline__ void d_zf12_gemv_mt_impl(
 
   const int k_u32x4 = K >> 3;
   const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
-  // Wave 54B (Brief #7 §0.3): For NT==1 & K<=5120, stage 10 KiB x in LDS (lgkmcnt decoupling, 0 LDS LUT clash!)
+  // For NT==1 & K<=5120, stage 10 KiB x in LDS (lgkmcnt decoupling, 0 LDS LUT clash)
   __shared__ u32x4 s_x[NT == 1 ? 640 : 1];
   if constexpr (NT == 1) {
     if (k_u32x4 <= 640) {
@@ -3844,7 +3844,7 @@ __device__ __forceinline__ void d_zf12_gemv_mt_impl(
     }
   };
 
-  // Peeled loop: ZERO if(c+1<full_chunks) diamond CFG vmcnt(0) stall!
+  // Peeled loop: ZERO if(c+1<full_chunks) diamond CFG vmcnt(0) stall
 #pragma unroll 1
   for (int c = 0; c < full_chunks - 1; ++c) {
     int next_c = cur_c + 1;
@@ -3911,7 +3911,7 @@ DEF_ZF12_GEMV_MT(7)
 DEF_ZF12_GEMV_MT(8)
 #undef DEF_ZF12_GEMV_MT
 
-// Decompress ZipFusion-12 [N, K] -> raw BF16 [N, K] into reusable 5 MiB scratch for prefill WMMA (~0.02 ms!)
+// Decompress ZipFusion-12 [N, K] -> raw BF16 [N, K] into reusable 5 MiB scratch for prefill WMMA (~0.02 ms)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_decompress_bf16_zf12(
     uint16_t* __restrict__ out_bf16,
@@ -3950,7 +3950,7 @@ void k_decompress_bf16_zf12(
   }
 }
 
-// Build exact 6-bit certified head screen DIRECTLY from ZipFusion-12 head.weight (0 raw 1.26 GiB copy!)
+// Build exact 6-bit certified head screen DIRECTLY from ZipFusion-12 head.weight (0 raw 1.26 GiB copy)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_build_head_6bit_zf12(
     uint8_t* __restrict__ w_hi4,
@@ -3962,7 +3962,7 @@ void k_build_head_6bit_zf12(
     const uint32_t* __restrict__ esc_row_off,
     const uint32_t* __restrict__ esc_entries,
     int V, int D) {
-  __shared__ uint16_t s_row[8][512]; // 8 KiB LDS!
+  __shared__ uint16_t s_row[8][512]; // 8 KiB LDS
   const int lane = threadIdx.x & 31;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int row = blockIdx.x * 8 + wave;
@@ -4215,7 +4215,7 @@ __global__ void k_fp4_act_quant_inplace(uint16_t* __restrict__ x, int total_bloc
   }
 }
 
-// Wave 27B: Coalesced Wave32-per-Block-32 FP4 E8M0 Activation Quant (32x faster vs 1-thread strided loop!)
+// Coalesced Wave32-per-Block-32 FP4 E8M0 Activation Quant (32x faster vs 1-thread strided loop)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_fp4_act_quant_32_e8m0(uint16_t* __restrict__ x, int total_blocks) {
   int b = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -4272,17 +4272,17 @@ __global__ void k_compressor_pool2(
 // ---------------------------------------------------------------------------
 // 12. Indexer scoring + candidate blocks + top-K
 // ---------------------------------------------------------------------------
-// Single-Pass Shared-idx_k Multi-Token Indexer Sweep (ERNIE S11.1 / SO4 Q10.0)!
-// Reads k_cache[c] ONCE into registers across up to 3 tokens (24 KiB LDS -> 2 WGs/CU -> 3x less DRAM!)
+// Single-Pass Shared-idx_k Multi-Token Indexer Sweep (ERNIE S11.1 / SO4 Q10.0)
+// Reads k_cache[c] ONCE into registers across up to 3 tokens (24 KiB LDS -> 2 WGs/CU -> 3x less DRAM)
 extern "C" __global__ __launch_bounds__(256, 2)
 void k_indexer_scores(
     float* __restrict__ scores,
     const uint16_t* __restrict__ q_idx,   // [T, 32, 128]
-    const uint8_t* __restrict__ k_cache,  // [comp_len, 68 B] packed FP4 E2M1 + E8M0 (3.76x smaller!)
+    const uint8_t* __restrict__ k_cache,  // [comp_len, 68 B] packed FP4 E2M1 + E8M0 (3.76x smaller)
     const float* __restrict__ weights,    // [T, 32] (pre-scaled by softmax_scale * 32^-0.5)
     const uint8_t* __restrict__ cand_mask,
     int T, int comp_len, int start_pos, int compress_ratio) {
-  __shared__ uint32_t s_q[3][32][64]; // 24 KiB LDS: 3 tokens x 32 heads x 128 BF16 (2 WGs/CU!)
+  __shared__ uint32_t s_q[3][32][64]; // 24 KiB LDS: 3 tokens x 32 heads x 128 BF16 (2 WGs/CU)
   __shared__ float s_w[3][32];
   const int tid = threadIdx.x;
   const int t0 = blockIdx.y * 3;
@@ -4302,8 +4302,8 @@ void k_indexer_scores(
   const int c = blockIdx.x * 256 + tid;
   if (c >= comp_len) return;
 
-  // Check if ANY of the nt tokens needs key c before touching k_cache!
-  // Wave 36 + 50 (B3): negative compress_ratio disables cand_mask (0 OOB @ 1M!), cr_abs preserves cr=2 shift!
+  // Check if ANY of the nt tokens needs key c before touching k_cache
+  // Negative compress_ratio disables cand_mask (0 OOB @ 1M), cr_abs preserves cr=2 shift
   const bool use_cm = (compress_ratio > 0);
   const int cr_abs = use_cm ? compress_ratio : -compress_ratio;
   const int cr_sh = (cr_abs > 1) ? 1 : 0;
@@ -4322,7 +4322,7 @@ void k_indexer_scores(
   }
   if (active_mask == 0u) return;
 
-  // Wave 51: Load 68 B packed FP4 K[c] ONCE into registers (3.76x less DRAM!) and unpack to 64 BF16x2 pairs!
+  // Load 68 B packed FP4 K[c] ONCE into registers (3.76x less DRAM) and unpack to 64 BF16x2 pairs
   const uint8_t* kp = k_cache + (size_t)c * 68;
   const uint32_t* np = reinterpret_cast<const uint32_t*>(kp);
   const uint32_t sc_word = np[16];
@@ -4361,8 +4361,8 @@ void k_indexer_scores(
   }
 }
 
-// Wave 24B + 51 + 52 (W4-L5 §1.3): Parameterized nt_step=32 (prefill, 8x less K DRAM!) / nt_step=8 (decode) over 68 B FP4 K-Cache!
-// Grid: ((comp_len+63)/64, (T+nt_step-1)/nt_step, 1), Block: (256, 1, 1) -> 26.75 KiB LDS, ~48 VGPRs (16 W/SIMD!)
+// Parameterized nt_step=32 (prefill, 8x less K DRAM) / nt_step=8 (decode) over 68 B FP4 K-Cache
+// Grid: ((comp_len+63)/64, (T+nt_step-1)/nt_step, 1), Block: (256, 1, 1) -> 26.75 KiB LDS, ~48 VGPRs (16 W/SIMD)
 extern "C" __global__ __launch_bounds__(256, 2)
 void k_indexer_scores_wmma(
     float* __restrict__ scores,
@@ -4371,10 +4371,10 @@ void k_indexer_scores_wmma(
     const float* __restrict__ weights,    // [T, 32]
     const uint8_t* __restrict__ cand_mask,
     int T, int comp_len, int start_pos, int compress_ratio, int nt_step) {
-  __shared__ __align__(16) uint16_t sK[64][136]; // 17,408 B (0-bank-conflict!)
+  __shared__ __align__(16) uint16_t sK[64][136]; // 17,408 B (0-bank-conflict)
   __shared__ __align__(16) uint16_t sQ[32][136]; //  8,704 B
   __shared__ float sW[32];                       //    128 B
-  __shared__ float sRed[2][64];                  //    512 B -> 26,752 B total (2 WGs/CU!)
+  __shared__ float sRed[2][64];                  //    512 B -> 26,752 B total (2 WGs/CU)
 
   const int tid = threadIdx.x;
   const int c0 = blockIdx.x * 64;
@@ -4385,10 +4385,10 @@ void k_indexer_scores_wmma(
   const bool preserve_unmasked = (compress_ratio > 8);
   const int cr_dec = preserve_unmasked ? (compress_ratio - 16) : compress_ratio;
   const bool use_cm = (cr_dec > 0);
-  const int cr_sh = (use_cm ? cr_dec : -cr_dec) - 1; // 0 for cr=1, 1 for cr=2 (zero div!)
+  const int cr_sh = (use_cm ? cr_dec : -cr_dec) - 1; // 0 for cr=1, 1 for cr=2 (zero div)
   const int cb_stride = (comp_len + 63) >> 6;
-  const int tile_byte = c0 >> 6; // 64 slots = 8 blocks of 8 = EXACTLY 1 byte of cand_bits!
-  // Causal upper-triangle early exit (Wave 32C: skip -1e30f writes when !use_cm -> -21 GiB DRAM on 16K!)
+  const int tile_byte = c0 >> 6; // 64 slots = 8 blocks of 8 = EXACTLY 1 byte of cand_bits
+  // Causal upper-triangle early exit (skip -1e30f writes when !use_cm -> -21 GiB DRAM on 16K)
   const int max_clen = (start_pos + t0 + nt) >> cr_sh;
   if (c0 >= max_clen) {
     if (use_cm && !preserve_unmasked && tid < 64 && (c0 + tid) < comp_len) {
@@ -4399,7 +4399,7 @@ void k_indexer_scores_wmma(
     return;
   }
 
-  // Wave 36 + 52: Block-8/Block-64 1-byte tile early-skip (skips 72%-98.4% of WMMA tiles at 16K-1M!)
+  // Block-8/Block-64 1-byte tile early-skip (skips 72%-98.4% of WMMA tiles at 16K-1M)
   if (use_cm && cand_mask) {
     uint8_t tile_any = 0u;
     for (int ti = 0; ti < nt; ++ti) {
@@ -4415,9 +4415,9 @@ void k_indexer_scores_wmma(
     }
   }
 
-  // Wave 51: 3.76x smaller 68 B/slot FP4 K-cache load -> unpack directly into sK[64][128] (1 thread = 1 block of 32!)
-  const int kr_fp4 = tid >> 2; // 0..63 (exact 64 rows!)
-  const int kb_fp4 = tid & 3;  // 0..3  (exact 4 blocks of 32 dims!)
+  // 3.76x smaller 68 B/slot FP4 K-cache load -> unpack directly into sK[64][128] (1 thread = 1 block of 32)
+  const int kr_fp4 = tid >> 2; // 0..63 (exact 64 rows)
+  const int kb_fp4 = tid & 3;  // 0..3  (exact 4 blocks of 32 dims)
   const int gc_fp4 = c0 + kr_fp4;
   const u32x4 z{0, 0, 0, 0};
   if (gc_fp4 < comp_len) {
@@ -4507,15 +4507,15 @@ void k_indexer_scores_wmma(
 }
 
 // ---------------------------------------------------------------------------
-// Wave 52 (W6-L6): Exact-BMW-CSA2 Block-64 Exact Interval-Arithmetic Pruning!
-// 100.0000% mathematically sound upper bound (0.0000% approx error, 0 false negatives!)
+// Exact-BMW-CSA2 Block-64 Exact Interval-Arithmetic Pruning
+// 100.0000% mathematically sound upper bound (0.0000% approx error, 0 false negatives)
 // ---------------------------------------------------------------------------
 
-// 1. Build/update exact BF16 [min_128, max_128] summaries over 64-slot blocks of 68 B FP4 b_idx_k_!
-// Grid: (n_touched_blks, 1, 1), Block: (128, 1, 1) -> 1 thread per dim d=0..127 (0 spills, priv=0!)
+// 1. Build/update exact BF16 [min_128, max_128] summaries over 64-slot blocks of 68 B FP4 b_idx_k_
+// Grid: (n_touched_blks, 1, 1), Block: (128, 1, 1) -> 1 thread per dim d=0..127 (0 spills, priv=0)
 extern "C" __global__ __launch_bounds__(128, 4)
 void k_build_idx_bmw(
-    uint16_t* __restrict__ dst_bmw,     // [n_blks, 2, 128] BF16 (512 B/block = 8 B/slot!)
+    uint16_t* __restrict__ dst_bmw,     // [n_blks, 2, 128] BF16 (512 B/block = 8 B/slot)
     const uint8_t* __restrict__ idx_k,  // [total_slots, 68 B] packed FP4 E2M1+E8M0
     int blk0, int total_slots) {
   const int blk = blk0 + blockIdx.x;
@@ -4543,8 +4543,8 @@ void k_build_idx_bmw(
   out[128 + d] = f32_to_bf16_rne(vmax);
 }
 
-// 2. Hardware BF16 WMMA Exact Upper-Bound Scoring over Block-64 [k_min, k_max] (nt_step=32 prefill -> 256x less DRAM!)
-// Grid: ((n_blks + 31) / 32, (T + nt_step - 1) / nt_step, 1), Block: (128, 1, 1) -> 4 waves = 2 H-waves x 2 B-waves!
+// 2. Hardware BF16 WMMA Exact Upper-Bound Scoring over Block-64 [k_min, k_max] (nt_step=32 prefill -> 256x less DRAM)
+// Grid: ((n_blks + 31) / 32, (T + nt_step - 1) / nt_step, 1), Block: (128, 1, 1) -> 4 waves = 2 H-waves x 2 B-waves
 extern "C" __global__ __launch_bounds__(128, 2)
 void k_indexer_bmw_ub_wmma(
     float* __restrict__ ub_out,          // [T, n_blks]
@@ -4556,7 +4556,7 @@ void k_indexer_bmw_ub_wmma(
   __shared__ __align__(16) uint16_t sMax[32][136]; // 8,704 B
   __shared__ __align__(16) uint16_t sQ[32][136];   // 8,704 B
   __shared__ float sW[32];                         //   128 B
-  __shared__ float sRed[2][32];                    //   256 B -> 26,496 B total (2 WGs/CU!)
+  __shared__ float sRed[2][32];                    //   256 B -> 26,496 B total (2 WGs/CU)
 
   const int tid = threadIdx.x; // 0..127
   const int b0 = blockIdx.x * 32;
@@ -4576,7 +4576,7 @@ void k_indexer_bmw_ub_wmma(
     return;
   }
 
-  // Load sMin[32][128] and sMax[32][128] ONCE across all nt <= 4 tokens (128 threads x 4 loads each)!
+  // Load sMin[32][128] and sMax[32][128] ONCE across all nt <= 4 tokens (128 threads x 4 loads each)
   const int r0 = tid >> 4; // 0..7
   const int c8 = tid & 15; // 0..15 (x8 BF16 = 128 cols)
   const u32x4 z{0, 0, 0, 0};
@@ -4673,9 +4673,9 @@ void k_indexer_bmw_ub_wmma(
       if (gb >= act_blks) {
         val = -1e30f;
       } else if (gb == act_blks - 1) {
-        val = 1e30f; // Always score newest partial block!
+        val = 1e30f; // Always score newest partial block
       } else {
-        val = (sRed[0][tid] + sRed[1][tid]) + 1e-3f; // Guaranteed exact UB (+FP32 rounding slack!)
+        val = (sRed[0][tid] + sRed[1][tid]) + 1e-3f; // Guaranteed exact UB (+FP32 rounding slack)
       }
       ub_out[(size_t)t * n_blks + gb] = val;
     }
@@ -4683,8 +4683,8 @@ void k_indexer_bmw_ub_wmma(
   }
 }
 
-// 3. Stage A Seed Selector: marks top-n_seed_top highest-UB blocks + n_seed_rec newest blocks as 0xff in seed_mask!
-// Grid: (T, 1, 1), Block: (256, 1, 1) -> 8 KiB LDS (3 WGs/CU!), < 2 us!
+// 3. Stage A Seed Selector: marks top-n_seed_top highest-UB blocks + n_seed_rec newest blocks as 0xff in seed_mask
+// Grid: (T, 1, 1), Block: (256, 1, 1) -> 8 KiB LDS (3 WGs/CU), < 2 us
 extern "C" __global__ __launch_bounds__(256, 3)
 void k_bmw_make_seed_mask(
     uint8_t* __restrict__ seed_mask,
@@ -4762,8 +4762,8 @@ void k_bmw_make_seed_mask(
 }
 
 // 4. Stage B Exact Prune Mask: finds guaranteed lower-bound tau_lo <= exact K-th score over scored seed slots,
-//    then marks surv_mask[b] = (seed_mask[b] == 0 && ub[b] >= tau_lo) ? 0xff : 0x00! (0.0000% false negatives!)
-// Grid: (T, 1, 1), Block: (256, 1, 1) -> 8 KiB LDS, < 5 us!
+//    then marks surv_mask[b] = (seed_mask[b] == 0 && ub[b] >= tau_lo) ? 0xff : 0x00 (0.0000% false negatives)
+// Grid: (T, 1, 1), Block: (256, 1, 1) -> 8 KiB LDS, < 5 us
 extern "C" __global__ __launch_bounds__(256, 3)
 void k_bmw_make_surv_mask(
     uint8_t* __restrict__ surv_mask,
@@ -4840,7 +4840,7 @@ void k_bmw_make_surv_mask(
   __syncthreads();
 
   if (s_tot_scored < static_cast<uint32_t>(target_k)) {
-    // Not enough seed items scored -> safely mark all unscored active blocks as surviving!
+    // Not enough seed items scored -> safely mark all unscored active blocks as surviving
     for (int b = tid; b < cb_stride; b += 256) {
       sv[b] = (b < act_blks && sm[b] == 0u) ? 0xffu : 0x00u;
     }
@@ -4875,15 +4875,15 @@ void k_bmw_make_surv_mask(
     s_tb = chosen;
   }
   __syncthreads();
-  // Exact conservative lower bound: minimum float representable inside 11-bit bucket s_tb!
+  // Exact conservative lower bound: minimum float representable inside 11-bit bucket s_tb
   const float tau_lo = k2f(s_tb << 21);
   for (int b = tid; b < cb_stride; b += 256) {
     sv[b] = (b < act_blks && sm[b] == 0u && ut[b] >= tau_lo) ? 0xffu : 0x00u;
   }
 }
 
-// Wave 48 (DeepSelect): 2-Pass Coalesced 11-Bit Top-K + Deterministic Wave32 Ballot Ascending Scatter!
-// - Cuts DRAM scans 6x -> 2x (3x less traffic!), 8-wave parallel hist scan, ZERO atomicAdd output non-determinism!
+// DeepSelect: 2-Pass Coalesced 11-Bit Top-K + Deterministic Wave32 Ballot Ascending Scatter
+// - Cuts DRAM scans 6x -> 2x (3x less traffic), 8-wave parallel hist scan, ZERO atomicAdd output non-determinism
 // - 24.5 KiB LDS -> 2 WGs/CU (16 waves/CU), priv=0, spills=0, v_div=0, 100% bit-exact for ANY eff_len up to 1M+!
 __device__ __forceinline__ void d_indexer_topk_2pass_impl(
     int32_t* __restrict__ ot, const float* __restrict__ st, int eff_len, int K) {
@@ -4910,7 +4910,7 @@ __device__ __forceinline__ void d_indexer_topk_2pass_impl(
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
   };
 
-  // Pass 1: 11-bit top-of-key histogram (2048 bins = sign + 8b exp + top 2b mantissa!)
+  // Pass 1: 11-bit top-of-key histogram (2048 bins = sign + 8b exp + top 2b mantissa)
   for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
   __syncthreads();
   for (int c = tid; c < eff_len; c += 256) {
@@ -4959,7 +4959,7 @@ __device__ __forceinline__ void d_indexer_topk_2pass_impl(
   __syncthreads();
 
   // Pass 2: Single coalesced pass -> deterministic ascending Wave32 ballot scatter for > thresh_hi11
-  //         + deterministic ascending LDS collect for == thresh_hi11 (1 barrier per 256 elems!)
+  //         + deterministic ascending LDS collect for == thresh_hi11 (1 barrier per 256 elems)
   const uint32_t thresh_hi11 = s_thresh_hi11;
   const uint32_t lane_mask = (1u << lane) - 1u;
   uint32_t gt_total = 0u;
@@ -5016,13 +5016,13 @@ __device__ __forceinline__ void d_indexer_topk_2pass_impl(
 
   if (rem_k > 0u && tie_total > 0u) {
     if (tie_total <= rem_k) {
-      // Every tie element fits (and K <= 512 <= 2048 so all ties are in s_tie_idx!)
+      // Every tie element fits (and K <= 512 <= 2048 so all ties are in s_tie_idx)
       for (uint32_t i = static_cast<uint32_t>(tid); i < tie_total; i += 256u) {
         ot[out_cnt + i] = s_tie_idx[i];
       }
       out_cnt += tie_total;
     } else if (tie_total <= 2048u) {
-      // Fast Path (99.9%+ of tokens): 3x 7-bit radix passes PURELY in LDS (ZERO extra DRAM!)
+      // Fast Path (99.9%+ of tokens): 3x 7-bit radix passes PURELY in LDS (ZERO extra DRAM)
       uint32_t prefix = thresh_hi11 << 21;
       uint32_t mask = 0xffe00000u;
       uint32_t rem = rem_k;
@@ -5171,16 +5171,16 @@ void k_indexer_topk(int32_t* __restrict__ out_idxs, const float* __restrict__ sc
   d_indexer_topk_2pass_impl(out_idxs + (size_t)t * K, scores + (size_t)t * comp_len, comp_len, K);
 }
 
-// Wave 51 (W6-L6 B9): 2-Pass Coalesced 11-Bit DeepSelect Candidate Block Selector (6x -> 2x DRAM, 100% Deterministic!)
-// - Replaces 6-pass 8-bit radix + non-deterministic atomicAdd(&s_tie_used) with 2-pass 11-bit + deterministic lowest-index tie-break!
-// - 24.06 KiB LDS -> 2 WGs/CU (16 waves/CU), works up to 1M+ (131,072+ blocks) with 0 scratch, priv=0, spills=0, v_div=0!
+// 2-Pass Coalesced 11-Bit DeepSelect Candidate Block Selector (6x -> 2x DRAM, 100% Deterministic)
+// - Replaces 6-pass 8-bit radix + non-deterministic atomicAdd(&s_tie_used) with 2-pass 11-bit + deterministic lowest-index tie-break
+// - 24.06 KiB LDS -> 2 WGs/CU (16 waves/CU), works up to 1M+ (131,072+ blocks) with 0 scratch, priv=0, spills=0, v_div=0
 __global__ __launch_bounds__(256, 2)
 void k_select_candidate_blocks(
     uint8_t* __restrict__ cand_bits, const float* __restrict__ scores,
     int comp_len, int start_pos, int compress_ratio, int topk_blocks, int block_size) {
   __shared__ uint32_t s_hist[2048];   //  8 KiB
   __shared__ uint32_t s_tie_b[2048];  //  8 KiB
-  __shared__ uint32_t s_tie_k[2048];  //  8 KiB -> 24 KiB total (2 WGs/CU!)
+  __shared__ uint32_t s_tie_k[2048];  //  8 KiB -> 24 KiB total (2 WGs/CU)
   __shared__ uint32_t s_wsum[8];
   __shared__ uint32_t s_tb;
   __shared__ uint32_t s_rem_tb;
@@ -5198,7 +5198,7 @@ void k_select_candidate_blocks(
   const int clen = min(comp_len, (start_pos + t + 1) >> cr_sh);
   const int bs_sh = 31 - __clz(max(1, block_size)); // 3 for block_size=8
   const int nblocks = (clen + block_size - 1) >> bs_sh;
-  const int cb_stride = (comp_len + 63) >> 6; // 1 byte = 8 blocks = 64 slots -> 16 KiB/tok @ 1M!
+  const int cb_stride = (comp_len + 63) >> 6; // 1 byte = 8 blocks = 64 slots -> 16 KiB/tok @ 1M
   uint8_t* mt = cand_bits + (size_t)t * cb_stride;
 
   if (nblocks <= topk_blocks) {
@@ -5230,7 +5230,7 @@ void k_select_candidate_blocks(
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
   };
 
-  // Pass 1 (1st DRAM scan): 11-bit top-bucket histogram over all nblocks!
+  // Pass 1 (1st DRAM scan): 11-bit top-bucket histogram over all nblocks
   for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
   if (tid == 0) { s_tie_cnt = 0u; s_tb_min = 0xffffffffu; s_tb_max = 0u; }
   __syncthreads();
@@ -5241,7 +5241,7 @@ void k_select_candidate_blocks(
   }
   __syncthreads();
 
-  // 8-wave parallel descending scan over 2048 bins -> finds exact 11-bit threshold bucket s_tb & s_rem_tb!
+  // 8-wave parallel descending scan over 2048 bins -> finds exact 11-bit threshold bucket s_tb & s_rem_tb
   const uint32_t target_k = static_cast<uint32_t>(max(0, topk_blocks - 1));
   {
     const int base_bin = (7 - wave) * 256;
@@ -5278,8 +5278,8 @@ void k_select_candidate_blocks(
   const uint32_t tb = s_tb;
   const uint32_t rem_tb = s_rem_tb;
 
-  // Pass 2 (2nd and FINAL DRAM scan for 99.9% of tokens!):
-  // Writes mt[bi] for all last_blk + (key>>21 > tb) AND collects exact (b, key) for (key>>21 == tb) in LDS!
+  // Pass 2 (2nd and FINAL DRAM scan for 99.9% of tokens):
+  // Writes mt[bi] for all last_blk + (key>>21 > tb) AND collects exact (b, key) for (key>>21 == tb) in LDS
   for (int bi = tid; bi < cb_stride; bi += 256) {
     const int b0 = bi << 3;
     uint8_t m = 0u;
@@ -5315,7 +5315,7 @@ void k_select_candidate_blocks(
   const uint32_t tie_cnt = s_tie_cnt;
   if (tie_cnt == 0u) return;
 
-  // Fast Path (99%+ tokens, ZERO extra DRAM!): tie_cnt <= 2048 -> resolve exact 32-bit thresh + deterministic lowest-b cutoff in LDS!
+  // Fast Path (99%+ tokens, ZERO extra DRAM): tie_cnt <= 2048 -> resolve exact 32-bit thresh + deterministic lowest-b cutoff in LDS
   if (tie_cnt <= 2048u) {
     uint32_t prefix = tb << 21;
     uint32_t mask = 0xffe00000u;
@@ -5349,7 +5349,7 @@ void k_select_candidate_blocks(
     }
     const uint32_t thresh = prefix;
 
-    // Count strictly-greater entries in LDS and resolve exact deterministic lowest-b cutoff for key == thresh!
+    // Count strictly-greater entries in LDS and resolve exact deterministic lowest-b cutoff for key == thresh
     uint32_t l_gt = 0u;
     for (uint32_t i = static_cast<uint32_t>(tid); i < tie_cnt; i += 256u) {
       if (s_tie_k[i] > thresh) l_gt++;
@@ -5369,10 +5369,10 @@ void k_select_candidate_blocks(
     __syncthreads();
     const uint32_t tie_budget = s_rem_tb;
 
-    // Find exact tie_budget-th smallest block index b among s_tie_k[i] == thresh via 2-pass LDS ascending radix on b!
+    // Find exact tie_budget-th smallest block index b among s_tie_k[i] == thresh via 2-pass LDS ascending radix on b
     uint32_t b_cut = 0xffffffffu;
     if (tie_budget > 0u) {
-      // Pass A: top 11 bits of b (b >> 6, supports up to 131,072 blocks = 1M context!)
+      // Pass A: top 11 bits of b (b >> 6, supports up to 131,072 blocks = 1M context)
       for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
       __syncthreads();
       for (uint32_t i = static_cast<uint32_t>(tid); i < tie_cnt; i += 256u) {
@@ -5414,7 +5414,7 @@ void k_select_candidate_blocks(
       b_cut = s_bcut;
     }
 
-    // 8-way lane-disjoint byte OR into mt[] (zero data races, zero unaligned atomicOr, <0.3 us!)
+    // 8-way lane-disjoint byte OR into mt[] (zero data races, zero unaligned atomicOr, <0.3 us)
     if (tid < 8) {
       for (uint32_t i = 0u; i < tie_cnt; ++i) {
         const uint32_t k = s_tie_k[i];
@@ -5430,7 +5430,7 @@ void k_select_candidate_blocks(
     return;
   }
 
-  // Overflow Path (tie_cnt > 2048, e.g. large 0.0f ReLU tie bucket at 1M): 100% Exact & Deterministic!
+  // Overflow Path (tie_cnt > 2048, e.g. large 0.0f ReLU tie bucket at 1M): 100% Exact & Deterministic
   uint32_t thresh = s_tb_min;
   if (s_tb_min != s_tb_max) {
     uint32_t prefix = tb << 21;
@@ -5466,7 +5466,7 @@ void k_select_candidate_blocks(
     thresh = prefix;
   }
 
-  // Count strictly-greater blocks inside bucket tb (only if s_tb_min != s_tb_max; else 0!)
+  // Count strictly-greater blocks inside bucket tb (only if s_tb_min != s_tb_max; else 0)
   uint32_t tie_budget = rem_tb;
   if (s_tb_min != s_tb_max) {
     uint32_t l_gt = 0u;
@@ -5503,7 +5503,7 @@ void k_select_candidate_blocks(
     tie_budget = s_rem_tb;
   }
 
-  // Deterministic lowest-index Wave32 ballot emit for exact tie_budget blocks with key == thresh (stops early!)
+  // Deterministic lowest-index Wave32 ballot emit for exact tie_budget blocks with key == thresh (stops early)
   uint32_t taken = 0u;
   for (int base = 0; base < nblocks && taken < tie_budget; base += 256) {
     const int b = base + tid;
@@ -5716,7 +5716,7 @@ void k_dspark_attn(
   for (int p_idx = w_begin; p_idx <= start_pos; ++p_idx) {
     attend_slot(win_ring + (size_t)(p_idx % win_size) * D);
   }
-  // Plus draft block slots 0..block_size-1 (bidirectional within DSpark block, matching get_dspark_topk_idxs!)
+  // Plus draft block slots 0..block_size-1 (bidirectional within DSpark block, matching get_dspark_topk_idxs)
   for (int j = 0; j < block_size; ++j) {
     attend_slot(draft_kv + (size_t)j * D);
   }
@@ -5757,12 +5757,12 @@ __global__ void k_dspark_conf(float* __restrict__ out_conf, const uint16_t* __re
 }
 
 // ---------------------------------------------------------------------------
-// 15. Zero-Copy GPU <-> XDNA 2 NPU K128_VSW Pack & Unpack (direct NPU UMA!)
+// 15. Zero-Copy GPU <-> XDNA 2 NPU K128_VSW Pack & Unpack (direct NPU UMA)
 // ---------------------------------------------------------------------------
 // 100% coalesced 16x128 (2 KiB) tile X-packer for XDNA 2 K128_VSW:
 // Grid: (32, 1, 1) — each WG packs 16 consecutive rows [m0..m0+15] across all K.
 // Reads BF16 via coalesced uint4 (8 BF16s), transposes through 2 KiB LDS, writes 100%
-// contiguous 2 KiB bursts (uint2 = 8 int8s per thread, 256*8 = 2048 B) into dst_x!
+// contiguous 2 KiB bursts (uint2 = 8 int8s per thread, 256*8 = 2048 B) into dst_x
 __global__ __launch_bounds__(256, 4)
 void k_npu_pack_x_k128(
     int8_t* __restrict__ dst_x,
@@ -5770,7 +5770,7 @@ void k_npu_pack_x_k128(
     const uint16_t* __restrict__ x_bf16,
     int M_actual, int N_pad, int K, int use_ret_x) {
   __shared__ float s_inv[16];
-  __shared__ uint64_t s_tile[16 * 17];  // +1 padding -> ZERO LDS bank conflicts!
+  __shared__ uint64_t s_tile[16 * 17];  // +1 padding -> ZERO LDS bank conflicts
 
   const int m0 = blockIdx.x * 16;  // 0, 16, ..., 496
   const int tid = threadIdx.x;     // 0..255
@@ -5812,7 +5812,7 @@ void k_npu_pack_x_k128(
   const size_t pass_bytes = (size_t)k_tiles * 16384ULL;
   const size_t row_grp_base = (size_t)r_idx * (size_t)reps * pass_bytes;
 
-  // Pass 2: tile over K in 128-element chunks (16 rows x 128 cols = 2048 B contiguous!)
+  // Pass 2: tile over K in 128-element chunks (16 rows x 128 cols = 2048 B contiguous)
   for (int kt = 0; kt < k_tiles; ++kt) {
     uint64_t pack8 = 0;
     if (xr) {
@@ -5838,7 +5838,7 @@ void k_npu_pack_x_k128(
       }
       pack8 = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
     }
-    // Transpose (r, k16=lane16) -> [k16 * 17 + r] in LDS so tid=0..255 writes 2 KiB contiguously!
+    // Transpose (r, k16=lane16) -> [k16 * 17 + r] in LDS so tid=0..255 writes 2 KiB contiguously
     s_tile[lane16 * 17 + r] = pack8;
     __syncthreads();
     const uint64_t out_q = s_tile[(tid >> 4) * 17 + (tid & 15)];
@@ -5854,7 +5854,7 @@ void k_npu_pack_x_k128(
 // Grid: ((N_actual + 63)/64, (M_actual + 15)/16, 1), Block: 256.
 // Reads 2 KiB contiguous tile from y_i16 via coalesced uint2 (4 int16s/thread),
 // dequantizes with x_sc[m]*sh_mult*w_sc[j], transposes via 2/4 KiB LDS,
-// writes 100% contiguous 128-byte (64 BF16) bursts per row to out!
+// writes 100% contiguous 128-byte (64 BF16) bursts per row to out
 template <bool OUT_BF16, bool ACCUM_F32>
 __global__ __launch_bounds__(256, 4)
 void k_npu_unpack_y_k128(
@@ -5902,7 +5902,7 @@ void k_npu_unpack_y_k128(
                            (size_t)np_i * 32768ULL + (size_t)rip * 16384ULL +
                            (size_t)h_i * 8192ULL + (size_t)mb2 * 1024ULL;
 
-  // 100% coalesced 8-byte (4 int16_t) NT load: bypass GPU L1/L2 (HTR-Loom-Serve 649b234 S2.2a-fix!)
+  // 100% coalesced 8-byte (4 int16_t) NT load: bypass GPU L1/L2 (HTR-Loom-Serve 649b234 S2.2a-fix)
   uint64_t raw64 = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(y_i16 + tile_base) + tid);
   int16_t v0 = static_cast<int16_t>(raw64 & 0xffffu);
   int16_t v1 = static_cast<int16_t>((raw64 >> 16) & 0xffffu);
@@ -5932,7 +5932,7 @@ void k_npu_unpack_y_k128(
     s_out.bf16[lr * 17 + lc4] = static_cast<uint64_t>(b01) | (static_cast<uint64_t>(b23) << 32);
     __syncthreads();
     const int wr = tid >> 4;        // 0..15
-    const int wc4 = tid & 15;       // 0..15 (16 lanes = 128 B contiguous row!)
+    const int wc4 = tid & 15;       // 0..15 (16 lanes = 128 B contiguous row)
     const int gm = m0 + wr;
     const int gj = j0 + wc4 * 4;
     if (gm < M_actual && gj + 3 < N_actual) {
@@ -5971,7 +5971,7 @@ void k_npu_unpack_y_k128(
   }
 }
 
-// Fast <5 us GPU packer for 32-core AIE2P i8_dec8_*x5120 multi-layer decode router!
+// Fast <5 us GPU packer for 32-core AIE2P i8_dec8_*x5120 multi-layer decode router
 // Grid: (8, 1, 1), Block: 256 (1 WG per token row m=0..7)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_npu_pack_x_dec8(
@@ -6030,8 +6030,8 @@ void k_npu_pack_x_dec8(
 // 16. Zero-Sync GPU DSpark-5 Markov + Top2 + Confidence Chain & Prefill Split
 // ---------------------------------------------------------------------------
 // Fuses markov_embed[prev_tok] @ markov_head.T + in-place add into mtp_logits[step],
-// reading prev_tok = (step == 0) ? init_tok : out_toks[step - 1] directly on GPU!
-// Grid: ((V + 7) / 8, 1, 1), Block: (256, 1, 1) -> 8 waves/WG, 512 B LDS for R=256!
+// reading prev_tok = (step == 0) ? init_tok : out_toks[step - 1] directly on GPU
+// Grid: ((V + 7) / 8, 1, 1), Block: (256, 1, 1) -> 8 waves/WG, 512 B LDS for R=256
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_markov_add_step(
     float* __restrict__ mtp_logits,
@@ -6053,7 +6053,7 @@ void k_dspark_markov_add_step(
   if (row >= V) return;
 
   const u32x4* wp = reinterpret_cast<const u32x4*>(markov_head + (size_t)row * R);
-  const int nvec = R >> 3; // 32 for R=256 -> exactly 1 u32x4 per lane!
+  const int nvec = R >> 3; // 32 for R=256 -> exactly 1 u32x4 per lane
   float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll 1
   for (int j = lane; j < nvec; j += 32) {
@@ -6070,7 +6070,7 @@ void k_dspark_markov_add_step(
 }
 
 // Computes top-2 (token, margin) over mtp_logits[step] AND confidence score in ONE launch,
-// writing directly to out_toks[step], out_margins[step], out_confs[step] (0 CPU syncs!).
+// writing directly to out_toks[step], out_margins[step], out_confs[step] (0 CPU syncs).
 // Grid: (1, 1, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_pick_conf_step(
@@ -6147,7 +6147,7 @@ void k_dspark_pick_conf_step(
   }
 }
 
-// Coalesced split [M, 2*INTER] FP32 -> g_dst[M, INTER] + u_dst[M, INTER] (for NPU sh_w1+w3 prefill!)
+// Coalesced split [M, 2*INTER] FP32 -> g_dst[M, INTER] + u_dst[M, INTER] (for NPU sh_w1+w3 prefill)
 extern "C" __global__ void k_split_gu_f32(
     float* __restrict__ g_dst,
     float* __restrict__ u_dst,
@@ -6161,7 +6161,7 @@ extern "C" __global__ void k_split_gu_f32(
   u_dst[(size_t)r * INTER + i] = sr[INTER + i];
 }
 
-// Un-normed mHC pre-mix: out[t, d] = sum_{c=0..3} pre_mix[t, c] * h[t, c, d] (for official DSparkConfidenceHead!)
+// Un-normed mHC pre-mix: out[t, d] = sum_{c=0..3} pre_mix[t, c] * h[t, c, d] (for official DSparkConfidenceHead)
 extern "C" __global__ void k_mhc_pre_only(
     uint16_t* __restrict__ out_bf16,
     const uint16_t* __restrict__ h_bf16,
@@ -6180,8 +6180,8 @@ extern "C" __global__ void k_mhc_pre_only(
 }
 
 // ---------------------------------------------------------------------------
-// 17. ERNIE P29 Q4-Quantized DSpark Markov Head (66 MiB -> 18.6 MiB full / 9.4 MiB @ 65K shortlist!)
-//     Block-32 symmetric INT4 (q in [-7..+7], stored u4 = q + 8 in [1..15]): 42 us/step!
+// 17. ERNIE P29 Q4-Quantized DSpark Markov Head (66 MiB -> 18.6 MiB full / 9.4 MiB @ 65K shortlist)
+//     Block-32 symmetric INT4 (q in [-7..+7], stored u4 = q + 8 in [1..15]): 42 us/step
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_build_markov_q4(
@@ -6219,8 +6219,8 @@ void k_build_markov_q4(
   }
 }
 
-// 100% coalesced 512B NT burst (4 rows/wave = 32 rows/WG, 8 lanes/row, 3-op DPP reduce -> 42 us!)
-// Wave 16D: Also emits per-WG top-2 (v1, v2, i1) into part_top2 so pick_conf scans 32x fewer floats!
+// 100% coalesced 512B NT burst (4 rows/wave = 32 rows/WG, 8 lanes/row, 3-op DPP reduce -> 42 us)
+// Also emits per-WG top-2 (v1, v2, i1) into part_top2 so pick_conf scans 32x fewer floats
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_markov_q4_add_step(
     float* __restrict__ mtp_logits,
@@ -6233,7 +6233,7 @@ void k_dspark_markov_q4_add_step(
     int step, int init_tok, int V, int R) {
   __shared__ uint32_t s_emb[128]; // 256 BF16 = 512 B LDS
   __shared__ float s_xsum[8];     // 136.0f * sum(x_blk) per 32-elem block
-  __shared__ float s_row_l[32];   // 32 rows/WG final logits for fused block top-2!
+  __shared__ float s_row_l[32];   // 32 rows/WG final logits for fused block top-2
   const int tid = threadIdx.x;
   const int prev_tok = (step == 0) ? ((init_tok < 0) ? out_toks[5] : init_tok) : out_toks[step - 1];
   const uint32_t* ep = reinterpret_cast<const uint32_t*>(markov_embed + (size_t)prev_tok * R);
@@ -6256,7 +6256,7 @@ void k_dspark_markov_q4_add_step(
   const int blk = tid & 7;
   if (row < V) {
     const u32x4* wp4 = reinterpret_cast<const u32x4*>(w_q4 + (size_t)row * (R >> 1));
-    // Wave 32C: Cached load pins 9.44 MB Q4 Markov table 3.4x inside 32 MiB MALL across all DSpark steps!
+    // Cached load pins 9.44 MB Q4 Markov table 3.4x inside 32 MiB MALL across all DSpark steps
     u32x4 qw = wp4[blk];
     float sf = bf16_to_f32(w_sc[(size_t)row * 8 + blk]);
     const uint32_t* xp = s_emb + blk * 16;
@@ -6276,7 +6276,7 @@ void k_dspark_markov_q4_add_step(
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     if (blk == 0) {
-      // Wave 26B + 54A (DICE arXiv:2611.27891): Coupled Philox-4x32 Gumbel-Max at T>0 (TVD=0, 0 B extra RAM!)
+      // DICE arXiv:2611.27891: Coupled Philox-4x32 Gumbel-Max at T>0 (TVD=0, 0 B extra RAM)
       float sc = mtp_logits[(size_t)step * V + row] + bval;
       const float inv_T = __uint_as_float(dice_cfg[3]);
       if (inv_T > 0.0f) {
@@ -6315,8 +6315,8 @@ void k_dspark_markov_q4_add_step(
   }
 }
 
-// Wave 49 (FrSpec-32K/16K + 512 dyn): Q4 Markov step with zero-copy dynamic prompt tail!
-// Emits TRUE vocab ID src_row directly into part_top2 so k_dspark_pick_conf_fast needs ZERO changes!
+// FrSpec-32K/16K + 512 dyn: Q4 Markov step with zero-copy dynamic prompt tail
+// Emits TRUE vocab ID src_row directly into part_top2 so k_dspark_pick_conf_fast needs ZERO changes
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_markov_q4_frspec_step(
     float* __restrict__ mtp_logits,
@@ -6373,7 +6373,7 @@ void k_dspark_markov_q4_frspec_step(
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     if (blk == 0) {
-      // Wave 54A (DICE arXiv:2611.27891): Coupled Philox-4x32 Gumbel-Max on TRUE vocab ID src_row!
+      // DICE arXiv:2611.27891: Coupled Philox-4x32 Gumbel-Max on TRUE vocab ID src_row
       float sc = mtp_logits[(size_t)step * V_eff + row] + bval;
       const float inv_T = __uint_as_float(dice_cfg[3]);
       if (inv_T > 0.0f) {
@@ -6414,7 +6414,7 @@ void k_dspark_markov_q4_frspec_step(
   }
 }
 
-// Wave 16D: 32x-faster DSpark pick + confidence finisher (reduces V/32 pre-reduced blocks instead of V floats!)
+// 32x-faster DSpark pick + confidence finisher (reduces V/32 pre-reduced blocks instead of V floats)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_pick_conf_fast(
     int32_t* __restrict__ out_toks,
@@ -6490,8 +6490,8 @@ void k_dspark_pick_conf_fast(
 }
 
 // ---------------------------------------------------------------------------
-// 18. ERNIE Spec v28.0 Multi-Token Cyclic-Stagger NT BF16 GEMV (T=1..8 in ONE W pass!)
-//     Cuts 40-layer router + compressor + indexer-proj DRAM traffic T-fold with 8-phase stagger!
+// 18. ERNIE Spec v28.0 Multi-Token Cyclic-Stagger NT BF16 GEMV (T=1..8 in ONE W pass)
+//     Cuts 40-layer router + compressor + indexer-proj DRAM traffic T-fold with 8-phase stagger
 // ---------------------------------------------------------------------------
 template <int NT, bool OUT_BF16>
 __device__ __forceinline__ void d_bf16_gemv_mt_impl(
@@ -6508,7 +6508,7 @@ __device__ __forceinline__ void d_bf16_gemv_mt_impl(
   const u32x4* wp = reinterpret_cast<const u32x4*>(w_bf16 + (size_t)row * K);
   const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
   const int nvec = K >> 3;         // 8 bf16 per u32x4
-  const int full_chunks = nvec >> 5; // 32 lanes * 16 B = 512 B contiguous NT burst!
+  const int full_chunks = nvec >> 5; // 32 lanes * 16 B = 512 B contiguous NT burst
 
   float a0[NT], a1[NT];
 #pragma unroll
@@ -6592,8 +6592,8 @@ DEF_BF16_GEMV_MT(8)
 #undef DEF_BF16_GEMV_MT
 
 // ---------------------------------------------------------------------------
-// 19. Wave-3 Fused FP8 ActQuant Epilogues + ERNIE v24 Zero-Reread NT mHC!
-//     Eliminates ~300 GPU kernel launches + DRAM round-trips per decode pass!
+// 19. Wave-3 Fused FP8 ActQuant Epilogues + ERNIE v24 Zero-Reread NT mHC
+//     Eliminates ~300 GPU kernel launches + DRAM round-trips per decode pass
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float round_e4m3_f32_ops(float x) {
   float a = fminf(fabsf(x), 448.0f);
@@ -6619,7 +6619,7 @@ __device__ __forceinline__ uint16_t wave32_act_quant_fp8(uint16_t bf16_in) {
   return f32_to_bf16_rne(round_e4m3_f32_ops(v * inv_s) * s);
 }
 
-// Fused mHC pre + RMSNorm + Block-32 FP8 ActQuant (Wave 16C: vectorized uint64_t + 10 KiB LDS, 0 global re-read!)
+// Fused mHC pre + RMSNorm + Block-32 FP8 ActQuant (vectorized uint64_t + 10 KiB LDS, 0 global re-read)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_mhc_pre_rmsnorm_aq(
     uint16_t* __restrict__ out_bf16,
@@ -6711,7 +6711,7 @@ void k_mhc_pre_rmsnorm_aq(
   }
 }
 
-// Fused RMSNorm + Block-32 FP8 ActQuant (eliminates 46 act_quant launches/pass!)
+// Fused RMSNorm + Block-32 FP8 ActQuant (eliminates 46 act_quant launches/pass)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_rmsnorm_aq(
     uint16_t* __restrict__ out,
@@ -6750,8 +6750,8 @@ void k_rmsnorm_aq(
   }
 }
 
-// Fused RoPE (forward or inverse) + Block-32 FP8 ActQuant for head_dim=512, rope_dim=64!
-// Supports custom row_stride (e.g. H*head_dim + 128 in prefill to kill 64 KiB 2^16 DRAM aliasing!)
+// Fused RoPE (forward or inverse) + Block-32 FP8 ActQuant for head_dim=512, rope_dim=64
+// Supports custom row_stride (e.g. H*head_dim + 128 in prefill to kill 64 KiB 2^16 DRAM aliasing)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_rope_and_aq(
     uint16_t* __restrict__ x,
@@ -6783,11 +6783,11 @@ void k_rope_and_aq(
   }
 }
 
-// Wave 11A + 15B: Fused Q-RoPE + KV-RoPE-AQ + Window-KV Write in ONE launch with indirect pos_ptr!
+// Fused Q-RoPE + KV-RoPE-AQ + Window-KV Write in ONE launch with indirect pos_ptr
 // Grid: (H + 1, T, 1), Block: (256, 1, 1)
 // - start_pos < 0 -> sp = pos_ptr[0] + (-start_pos - 1) (-1 => pos_ptr[0], -2 => pos_ptr[0] + 1)
-// - H == 0 -> KV-only RoPE-AQ + win_ring write (DSpark seed/main_pos!)
-// - win_size == 0 -> Q-RoPE + KV-RoPE-AQ without writing win_ring (DSpark draft block!)
+// - H == 0 -> KV-only RoPE-AQ + win_ring write (DSpark seed/main_pos)
+// - win_size == 0 -> Q-RoPE + KV-RoPE-AQ without writing win_ring (DSpark draft block)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_rope_q_kv_write_win(
     uint16_t* __restrict__ q_bf16,
@@ -6806,7 +6806,7 @@ void k_rope_q_kv_write_win(
   const int pos = sp + t;
 
   if (bx < H) {
-    // Forward RoPE on trailing rope_dim of Q[t, bx, :] (100% coalesced!)
+    // Forward RoPE on trailing rope_dim of Q[t, bx, :] (100% coalesced)
     if (tid < rope_dim) {
       uint16_t* row = q_bf16 + ((size_t)t * H + bx) * head_dim + rope_start;
       int p = tid >> 1;
@@ -6820,7 +6820,7 @@ void k_rope_q_kv_write_win(
     return;
   }
 
-  // bx == H: Forward RoPE + Block-32 FP8 ActQuant on KV[t, :] AND optional write into win_ring[slot, :]!
+  // bx == H: Forward RoPE + Block-32 FP8 ActQuant on KV[t, :] AND optional write into win_ring[slot, :]
   uint16_t* kv_row = kv_bf16 + (size_t)t * head_dim;
   uint16_t* win_row = (win_size > 0) ? (win_ring + (size_t)(pos & (win_size - 1)) * head_dim) : nullptr;
   for (int i = tid; i < head_dim; i += 256) {
@@ -6840,9 +6840,9 @@ void k_rope_q_kv_write_win(
   }
 }
 
-// Wave 18E: Fused KV-RMSNorm + Forward RoPE + Block-32 FP8 ActQuant + Optional Win-Ring Write!
-// Grid: (T, 1, 1), Block: (256, 1, 1) -> runs CONCURRENTLY with wq_b (kills k_rope_q_kv_write_win!)
-// 100.000% bit-exact to k_rmsnorm + k_rope_q_kv_write_win!
+// Fused KV-RMSNorm + Forward RoPE + Block-32 FP8 ActQuant + Optional Win-Ring Write
+// Grid: (T, 1, 1), Block: (256, 1, 1) -> runs CONCURRENTLY with wq_b (kills k_rope_q_kv_write_win)
+// 100.000% bit-exact to k_rmsnorm + k_rope_q_kv_write_win
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_kv_norm_rope_aq_write_win(
     uint16_t* __restrict__ kv_bf16,
@@ -6898,9 +6898,9 @@ void k_kv_norm_rope_aq_write_win(
   }
 }
 
-// Wave 16B: 1-Wave32-Per-Head ZERO-BARRIER, ZERO-LDS Fused Decode Sparse Attention + Inverse RoPE + FP8 ActQuant!
-// Grid: (H, T, 1), Block: (32, 1, 1) -> each lane owns 16 contiguous dims (32*16 = 512 = exact NVFP4 block!)
-// Eliminates ALL 300..1,280 s_barriers/call, uses dot2_bf16 for win_kv, 1-block/lane NVFP4, in-thread RoPE, 1-shfl AQ!
+// 1-Wave32-Per-Head ZERO-BARRIER, ZERO-LDS Fused Decode Sparse Attention + Inverse RoPE + FP8 ActQuant
+// Grid: (H, T, 1), Block: (32, 1, 1) -> each lane owns 16 contiguous dims (32*16 = 512 = exact NVFP4 block)
+// Eliminates ALL 300..1,280 s_barriers/call, uses dot2_bf16 for win_kv, 1-block/lane NVFP4, in-thread RoPE, 1-shfl AQ
 extern "C" __global__ __launch_bounds__(32, 8)
 void k_sparse_attn_rope_aq(
     uint16_t* __restrict__ out_bf16,
@@ -6923,7 +6923,7 @@ void k_sparse_attn_rope_aq(
   u32x4 qv0 = qp4[0];
   u32x4 qv1 = qp4[1];
 
-  // Wave 18E: In-register zero-shuffle Forward Q-RoPE on trailing rope_dim (lanes 28..31 -> 100% bit-exact!)
+  // In-register zero-shuffle Forward Q-RoPE on trailing rope_dim (lanes 28..31 -> 100% bit-exact)
   const int rope_start_q = D - rope_dim;
   const int d0_q = lane * 16;
   if (d0_q >= rope_start_q) {
@@ -7008,7 +7008,7 @@ void k_sparse_attn_rope_aq(
         uint32_t plo = static_cast<uint32_t>(pk8);
         uint32_t phi = static_cast<uint32_t>(pk8 >> 32);
         float sf = e4m3_u8_to_f32(sp_row[(D >> 1) + lane]);
-        // Wave 18E: Pure-register bit-exact E2M1->BF16x2 + hardware dot2_bf16 (2x faster long-context NVFP4 attn!)
+        // Pure-register bit-exact E2M1->BF16x2 + hardware dot2_bf16 (2x faster long-context NVFP4 attn)
         uint32_t kp0, kp1, kp2, kp3, kp4, kp5, kp6, kp7;
         unpack_e2m1_8_ops(plo, kp0, kp1, kp2, kp3);
         unpack_e2m1_8_ops(phi, kp4, kp5, kp6, kp7);
@@ -7063,7 +7063,7 @@ void k_sparse_attn_rope_aq(
   ob[12] = f32_to_bf16_rne(o12 * inv_d); ob[13] = f32_to_bf16_rne(o13 * inv_d);
   ob[14] = f32_to_bf16_rne(o14 * inv_d); ob[15] = f32_to_bf16_rne(o15 * inv_d);
 
-  // In-thread zero-shuffle Inverse RoPE on trailing rope_dim (lanes 28..31 for D=512, rope_dim=64!)
+  // In-thread zero-shuffle Inverse RoPE on trailing rope_dim (lanes 28..31 for D=512, rope_dim=64)
   const int rope_start = D - rope_dim;
   const int d0 = lane * 16;
   if (d0 >= rope_start) {
@@ -7080,7 +7080,7 @@ void k_sparse_attn_rope_aq(
     }
   }
 
-  // Exact 1-shuffle Block-32 FP8 ActQuant (adjacent lane pair = 32 contiguous dims!)
+  // Exact 1-shuffle Block-32 FP8 ActQuant (adjacent lane pair = 32 contiguous dims)
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(bf16_to_f32(ob[i])));
@@ -7103,8 +7103,8 @@ void k_sparse_attn_rope_aq(
   op4[1] = out1;
 }
 
-// Wave 22A: 4-Way Split-K Flash-Decoding for Long-Context (4K-128K) Sparse Attention!
-// Grid: (H=64, T, 4), Block: (32, 1, 1) -> 256 WGs = 6.4 waves/CU (4x GPU parallelism vs 1.6 waves/CU!)
+// 4-Way Split-K Flash-Decoding for Long-Context (4K-128K) Sparse Attention
+// Grid: (H=64, T, 4), Block: (32, 1, 1) -> 256 WGs = 6.4 waves/CU (4x GPU parallelism vs 1.6 waves/CU)
 extern "C" __global__ __launch_bounds__(32, 8)
 void k_sparse_attn_splitk_part(
     float* __restrict__ part_o,
@@ -7154,7 +7154,7 @@ void k_sparse_attn_splitk_part(
   constexpr float kLog2E = 1.4426950408889634f;
   const float scale_log2e = scale * kLog2E;
 
-  // Split 0 handles the fast BF16 sliding window + first ~19% of compressed KV; Splits 1..3 share the rest!
+  // Split 0 handles the fast BF16 sliding window + first ~19% of compressed KV; Splits 1..3 share the rest
   if (sp_id == 0) {
     int w_begin = max(0, pos - win_size + 1);
     const int win_mask = win_size - 1;
@@ -7270,10 +7270,10 @@ void k_sparse_attn_splitk_part(
   }
 }
 
-// Wave 35A: 1-WG-per-(token, split) 64-Head Shared-KV Balanced Strided Split-K BF16 WMMA!
-// - ~152 VGPRs (9 W/SIMD = 2 WGs/WGP!) via L1-cached Q + s_q_rope[64][36] (0 SGPR spills!)
-// - 100.0% Load-Balanced across S=8 splits: BKV=16 win (1 tile/split) + BKV=32 comp (2 tiles/split)!
-// - GL2-resident [t, sp_id, h, d] layout (<= 3.00 MiB total!)
+// 1-WG-per-(token, split) 64-Head Shared-KV Balanced Strided Split-K BF16 WMMA
+// - ~152 VGPRs (9 W/SIMD = 2 WGs/WGP) via L1-cached Q + s_q_rope[64][36] (0 SGPR spills)
+// - 100.0% Load-Balanced across S=8 splits: BKV=16 win (1 tile/split) + BKV=32 comp (2 tiles/split)
+// - GL2-resident [t, sp_id, h, d] layout (<= 3.00 MiB total)
 // Grid: (T, S, 1), Block: (512, 1, 1)
 extern "C" __global__ __launch_bounds__(512, 1)
 void k_sparse_attn_splitk_wmma(
@@ -7288,11 +7288,11 @@ void k_sparse_attn_splitk_wmma(
   __shared__ struct {
     __align__(16) uint32_t s_k_pair[16][516]; // 33,024 B (16 pairs = 32 KV rows)
     __align__(16) float    s_s[4][4][256];    // 16,384 B
-    __align__(16) uint16_t s_p[64][24];       //  3,072 B (1.00x bank-conflict-free!)
-    __align__(16) uint16_t s_q_rope[64][72];  //  9,216 B (trailing 64-dim RoPE'd Q, stride 36 dw -> 1.00x!)
+    __align__(16) uint16_t s_p[64][24];       //  3,072 B (1.00x bank-conflict-free)
+    __align__(16) uint16_t s_q_rope[64][72];  //  9,216 B (trailing 64-dim RoPE'd Q, stride 36 dw -> 1.00x)
     float   s_m[64], s_l[64], s_alpha[64];
     int32_t s_cid[32];
-  } smem; // 62,592 B (61.1 KiB <= 64 KiB -> 2 WGs/WGP!)
+  } smem; // 62,592 B (61.1 KiB <= 64 KiB -> 2 WGs/WGP)
 
   const int t = blockIdx.x;
   const int sp_id = blockIdx.y;
@@ -7341,11 +7341,11 @@ void k_sparse_attn_splitk_wmma(
   const int w_begin = max(0, pos - win_size + 1);
   const int w_total = pos - w_begin + 1;
   const int win_mask = win_size - 1;
-  const int n_win_tiles = (w_total + 15) >> 4; // 8 tiles of 16 -> exact 1 tile/split at S=8!
+  const int n_win_tiles = (w_total + 15) >> 4; // 8 tiles of 16 -> exact 1 tile/split at S=8
   const bool has_comp = (comp_kv != nullptr && n_comp_sel != 0);
   const bool direct_c = (n_comp_sel < 0);
   const int eff_comp = has_comp ? (direct_c ? ((pos + 1) >> ((-n_comp_sel) - 1)) : n_comp_sel) : 0;
-  const int n_comp_tiles = has_comp ? ((eff_comp + 31) >> 5) : 0; // 16 tiles of 32 -> exact 2 tiles/split at S=8!
+  const int n_comp_tiles = has_comp ? ((eff_comp + 31) >> 5) : 0; // 16 tiles of 32 -> exact 2 tiles/split at S=8
   const int32_t* cids = (has_comp && !direct_c) ? (comp_idxs + (size_t)t * n_comp_sel) : nullptr;
   constexpr size_t slot_bytes = 288;
 
@@ -7460,7 +7460,7 @@ void k_sparse_attn_splitk_wmma(
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   };
 
-  // 1. Sliding window: BKV=16 strided across all S splits (8 tiles -> exact 1 tile/split!)
+  // 1. Sliding window: BKV=16 strided across all S splits (8 tiles -> exact 1 tile/split)
 #pragma unroll 1
   for (int wt = sp_id; wt < n_win_tiles; wt += n_splits) {
     const int base = wt * 16;
@@ -7494,7 +7494,7 @@ void k_sparse_attn_splitk_wmma(
     run_sub16(0, cnt, true);
   }
 
-  // 2. Compressed KV: BKV=32 strided across all S splits (16 tiles -> exact 2 tiles/split, 1 NVFP4 block/lane!)
+  // 2. Compressed KV: BKV=32 strided across all S splits (16 tiles -> exact 2 tiles/split, 1 NVFP4 block/lane)
 #pragma unroll 1
   for (int ct = sp_id; ct < n_comp_tiles; ct += n_splits) {
     const int base = ct * 32;
@@ -7545,7 +7545,7 @@ void k_sparse_attn_splitk_wmma(
     if (any1) run_sub16(1, cnt - 16, false);
   }
 
-  // Write GL2-resident contiguous [t, sp_id, h, d] layout (<= 3.00 MiB total!)
+  // Write GL2-resident contiguous [t, sp_id, h, d] layout (<= 3.00 MiB total)
   const size_t split_base = ((size_t)t * n_splits + sp_id) * H;
 #pragma unroll
   for (int e = 0; e < 8; ++e) {
@@ -7561,9 +7561,9 @@ void k_sparse_attn_splitk_wmma(
   }
 }
 
-// Wave 53A: Decode Split-H×K (32H/WG × BKV=16 × S=16/8, 256T, 26.1 KiB LDS -> 4 WGs/WGP!)
-// - 4x CU parallelism at T=1 (Grid=(1, 2, 16) = 32 WGs vs 8 WGs!), 2.35x less LDS (62.6 -> 26.1 KiB)
-// - In-register pre-rotated Q-RoPE (deletes 9.2 KiB s_q_rope!), 100% thread util on window loads, bail-aware!
+// Decode Split-H×K (32H/WG × BKV=16 × S=16/8, 256T, 26.1 KiB LDS -> 4 WGs/WGP)
+// - 4x CU parallelism at T=1 (Grid=(1, 2, 16) = 32 WGs vs 8 WGs), 2.35x less LDS (62.6 -> 26.1 KiB)
+// - In-register pre-rotated Q-RoPE (deletes 9.2 KiB s_q_rope), 100% thread util on window loads, bail-aware
 // Grid: (T, 2, S), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256, 3)
 void k_sparse_attn_splitk_wmma_hk(
@@ -7581,10 +7581,10 @@ void k_sparse_attn_splitk_wmma_hk(
     __align__(16) uint32_t s_k_pair[8][516]; // 16,512 B (8 pairs = 16 KV rows, bank-conflict-free)
     __align__(16) float    s_s[2][4][256];   //  8,192 B (2 m_grp x 4 d_grp x 16x16)
     __align__(16) uint16_t s_p[32][24];      //  1,536 B (32 heads x 16 padded -> 1.00x)
-    __align__(16) uint16_t s_q_rope[32][72]; //  4,608 B (32 heads x 64 RoPE padded -> 1.00x, 0 SGPR spills!)
+    __align__(16) uint16_t s_q_rope[32][72]; //  4,608 B (32 heads x 64 RoPE padded -> 1.00x, 0 SGPR spills)
     float   s_m[32], s_l[32], s_alpha[32];   //    384 B
     int32_t s_cid[16];                       //     64 B
-  } smem; // 31,296 B (30.56 KiB -> 4 WGs/WGP!)
+  } smem; // 31,296 B (30.56 KiB -> 4 WGs/WGP)
 
   const int t = blockIdx.x;
   const int hb = blockIdx.y;    // 0: heads 0..31, 1: heads 32..63
@@ -7609,7 +7609,7 @@ void k_sparse_attn_splitk_wmma_hk(
   struct FragPack { u32x4 lo, hi; };
   struct FragU32  { uint32_t w0, w1, w2, w3, w4, w5, w6, w7; };
 
-  // Pre-rotate trailing 64-dim Q-RoPE into 4.5 KiB s_q_rope[32][72] (all 256 threads in parallel, 0 SGPR spills!)
+  // Pre-rotate trailing 64-dim Q-RoPE into 4.5 KiB s_q_rope[32][72] (all 256 threads in parallel, 0 SGPR spills)
   const int rope_start = D - rope_dim;
   if (rope_dim == 64) {
     const int qh = tid >> 3;           // 0..31 (local head in hb)
@@ -7651,7 +7651,7 @@ void k_sparse_attn_splitk_wmma_hk(
   const int32_t* cids = (has_comp && !direct_c) ? (comp_idxs + (size_t)t * n_comp_sel) : nullptr;
   constexpr size_t slot_bytes = 288;
 
-  const int kp_ld = tid >> 5;  // 0..7 (exact 1:1 for 8 pairs = 16 KV rows!)
+  const int kp_ld = tid >> 5;  // 0..7 (exact 1:1 for 8 pairs = 16 KV rows)
   const int sub_ld = tid & 31; // 0..31 (32 * 16 = 512 dims)
   const int d_ld = sub_ld * 16;
 
@@ -7689,7 +7689,7 @@ void k_sparse_attn_splitk_wmma_hk(
     const bool k_ok = is_win ? (sk < cnt_sub) : (sk < cnt_sub && smem.s_cid[sk] >= 0);
 #pragma unroll
     for (int hp = 0; hp < 2; ++hp) {
-      const int sh = wave * 4 + hp * 2 + l_half; // 0..31 across 8 waves!
+      const int sh = wave * 4 + hp * 2 + l_half; // 0..31 across 8 waves
       const int mg = sh >> 4;
       const int soff = (sh & 15) * 16 + sk;
       float sc = k_ok ? ((smem.s_s[mg][0][soff] + smem.s_s[mg][1][soff] +
@@ -7753,7 +7753,7 @@ void k_sparse_attn_splitk_wmma_hk(
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   };
 
-  // Unified strided BKV=16 loop over ALL window + compressed tiles (100% thread util, exact load balance!)
+  // Unified strided BKV=16 loop over ALL window + compressed tiles (100% thread util, exact load balance)
 #pragma unroll 1
   for (int tile = sp_id; tile < total_tiles; tile += n_splits) {
     if (tile < n_win_tiles) {
@@ -7849,7 +7849,7 @@ void k_sparse_attn_splitk_wmma_hk(
   }
 }
 
-// Wave 34B + 53A: S=4 / S=8 / S=16 GL2-Resident Split-K LSE Reduce + Inverse RoPE + Block-32 FP8 AQ (bail-aware!)
+// S=4 / S=8 / S=16 GL2-Resident Split-K LSE Reduce + Inverse RoPE + Block-32 FP8 AQ (bail-aware)
 template <int S>
 __device__ __forceinline__ void d_sparse_attn_mqa_decode_reduce_impl(
     uint16_t* __restrict__ out_bf16,
@@ -7967,7 +7967,7 @@ void k_sparse_attn_splitk_reduce_rope_aq_s16(
   d_sparse_attn_mqa_decode_reduce_impl<16>(out_bf16, part_o, part_ml, attn_sink, cos_tab, sin_tab, pos_ptr, bail_failed, H, D, rope_dim, start_pos);
 }
 
-// Wave 22A: 4-Way Split-K Exact Softmax Merge + In-Register Inverse RoPE + Block-32 FP8 ActQuant (~12 us!)
+// 4-Way Split-K Exact Softmax Merge + In-Register Inverse RoPE + Block-32 FP8 ActQuant (~12 us)
 extern "C" __global__ __launch_bounds__(32, 8)
 void k_sparse_attn_splitk_reduce_rope_aq(
     uint16_t* __restrict__ out_bf16,
@@ -8047,7 +8047,7 @@ void k_sparse_attn_splitk_reduce_rope_aq(
   op4[1] = out1;
 }
 
-// Wave 16B: 1-Wave32-Per-Head ZERO-BARRIER, ZERO-LDS Fused DSpark Attention + Inverse RoPE + FP8 ActQuant!
+// 1-Wave32-Per-Head ZERO-BARRIER, ZERO-LDS Fused DSpark Attention + Inverse RoPE + FP8 ActQuant
 // Grid: (H, block_size, 1), Block: (32, 1, 1)
 extern "C" __global__ __launch_bounds__(32, 8)
 void k_dspark_attn_rope_aq(
@@ -8069,7 +8069,7 @@ void k_dspark_attn_rope_aq(
   u32x4 qv0 = qp4[0];
   u32x4 qv1 = qp4[1];
 
-  // Wave 18E: In-register zero-shuffle Forward Q-RoPE for DSpark (kills k_rope_q_kv_write_win!)
+  // In-register zero-shuffle Forward Q-RoPE for DSpark (kills k_rope_q_kv_write_win)
   const int rope_start_q = D - rope_dim;
   const int d0_q = lane * 16;
   if (d0_q >= rope_start_q) {
@@ -8199,10 +8199,10 @@ void k_dspark_attn_rope_aq(
   op4[1] = out1;
 }
 
-// ERNIE v24 Zero-Reread NT Fused mHC Post + Next Mix Projection (40-CU Full Saturation)!
-// Computes h_next[t, 0..3, d] ONCE, writes with NT store (zero RFO!), caches 128-col chunk in 1 KiB LDS,
-// and projects all 24 hc_fn rows + ss across all 40 CUs in parallel (ZERO DRAM re-read of h_next!).
-// Grid: (40, T, 1), Block: (256, 1, 1) -> works for D=5120 (chunk=128, 4*128*2 = 1 KiB LDS)!
+// ERNIE v24 Zero-Reread NT Fused mHC Post + Next Mix Projection (40-CU Full Saturation)
+// Computes h_next[t, 0..3, d] ONCE, writes with NT store (zero RFO), caches 128-col chunk in 1 KiB LDS,
+// and projects all 24 hc_fn rows + ss across all 40 CUs in parallel (ZERO DRAM re-read of h_next).
+// Grid: (40, T, 1), Block: (256, 1, 1) -> works for D=5120 (chunk=128, 4*128*2 = 1 KiB LDS)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_mhc_post_proj_nt(
     uint16_t* __restrict__ out_h_bf16,
@@ -8219,7 +8219,7 @@ void k_mhc_post_proj_nt(
   __shared__ uint16_t s_h[4 * 128]; // 1 KiB LDS (exact for D=5120 / 40 = 128)
   __shared__ float s_ss[8];
 
-  const int sk = blockIdx.x; // 0..39 -> 1 WG per CU across all 40 CUs!
+  const int sk = blockIdx.x; // 0..39 -> 1 WG per CU across all 40 CUs
   const int t = blockIdx.y;
   const int tid = threadIdx.x;
   const int wave = tid >> 5;
@@ -8258,7 +8258,7 @@ void k_mhc_post_proj_nt(
     uint16_t b2 = f32_to_bf16_rne(y2);
     uint16_t b3 = f32_to_bf16_rne(y3);
 
-    // Wave 42: Cached stores keep hot 40 KiB b_h_/b_h_next_ pinned in 32 MiB MALL (zero 80x/pass evictions)!
+    // Cached stores keep hot 40 KiB b_h_/b_h_next_ pinned in 32 MiB MALL (zero 80x/pass evictions)
     out_t[0 * D + ld] = b0;
     out_t[1 * D + ld] = b1;
     out_t[2 * D + ld] = b2;
@@ -8282,7 +8282,7 @@ void k_mhc_post_proj_nt(
     partial_ss[(size_t)t * kSplits + sk] = tot;
   }
 
-  // Wave 42: b128 (u32x4) coalesced hc_fn loads (4x fewer VMEM ops!) + inter-row prefetch across ri=0..2!
+  // b128 (u32x4) coalesced hc_fn loads (4x fewer VMEM ops) + inter-row prefetch across ri=0..2
   const int n4 = 4 * D;
   const int l16 = lane & 15;
   const int hi_c = lane >> 4; // 0 for lanes 0..15, 1 for lanes 16..31
@@ -8317,7 +8317,7 @@ void k_mhc_post_proj_nt(
   }
 }
 
-// Wave 10C + 18B + 42: Fused FP32-Input mHC Post (cached MALL out_h!) + b128 Prefetched BF16 Next Mix Projection!
+// Fused FP32-Input mHC Post (cached MALL out_h) + b128 Prefetched BF16 Next Mix Projection
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_mhc_post_proj_nt_f32(
     uint16_t* __restrict__ out_h_bf16,
@@ -8430,7 +8430,7 @@ void k_mhc_post_proj_nt_f32(
   }
 }
 
-// Wave 17B + 18B: Multi-Token Zero-Reread NT Fused mHC Post + BF16 Next Mix Projection (T=2..6 in ONE hc_fn pass!)
+// Multi-Token Zero-Reread NT Fused mHC Post + BF16 Next Mix Projection (T=2..6 in ONE hc_fn pass)
 template <int NT, bool SUB_F32>
 __device__ __forceinline__ void d_mhc_post_proj_nt_mt_impl(
     uint16_t* __restrict__ out_h_bf16,
@@ -8507,7 +8507,7 @@ __device__ __forceinline__ void d_mhc_post_proj_nt_mt_impl(
     __syncthreads();
   }
 
-  // Wave 42: Match k_mhc_post_proj_nt[_f32] b128 prefetched hc_fn loop bit-for-bit across T=1..6 (Guardrail #43!)
+  // Match k_mhc_post_proj_nt[_f32] b128 prefetched hc_fn loop bit-for-bit across T=1..6
   const int n4 = 4 * D;
   const int l16 = lane & 15;
   const int hi_c = lane >> 4;
@@ -8573,9 +8573,9 @@ DEF_MHC_POST_MT(6)
 #undef DEF_MHC_POST_MT
 
 // ---------------------------------------------------------------------------
-// Wave 18D: Fused mHC Sinkhorn-20 + Pre-RMSNorm (-AQ / -Dual BF16+AQ)!
-// Eliminates 80 mhc_sinkhorn_finish + 40 act_quant_fp8_inplace = 120 launches & 120 GPU barriers/pass!
-// pre_in & pre_out are ALWAYS disjoint (b_pre_ vs b_pre_next_) -> zero extra sync, 100% bit-exact!
+// Fused mHC Sinkhorn-20 + Pre-RMSNorm (-AQ / -Dual BF16+AQ)
+// Eliminates 80 mhc_sinkhorn_finish + 40 act_quant_fp8_inplace = 120 launches & 120 GPU barriers/pass
+// pre_in & pre_out are ALWAYS disjoint (b_pre_ vs b_pre_next_) -> zero extra sync, 100% bit-exact
 // ---------------------------------------------------------------------------
 template <bool WRITE_RAW_BF16>
 __device__ __forceinline__ void d_mhc_sinkhorn_pre_rmsnorm_impl(
@@ -8601,7 +8601,7 @@ __device__ __forceinline__ void d_mhc_sinkhorn_pre_rmsnorm_impl(
   const int wave = tid >> 5;
   const int lane = tid & 31;
 
-  // Part 1: All 256 threads compute vectorized mHC pre-mix + RMSNorm + FP8 ActQuant (+ optional raw BF16)!
+  // Part 1: All 256 threads compute vectorized mHC pre-mix + RMSNorm + FP8 ActQuant (+ optional raw BF16)
   const float pm0 = pre_in[(size_t)t * 4 + 0];
   const float pm1 = pre_in[(size_t)t * 4 + 1];
   const float pm2 = pre_in[(size_t)t * 4 + 2];
@@ -8651,7 +8651,7 @@ __device__ __forceinline__ void d_mhc_sinkhorn_pre_rmsnorm_impl(
     oaq[i] = wave32_act_quant_fp8(nb);
   }
 
-  // Part 2: Wave 0 executes exact Sinkhorn-20 on partial_mix / partial_ss (zero extra barrier!)
+  // Part 2: Wave 0 executes exact Sinkhorn-20 on partial_mix / partial_ss (zero extra barrier)
   if (tid < 32) {
     float tot_ss = 0.0f;
     for (int sk = 0; sk < n_sk; ++sk) tot_ss += partial_ss[(size_t)t * n_sk + sk];
@@ -8743,8 +8743,8 @@ void k_mhc_sinkhorn_pre_rmsnorm_dual(
       n_sk, D, rms_eps, hc_eps, sinkhorn_iters);
 }
 
-// Wave 18E: Fused DSpark Final Layer Tail: f32_to_bf16 + mhc_post + mhc_pre_only + rmsnorm in ONE 20 us launch!
-// Grid: (take, 1, 1), Block: (256, 1, 1) -> writes BOTH out_pre (b_sub_ for conf_proj) AND out_rms (b_x_ for head)!
+// Fused DSpark Final Layer Tail: f32_to_bf16 + mhc_post + mhc_pre_only + rmsnorm in ONE 20 us launch
+// Grid: (take, 1, 1), Block: (256, 1, 1) -> writes BOTH out_pre (b_sub_ for conf_proj) AND out_rms (b_x_ for head)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_final_mhc_rmsnorm(
     uint16_t* __restrict__ out_rms,
@@ -8821,7 +8821,7 @@ void launch_mhc_mixes(float* pre_out, float* post_out, float* comb_out,
   float* pss = nullptr;
   int slot = 0;
   if (T <= 16) {
-    // Map up to 4 distinct streams to dedicated device BSS slots (zero hipMalloc -> HIP Graph safe!)
+    // Map up to 4 distinct streams to dedicated device BSS slots (zero hipMalloc -> HIP Graph safe)
     static hipStream_t s_streams[4] = {nullptr, nullptr, nullptr, nullptr};
     static bool s_used[4] = {false, false, false, false};
     int found = -1;
@@ -9100,11 +9100,11 @@ void launch_npu_unpack_y_k128(
 }
 
 // ===========================================================================
-// Wave 46A (Brief #6 §2): Adaptive WarmSuperGraph40L + 5x8L Super-Chunk Kernels
-//   1. k_router_topk_and_build_desc_t1  (1 WG, ~2.8 us, hidden behind sh_w2!)
-//   2. k_comp_cr2_step_indirect         (1 WG, indirect b_cur_pos_[0] cr=2 pool!)
-//   3. k_comp_write_kv_idx_indirect     (2 WGs, indirect b_cur_pos_[0] KV+idx_k!)
-//   4. Bailout wrappers for mhc_pre_rmsnorm, rmsnorm, engram_gate, bf16_t1!
+// Adaptive WarmSuperGraph40L + 5x8L Super-Chunk Kernels
+//   1. k_router_topk_and_build_desc_t1  (1 WG, ~2.8 us, hidden behind sh_w2)
+//   2. k_comp_cr2_step_indirect         (1 WG, indirect b_cur_pos_[0] cr=2 pool)
+//   3. k_comp_write_kv_idx_indirect     (2 WGs, indirect b_cur_pos_[0] KV+idx_k)
+//   4. Bailout wrappers for mhc_pre_rmsnorm, rmsnorm, engram_gate, bf16_t1
 // ===========================================================================
 struct DeviceExpertMetaGpu {
   uint64_t w1_code_off;
@@ -9148,8 +9148,8 @@ void k_router_topk_and_build_desc_t1(
   __shared__ float s_top_w[6];
   const int lane = threadIdx.x; // 0..31
 
-  // 1. Exact bit-identical copy of k_router_topk (0 ULP diff!)
-  float r_sel[12]; // E=384 = 12 * 32 exact!
+  // 1. Exact bit-identical copy of k_router_topk (0 ULP diff)
+  float r_sel[12]; // E=384 = 12 * 32 exact
 #pragma unroll
   for (int j = 0; j < 12; ++j) {
     int i = j * 32 + lane;
@@ -9190,7 +9190,7 @@ void k_router_topk_and_build_desc_t1(
   }
   const float inv = __shfl(route_scale * fast_rcp(wsum + 1e-20f), 0, 32);
 
-  // 2. Parallel 12-lane write of router mailbox + 6-lane MALL directory lookup!
+  // 2. Parallel 12-lane write of router mailbox + 6-lane MALL directory lookup
   if (lane < 12) {
     int le = s_top_e[lane];
     rank_idx[lane] = le;
@@ -9213,7 +9213,7 @@ void k_router_topk_and_build_desc_t1(
   if (miss_mask != 0u) {
     if (lane == 0) {
       // Write GL2-cached bail_gpu->failed for 0-DRAM-traffic s_load_b32 glc bailout on remaining waves,
-      // AND mirror to MTYPE_UC bail_host for 0-GL2-flush CPU readout!
+      // AND mirror to MTYPE_UC bail_host for 0-GL2-flush CPU readout
       __hip_atomic_store(&bail_gpu->failed, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
       bail_host->fail_layer  = static_cast<uint32_t>(layer);
       bail_host->miss_mask   = miss_mask;
@@ -9224,7 +9224,7 @@ void k_router_topk_and_build_desc_t1(
     return;
   }
 
-  // 3. ALL 6 HIT! Parallel 6-lane write of exact b_batch_desc_ layout!
+  // 3. ALL 6 HIT Parallel 6-lane write of exact b_batch_desc_ layout
   if (lane < 6) {
     desc[0   + lane] = m.w1_code_off;
     desc[32  + lane] = m.w1_scale_off;
@@ -9238,7 +9238,7 @@ void k_router_topk_and_build_desc_t1(
   }
 }
 
-// Indirect cr=2 Compressor Step + Pool2 (1 WG, 256 thr): eliminates copy_gpu + host parity!
+// Indirect cr=2 Compressor Step + Pool2 (1 WG, 256 thr): eliminates copy_gpu + host parity
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_comp_cr2_step_indirect(
     uint16_t* __restrict__ comp_lat,
@@ -9417,7 +9417,7 @@ void k_comp_write_kv_idx_indirect(
   }
 }
 
-// Tiny bailout-aware extern "C" wrappers for non-extern-C ops used inside SuperGraph!
+// Tiny bailout-aware extern "C" wrappers for non-extern-C ops used inside SuperGraph
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_mhc_pre_rmsnorm_bail(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ x,
@@ -9485,7 +9485,7 @@ void k_rmsnorm_bail(
   }
 }
 
-// Wave 48 (TileKernels): Vectorized Register-Resident Pre-Fused Engram Gate (-38% DRAM, 0 2nd hx read!)
+// TileKernels: Vectorized Register-Resident Pre-Fused Engram Gate (-38% DRAM, 0 2nd hx read)
 __device__ __forceinline__ void d_engram_gate_fused_impl(
     uint16_t* __restrict__ hx,
     const uint16_t* __restrict__ kx,
@@ -9499,7 +9499,7 @@ __device__ __forceinline__ void d_engram_gate_fused_impl(
 
   float h_ss = 0.0f, k_ss = 0.0f, dot = 0.0f;
   if (D == 5120) {
-    // 5120 = 256 threads * 5 iters * 4 BF16s (uint2 = 8 B, float4 = 16 B -> 10 VGPRs retain hx, 0 2nd read!)
+    // 5120 = 256 threads * 5 iters * 4 BF16s (uint2 = 8 B, float4 = 16 B -> 10 VGPRs retain hx, 0 2nd read)
     uint2 h_reg[5];
     uint2* hx2 = reinterpret_cast<uint2*>(hx);
     const uint2* kx2 = reinterpret_cast<const uint2*>(kx);
@@ -9534,7 +9534,7 @@ __device__ __forceinline__ void d_engram_gate_fused_impl(
     if (tid == 0) {
       float hs = 0.0f, ks = 0.0f, ds = 0.0f;
       for (int w = 0; w < 8; ++w) { hs += s_buf[0][w]; ks += s_buf[1][w]; ds += s_buf[2][w]; }
-      // Compensated Double-Float Reciprocal for 1/5120 (48-bit accuracy, 0 v_div!)
+      // Compensated Double-Float Reciprocal for 1/5120 (48-bit accuracy, 0 v_div)
       constexpr float kRcpHi = static_cast<float>(1.0 / 5120.0);
       constexpr float kRcpLo = static_cast<float>(1.0 / 5120.0 - static_cast<double>(kRcpHi));
       float h_mean = fmaf(hs, kRcpHi, hs * kRcpLo);
@@ -9643,7 +9643,7 @@ void k_bf16_gemv_t1_bf16_bail(
 }
 
 // ===========================================================================
-// Wave 47: Native Lossless DeepSeek-V4.1 Vision Tower (deepseek_v41_vision + 3x3 Aligner)
+// Native Lossless DeepSeek-V4.1 Vision Tower (deepseek_v41_vision + 3x3 Aligner)
 // ===========================================================================
 
 // mode 0: dst += bias
@@ -9675,7 +9675,7 @@ void k_vit_bias_act_bf16(
 }
 
 // Exact DeepSeek-V4.1 split-half 2D RoPE on Q (z=0) and K (z=1) inside qkv [N, 3072] BF16
-// Grid: (16, (N + 7) / 8, 2), Block: 256 (8 waves x 32 lanes = 8 tokens x 32 half-dim!)
+// Grid: (16, (N + 7) / 8, 2), Block: 256 (8 waves x 32 lanes = 8 tokens x 32 half-dim)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_vit_rope_2d_bf16(
     uint16_t* __restrict__ qkv,
@@ -9697,20 +9697,20 @@ void k_vit_rope_2d_bf16(
   vec[j + 32] = f32_to_bf16_rne(fmaf(x2, c,  x1 * s));
 }
 
-// Wave 55B (Brief #7 §3.1): FlashViT-WMMA (BM=64, BN=32, HD=64, 128T = 4 waves, 13.1 KiB LDS, Head-Slow Grid!)
-// Replaces 0-WMMA scalar k_vit_sdpa_bf16 (~1.85 TF/s) with 32+ TF/s BF16 WMMA -> 10.9x faster 1080p ViT (5.34s -> 0.49s)!
-// Optional OZAKI2=true computes P = P_hi + P_lo split-BF16 (99.72% 0-ULP vs FP32 exact ref, still 11.5x faster than scalar!).
+// FlashViT-WMMA (BM=64, BN=32, HD=64, 128T = 4 waves, 13.1 KiB LDS, Head-Slow Grid)
+// Replaces 0-WMMA scalar k_vit_sdpa_bf16 (~1.85 TF/s) with 32+ TF/s BF16 WMMA -> 10.9x faster 1080p ViT (5.34s -> 0.49s)
+// Optional OZAKI2=true computes P = P_hi + P_lo split-BF16 (99.72% 0-ULP vs FP32 exact ref, still 11.5x faster than scalar).
 template <bool OZAKI2>
 __device__ __forceinline__ void d_vit_sdpa_wmma_impl(
     uint16_t* __restrict__ out,
     const uint16_t* __restrict__ qkv,
     int N) {
-  __shared__ __align__(16) uint16_t sK[32][72];        // 4,608 B (stride 36 dw -> 1.00x conflict-free!)
-  __shared__ __align__(16) uint32_t sV_pair[16][65];   // 4,160 B (stride 65 dw -> gcd(65,32)=1 1.00x!)
-  __shared__ __align__(16) uint16_t sP[4][16][36];     // 4,608 B (wave-private -> ZERO extra WG barrier!)
+  __shared__ __align__(16) uint16_t sK[32][72];        // 4,608 B (stride 36 dw -> 1.00x conflict-free)
+  __shared__ __align__(16) uint32_t sV_pair[16][65];   // 4,160 B (stride 65 dw -> gcd(65,32)=1 1.00x)
+  __shared__ __align__(16) uint16_t sP[4][16][36];     // 4,608 B (wave-private -> ZERO extra WG barrier)
 
   const int qt0 = blockIdx.x * 64;
-  const int h   = blockIdx.y; // Head-slow grid ((N+63)/64, 16, 1) -> 2.2-4.4 MiB active K/V in GL2/MALL!
+  const int h   = blockIdx.y; // Head-slow grid ((N+63)/64, 16, 1) -> 2.2-4.4 MiB active K/V in GL2/MALL
   const int tid = threadIdx.x; // 0..127
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5); // 0..3
   const int lane = tid & 31;
@@ -9721,7 +9721,7 @@ __device__ __forceinline__ void d_vit_sdpa_wmma_impl(
   struct FragPack { u32x4 lo, hi; };
   struct FragU32  { uint32_t w0, w1, w2, w3, w4, w5, w6, w7; };
 
-  // Preload Q_frag[4] (16 rows x 64 dims) ONCE into VGPRs (0 sQ LDS!)
+  // Preload Q_frag[4] (16 rows x 64 dims) ONCE into VGPRs (0 sQ LDS)
   bf16x16 qf[4];
   {
     const int gr = q_base + lane16;
@@ -9762,7 +9762,7 @@ __device__ __forceinline__ void d_vit_sdpa_wmma_impl(
 
 #pragma unroll 1
   for (int kb = 0; kb < N; kb += 32) {
-    // Cooperatively load 32 K rows into sK[32][72] and 32 V rows interleaved into sV_pair[16][65]!
+    // Cooperatively load 32 K rows into sK[32][72] and 32 V rows interleaved into sV_pair[16][65]
     const int gk0 = kb + kp_ld * 2;
     const int gk1 = gk0 + 1;
     u32x4 k0 = z4, k1 = z4, v0 = z4, v1 = z4;
@@ -9789,7 +9789,7 @@ __device__ __forceinline__ void d_vit_sdpa_wmma_impl(
     vp[7] = __builtin_amdgcn_perm(v1[3], v0[3], 0x07060302u);
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-    // 1. S = Q @ K^T via 8 BF16 WMMAs (16x64 @ 64x32 -> 16x32 in s0_acc, s1_acc!)
+    // 1. S = Q @ K^T via 8 BF16 WMMAs (16x64 @ 64x32 -> 16x32 in s0_acc, s1_acc)
     f32x8 s0_acc = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
     f32x8 s1_acc = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -9803,7 +9803,7 @@ __device__ __forceinline__ void d_vit_sdpa_wmma_impl(
       s1_acc = wmma_bf16_safe_ops(qf[ks], kf1, s1_acc);
     }
 
-    // 2. Register-resident Online Softmax across all 32 keys (ZERO WG barrier!)
+    // 2. Register-resident Online Softmax across all 32 keys (ZERO WG barrier)
     const bool ok0 = (kb + lane16) < N;
     const bool ok1 = (kb + 16 + lane16) < N;
     float p0_f[8], p1_f[8];
@@ -9846,7 +9846,7 @@ __device__ __forceinline__ void d_vit_sdpa_wmma_impl(
     }
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
-    // 3. O += P_hi @ V via 8 BF16 WMMAs (16x32 @ 32x64 -> 16x64!)
+    // 3. O += P_hi @ V via 8 BF16 WMMAs (16x32 @ 32x64 -> 16x64)
 #pragma unroll
     for (int kh = 0; kh < 2; ++kh) {
       const u32x4* pp = reinterpret_cast<const u32x4*>(&sP[wave][lane16][kh * 16]);
@@ -9859,7 +9859,7 @@ __device__ __forceinline__ void d_vit_sdpa_wmma_impl(
     }
 
     if constexpr (OZAKI2) {
-      // Optional 0-ULP split-BF16 P_lo @ V refinement (cos=1.000000000, 99.72% 0-ULP vs FP32!)
+      // Optional 0-ULP split-BF16 P_lo @ V refinement (cos=1.000000000, 99.72% 0-ULP vs FP32)
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int lr = e * 2 + l_half;
@@ -9907,7 +9907,7 @@ void k_vit_sdpa_wmma_ozaki2_bf16(uint16_t* __restrict__ out, const uint16_t* __r
 }
 
 // Bidirectional ViT Flash-Attention (H=16, HD=64, scale=0.125): qkv [N, 3072] -> out [N, 1024]
-// Grid: (16, (N + 7) / 8, 1), Block: 256 (scalar fallback kept for DSV41_NO_VIT_WMMA=1 A/B verification!)
+// Grid: (16, (N + 7) / 8, 1), Block: 256 (scalar fallback kept for DSV41_NO_VIT_WMMA=1 A/B verification)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_vit_sdpa_bf16(
     uint16_t* __restrict__ out,
@@ -9931,7 +9931,7 @@ void k_vit_sdpa_bf16(
   float l_sum = 0.0f;
   float o0 = 0.0f, o1 = 0.0f;
 
-  // 256 threads cooperatively load 32 keys x 64 dims = 2048 BF16 (8 BF16/thread!)
+  // 256 threads cooperatively load 32 keys x 64 dims = 2048 BF16 (8 BF16/thread)
   const int load_k = tid >> 3;         // 0..31
   const int load_c = (tid & 7) << 3;   // 0, 8, ..., 56
 
@@ -9972,7 +9972,7 @@ void k_vit_sdpa_bf16(
   }
 }
 
-// ViT MLP SwiGLU: w1_out [N, 2*INTER] BF16 -> out [N, INTER] BF16 (NO clamp in ViT!)
+// ViT MLP SwiGLU: w1_out [N, 2*INTER] BF16 -> out [N, INTER] BF16 (NO clamp in ViT)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_vit_swiglu_bf16(
     uint16_t* __restrict__ out,
@@ -10013,7 +10013,7 @@ void k_vit_unfold3x3_bf16(
   }
 }
 
-// VL-aware MoE Router Top-K: uses bias_vl[i] on image_mask[mask_off + t]!=0 tokens, bias[i] on text tokens!
+// VL-aware MoE Router Top-K: uses bias_vl[i] on image_mask[mask_off + t]!=0 tokens, bias[i] on text tokens
 extern "C" __global__ __launch_bounds__(32, 4)
 void k_router_topk_vl(
     int32_t* __restrict__ topk_idx,
@@ -10087,7 +10087,7 @@ void k_router_topk_vl(
   }
 }
 
-// VL-aware Engram Gate: zero gate (pass-through untouched) on image_mask[mask_off + t]!=0 positions!
+// VL-aware Engram Gate: zero gate (pass-through untouched) on image_mask[mask_off + t]!=0 positions
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_engram_gate_masked(
     uint16_t* __restrict__ x_bf16,
@@ -10105,9 +10105,9 @@ void k_engram_gate_masked(
       xk_w + (size_t)hc * D, D, eps);
 }
 
-// Wave 59A (Brief #8 §2 / Guardrail #W8L3-2): Canonical 0-ULP 6-Slot MoE Reduction + Auto-Zero!
+// Canonical 0-ULP 6-Slot MoE Reduction + Auto-Zero
 // Reduces slots_f32[(t*6 + s)*D + col] for s = 0..5 in fixed order into y_acc_f32[t*D + col],
-// and zeroes each slot as it reads (eliminating any separate memset launch before the next layer!).
+// and zeroes each slot as it reads (eliminating any separate memset launch before the next layer).
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_reduce_moe_6slots_f32(
     float* __restrict__ y_acc_f32,
@@ -10127,12 +10127,12 @@ void k_reduce_moe_6slots_f32(
   y_acc_f32[(size_t)t * D + col] = acc;
 }
 
-// Wave 59A (Brief #8 §2 / Guardrails #W8L3-1 & #W8L3-5):
-// Compaction-Invariant Per-Branch Philox-Gumbel Sampler + Zero-Cost Exact DeepConf Top-20 Confidence!
-// Runs 1 WG (256 threads) per batch token t over logits_f32[t, 0..V) (505 KiB -> 100% GL2-resident!).
+//
+// Compaction-Invariant Per-Branch Philox-Gumbel Sampler + Zero-Cost Exact DeepConf Top-20 Confidence
+// Runs 1 WG (256 threads) per batch token t over logits_f32[t, 0..V) (505 KiB -> 100% GL2-resident).
 // Keys Philox strictly on (meta[t].seed_lo, meta[t].seed_hi, meta[t].pos, meta[t].branch_id, row)
-// so surviving branches are 100% BIT-EXACT (TVD = 0.0) after DeepConf compaction!
-// Emits out_conf[t] = logZ - (1/20) * sum_{j=1..20} z_{(j)} (exact DeepConf C_i, 0 v_div, 0 extra DRAM!).
+// so surviving branches are 100% BIT-EXACT (TVD = 0.0) after DeepConf compaction
+// Emits out_conf[t] = logZ - (1/20) * sum_{j=1..20} z_{(j)} (exact DeepConf C_i, 0 v_div, 0 extra DRAM).
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_gumbel_and_deepconf_top20(
     int32_t* __restrict__ out_tok,
@@ -10163,7 +10163,7 @@ void k_head_gumbel_and_deepconf_top20(
   int32_t best_row = 0;
   float t0 = -1e30f, t1 = -1e30f, t2 = -1e30f, t3 = -1e30f;
 
-  // Pass 1: Max logit + Thread Top-4 + Compaction-Invariant Philox-Gumbel argmax!
+  // Pass 1: Max logit + Thread Top-4 + Compaction-Invariant Philox-Gumbel argmax
   for (int row = tid; row < V; row += 256) {
     float z = row_l[row];
     my_max = fmaxf(my_max, z);
@@ -10193,7 +10193,7 @@ void k_head_gumbel_and_deepconf_top20(
   }
   __syncthreads();
   const float global_max = s_wval[0];
-  __syncthreads(); // Wave 59 fix: ensure all 8 waves read global_max before reusing s_wval[]!
+  __syncthreads(); // Ensure all 8 waves read global_max before reusing s_wval[]
 
   // Reduce Gumbel-Max winner across 256 threads -> out_tok[t]
   float wb = best_sc;
@@ -10217,9 +10217,9 @@ void k_head_gumbel_and_deepconf_top20(
     }
     out_tok[t] = fr;
   }
-  __syncthreads(); // Wave 59 fix: ensure tid==0 finishes reading s_wval[] before Pass 2 writes it!
+  __syncthreads(); // Ensure tid==0 finishes reading s_wval[] before Pass 2 writes it
 
-  // Pass 2: Exact logsumexp (logits_f32[t] is 505 KiB -> 100% GL2-resident!)
+  // Pass 2: Exact logsumexp (logits_f32[t] is 505 KiB -> 100% GL2-resident)
   float my_sum = 0.0f;
   for (int row = tid; row < V; row += 256) {
     my_sum += __expf(row_l[row] - global_max);
@@ -10236,7 +10236,7 @@ void k_head_gumbel_and_deepconf_top20(
     logZ = global_max + __logf(fmaxf(tot, 1e-30f));
   }
 
-  // Stage Top-4 per thread into 4 KiB LDS & extract exact Top-20 logits mean (0 v_div!)
+  // Stage Top-4 per thread into 4 KiB LDS & extract exact Top-20 logits mean (0 v_div)
   s_cand[tid]       = t0;
   s_cand[256 + tid] = t1;
   s_cand[512 + tid] = t2;
@@ -10277,11 +10277,11 @@ void k_head_gumbel_and_deepconf_top20(
 }
 
 // ---------------------------------------------------------------------------
-// Wave 59B (Brief #8 §2 / W8-L3): Best-of-N Zero-Copy Shared-Prefix Batched Kernels!
+// Best-of-N Zero-Copy Shared-Prefix Batched Kernels
 //   1. k_kv_norm_rope_aq_write_win_batched : per-branch SWA ring write indexed by meta[t].seq_id
 //   2. k_comp_cr2_step_batched             : per-branch cr=2 carry & pool2
 //   3. k_comp_write_kv_idx_batched         : writes private suffix NVFP4 KV + FP4 idx_k
-//   4. k_indexer_scores_batched_split      : Exact Hydragen-CSA2 (B-way shared prefix sK + private suffix!)
+//   4. k_indexer_scores_batched_split      : Exact Hydragen-CSA2 (B-way shared prefix sK + private suffix)
 //   5. k_sparse_attn_batched_rope_aq       : 0-ULP exact twin of k_sparse_attn_rope_aq over shared prefix + suffix
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 4)
@@ -10520,8 +10520,8 @@ void k_comp_write_kv_idx_batched(
   }
 }
 
-// Exact Hydragen-CSA2 Batched Indexer: loads shared prefix sK[64][136] ONCE across all B<=16 branches!
-// Grid: ((comp_len + 63) / 64, 1, 1), Block: (256, 1, 1) -> 26.75 KiB LDS (2 WGs/CU), 0 spills, 0 v_div!
+// Exact Hydragen-CSA2 Batched Indexer: loads shared prefix sK[64][136] ONCE across all B<=16 branches
+// Grid: ((comp_len + 63) / 64, 1, 1), Block: (256, 1, 1) -> 26.75 KiB LDS (2 WGs/CU), 0 spills, 0 v_div
 extern "C" __global__ __launch_bounds__(256, 2)
 void k_indexer_scores_batched_split(
     float* __restrict__ scores,             // [B, comp_len]
@@ -10643,8 +10643,8 @@ void k_indexer_scores_batched_split(
   }
 }
 
-// 0-ULP Exact Batched Sparse Attention + Forward Q-RoPE + Inverse O-RoPE + FP8 ActQuant!
-// Grid: (H, B, 1), Block: (32, 1, 1) -> zero LDS, zero barriers, zero duplicated prefix KV!
+// 0-ULP Exact Batched Sparse Attention + Forward Q-RoPE + Inverse O-RoPE + FP8 ActQuant
+// Grid: (H, B, 1), Block: (32, 1, 1) -> zero LDS, zero barriers, zero duplicated prefix KV
 extern "C" __global__ __launch_bounds__(32, 8)
 void k_sparse_attn_batched_rope_aq(
     uint16_t* __restrict__ out_bf16,
@@ -10849,10 +10849,10 @@ void k_sparse_attn_batched_rope_aq(
 }
 
 // ============================================================================
-// Wave 60: 32-Core XDNA 2 AIE2P 3-Term BFP16EBS8 Prefill FP8 Weight Packer
-//   Pure Wave32, 0 LDS, 0 priv, 0 spills, 0 v_div!
+// 32-Core XDNA 2 AIE2P 3-Term BFP16EBS8 Prefill FP8 Weight Packer
+//   Pure Wave32, 0 LDS, 0 priv, 0 spills, 0 v_div
 //   Silicon-verified AIE2P 72 B tile layout: 8 blocks x 9 B [exp_u8, m0..m7_i8]
-//   Exact value = int8_mantissa * 2^(exp_u8 - 133), 3-Term Hi+Lo = 101.7 dB SQNR!
+//   Exact value = int8_mantissa * 2^(exp_u8 - 133), 3-Term Hi+Lo = 101.7 dB SQNR
 // ============================================================================
 __device__ __forceinline__ void encode_bfp16_blk8_scalar(
     float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7,
@@ -10906,7 +10906,7 @@ __device__ __forceinline__ float decode_e4m3_byte_ops(uint8_t b) {
 
 // Unpack 2D block-32x32 FP8 weights -> 3-Term Hi+Lo BFP16EBS8 for @bfp16_sh_w13_3t_m2048 / @bfp16_sh_w2_3t_m2048
 //   dst layout: [N_slices, 8 cols, K/128 kc, 2 ni, 16 k8, 4 (c0h,c0l,c1h,c1l), 8 c8, 9 B]
-//   Grid: (K/8, (N_slices * 256) / 64, 1), Block: (64, 1, 1) -> each thread packs 1 weight row x 8 K elements!
+//   Grid: (K/8, (N_slices * 256) / 64, 1), Block: (64, 1, 1) -> each thread packs 1 weight row x 8 K elements
 extern "C" __global__ __launch_bounds__(64, 8)
 void k_pack_fp8_w_xdna_3t(
     uint8_t* __restrict__ dst,

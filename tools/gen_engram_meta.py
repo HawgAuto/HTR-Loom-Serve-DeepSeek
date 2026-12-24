@@ -36,6 +36,9 @@ def find_next_prime(start: int, seen: set) -> int:
 def build_compressed_token_map(tokenizer_json: str, vocab_size: int):
     from tokenizers import Tokenizer, Regex, normalizers
 
+    if not hasattr(Tokenizer, "decode"):
+        sys.exit('error: this tool needs tokenizers < 1.0: pip install "tokenizers<1" numpy')
+
     tok = Tokenizer.from_file(tokenizer_json)
     sentinel = "\ue000"
     normalizer = normalizers.Sequence([

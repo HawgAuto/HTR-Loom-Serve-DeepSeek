@@ -46,7 +46,7 @@ inline float f16_to_f32(uint16_t h) {
   return f;
 }
 
-// Exact ERNIE-5.5 MultiMax transform matching kernels/ernie_ops_dspark.loom bit-for-bit!
+// Exact ERNIE-5.5 MultiMax transform matching kernels/ernie_ops_dspark.loom bit-for-bit
 inline float apply_multimax(float x, const float r[4], const float t[4]) {
   float c0 = std::max(r[0] - x, 0.0f);
   float c1 = std::max(x - r[1], 0.0f);
@@ -227,7 +227,7 @@ float compute_filtered_probs_sparse(const float* logits, int V, const SamplingPa
     for (; i + 32 <= V; i += 32) {
       __m512 z0 = _mm512_mul_ps(_mm512_loadu_ps(logits + i), vinv);
       __m512 z1 = _mm512_mul_ps(_mm512_loadu_ps(logits + i + 16), vinv);
-      // On x86, vmaxps(a, b) returns b when either is NaN -> put z FIRST so vmax never poisons!
+      // On x86, vmaxps(a, b) returns b when either is NaN -> put z FIRST so vmax never poisons
       vmax0 = _mm512_max_ps(z0, vmax0);
       vmax1 = _mm512_max_ps(z1, vmax1);
     }
@@ -608,7 +608,7 @@ float compute_filtered_probs(const float* logits, int V, const SamplingParams& p
     return dense_softmax_impl(logits, V, inv_t, max_z, probs_out.data());
   }
 
-  // Thresholded candidate gather for O(V) top_k / top_p without sorting all 201K tokens!
+  // Thresholded candidate gather for O(V) top_k / top_p without sorting all 201K tokens
   // Any token with (z - max_z) < -18.0 has exp < 1.5e-8 (negligible for top_p <= 0.9999).
   struct Cand { float z; int32_t id; };
   std::vector<Cand> cands;

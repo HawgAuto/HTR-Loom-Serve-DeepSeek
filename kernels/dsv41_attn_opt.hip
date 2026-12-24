@@ -77,7 +77,7 @@ struct FragPack { u32x4 lo, hi; };
 
 }  // namespace
 
-// Pure BF16 output (NO FP8 AQ!), NT Q loads, fused in-reg fwd Q-RoPE when rope_dim == -64,
+// Pure BF16 output (NO FP8 AQ), NT Q loads, fused in-reg fwd Q-RoPE when rope_dim == -64,
 // early WG-uniform -1 tile skip, and B_K=32 fused 2-tile online softmax (65,152 B <= 65,536 B LDS).
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(4, 8)))
 void k_sparse_attn_mqa_wmma_v2(
@@ -98,7 +98,7 @@ void k_sparse_attn_mqa_wmma_v2(
   const bool do_q_rope = (rope_dim < 0);
   const int rdim = do_q_rope ? -rope_dim : rope_dim;
 
-  // Total LDS = 33,280 + 16,640 + 9,216 + 5,120 + 896 = 65,152 B <= 65,536 B!
+  // Total LDS = 33,280 + 16,640 + 9,216 + 5,120 + 896 = 65,152 B <= 65,536 B
   // Every u32x4 row stride is a multiple of 16 B (1040, 1056, 144, 80).
   __shared__ struct {
     union {
@@ -108,11 +108,11 @@ void k_sparse_attn_mqa_wmma_v2(
           uint32_t pad[4];
         } s_v_xor[2][16];                         // 33,280 B (2 sub-tiles of V)
         union {
-          __align__(16) uint16_t s_k_row[16][520]; // 16,640 B (aliased with s_s!)
+          __align__(16) uint16_t s_k_row[16][520]; // 16,640 B (aliased with s_s)
           __align__(16) float    s_s[4][4][256];   // 16,384 B
         } ks;
         __align__(16) float    s_scores32[64][36]; //  9,216 B (144 B/row, 16 B aligned)
-        __align__(16) uint16_t s_p32[64][40];      //  5,120 B (80 B/row, 16 B aligned!)
+        __align__(16) uint16_t s_p32[64][40];      //  5,120 B (80 B/row, 16 B aligned)
       } mm;
       __align__(16) uint16_t ep_u16[32][528];      // 33,792 B (aliased over dead mm)
     } u;
@@ -135,7 +135,7 @@ void k_sparse_attn_mqa_wmma_v2(
   const int d_wave = d_grp * 128;
   const int mh0 = m_grp * 16;
 
-  // 1. Load Q[16x128] via NT loads (bypass 32 MiB MALL so comp_kv/win_kv stay resident!)
+  // 1. Load Q[16x128] via NT loads (bypass 32 MiB MALL so comp_kv/win_kv stay resident)
   //    + fused in-register forward Q-RoPE from [max_seq_len, 32] FP32 cos_tab/sin_tab.
   const uint16_t* q_tok = q_bf16 + static_cast<size_t>(t) * q_stride;
   const uint16_t* q_row = q_tok + static_cast<size_t>(h0 + mh0 + lane16) * kD + d_wave;
@@ -199,12 +199,12 @@ void k_sparse_attn_mqa_wmma_v2(
   const int din_base  = l_half << 3;
   const int v_swiz_rd = (lane16 >> 1) & 3;
 
-  // 2. Paired B_K=32 Loop (1 softmax + 1 o_acc rescale per 32 keys!)
+  // 2. Paired B_K=32 Loop (1 softmax + 1 o_acc rescale per 32 keys)
 #pragma unroll 1
   for (int tile_p = 0; tile_p < total_tiles; tile_p += 2) {
     int sub_valid[2] = {0, 0};
 
-    // Pre-scan BOTH sub-tiles for WG-uniform early -1 skip BEFORE any KV load / unpack / barrier!
+    // Pre-scan BOTH sub-tiles for WG-uniform early -1 skip BEFORE any KV load / unpack / barrier
     for (int sub = 0; sub < 2; ++sub) {
       const int tile_i = tile_p + sub;
       if (tile_i >= total_tiles) {
@@ -219,7 +219,7 @@ void k_sparse_attn_mqa_wmma_v2(
       } else {
         // Uniform scalar check across lane16: use warp vote then store to s_cid in sub-tile load
         // Wait: all 512 threads must agree on sub_valid[sub] -> check via tid < 16? Easier: wave 0 checks?
-        // Actually every thread reads cids[base + lane16] (L1/K$ hit!), so __any is identical across ALL 16 waves!
+        // Actually every thread reads cids[base + lane16] (L1/K$ hit), so __any is identical across ALL 16 waves
         const int cid_chk = (lane16 < cnt) ? cids[base + lane16] : -1;
         sub_valid[sub] = __any(cid_chk >= 0) ? 1 : 0;
         if (!sub_valid[sub] && tid < 16) smem.s_cid[sub * 16 + tid] = -1;
@@ -271,7 +271,7 @@ void k_sparse_attn_mqa_wmma_v2(
       }
       asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-      // QK^T into private f32x8 s_acc (reads s_k_row cleanly before barrier!)
+      // QK^T into private f32x8 s_acc (reads s_k_row cleanly before barrier)
       f32x8 s_acc;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
@@ -291,7 +291,7 @@ void k_sparse_attn_mqa_wmma_v2(
       }
       asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-      // Now s_k_row is dead -> write s_s in the aliased union!
+      // Now s_k_row is dead -> write s_s in the aliased union
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         smem.u.mm.ks.s_s[m_grp][d_grp][(e * 2 + l_half) * 16 + lane16] = s_acc[e];
@@ -315,7 +315,7 @@ void k_sparse_attn_mqa_wmma_v2(
       asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
     }
 
-    // Fused 32-key Online Softmax (1 exp2f pass, 1 o_acc rescale for BOTH tiles!)
+    // Fused 32-key Online Softmax (1 exp2f pass, 1 o_acc rescale for BOTH tiles)
     {
       const bool k0_ok = (sub_valid[0] && smem.s_cid[lane16] >= 0);
       const bool k1_ok = (sub_valid[1] && smem.s_cid[16 + lane16] >= 0);
@@ -350,7 +350,7 @@ void k_sparse_attn_mqa_wmma_v2(
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-    // Single Rescale + Back-to-Back PV0 + PV1!
+    // Single Rescale + Back-to-Back PV0 + PV1
     {
       float al_v[8];
       bool need_rs = false;
@@ -406,7 +406,7 @@ void k_sparse_attn_mqa_wmma_v2(
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
 
-  // 3. Finalize + Pure BF16 NT Store (ZERO FP8 AQ!)
+  // 3. Finalize + Pure BF16 NT Store (ZERO FP8 AQ)
   if (tid < 64) {
     const float sink_v = attn_sink[h0 + tid] * kLog2E;
     const float cur_m = smem.s_m[tid];
@@ -446,7 +446,7 @@ void k_sparse_attn_mqa_wmma_v2(
   }
 }
 
-// B_K=16 sibling (same fused Q-RoPE + NT Q-load + early -1 skip + pure BF16 out, lower LDS = 53,056 B, 4 barriers/tile!)
+// B_K=16 sibling (same fused Q-RoPE + NT Q-load + early -1 skip + pure BF16 out, lower LDS = 53,056 B, 4 barriers/tile)
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(4, 8)))
 void k_sparse_attn_mqa_wmma_v2_bk16(
     uint16_t* __restrict__ out_bf16,
@@ -475,7 +475,7 @@ void k_sparse_attn_mqa_wmma_v2_bk16(
           uint32_t pad[4];
         } s_v_xor[16];
         __align__(16) float    s_s[4][4][256];
-        __align__(16) uint16_t s_p[64][24];   // 48 B/row (16 B aligned!)
+        __align__(16) uint16_t s_p[64][24];   // 48 B/row (16 B aligned)
       } mm;
       __align__(16) uint16_t ep_u16[32][528];
     } u;

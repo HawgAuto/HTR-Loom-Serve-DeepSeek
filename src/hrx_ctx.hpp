@@ -103,7 +103,7 @@ class HrxGraph {
                               const hrx_buffer_ref_t* bindings, size_t binding_count,
                               const void* constants = nullptr, size_t constants_size = 0,
                               uint32_t wx = 0, uint32_t wy = 0, uint32_t wz = 0);
-  // Fork/Join DAG helpers: sibling branches share parent frontier with zero inter-branch barrier!
+  // Fork/Join DAG helpers: sibling branches share parent frontier with zero inter-branch barrier
   void fork_begin();
   void fork_branch();
   void fork_join();

@@ -433,7 +433,7 @@ int main() {
     real_eids.push_back(found);
   }
 
-  // 2) dequant_linear_bf16 across ALL 10 k4 values!
+  // 2) dequant_linear_bf16 across ALL 10 k4 values
   const std::array<int, 10> all_k4 = {4, 5, 6, 7, 8, 10, 12, 14, 16, 20};
   const auto* q13_e = st_moe.find("layers.0.ffn.experts.w13.qweight_pool");
   const auto* sc13_e = st_moe.find("layers.0.ffn.experts.w13.scales");
@@ -581,7 +581,7 @@ int main() {
   }
 
   // 5) moe_routed_decode (T=1, 4, top_k=6) & moe_routed_prefill (T=16, top_k=6)
-  //    Packs 10 experts covering ALL 10 k4 rates: {4,5,6,8,10} REAL from layer_00 + {7,12,14,16,20} SYNTH!
+  //    Packs 10 experts covering ALL 10 k4 rates: {4,5,6,8,10} REAL from layer_00 + {7,12,14,16,20} SYNTH
   {
     constexpr int E = 10, M13 = 4608, N13 = 5120, M2 = 5120, N2 = 2304;
     const int k4_list[E] = {4, 5, 6, 8, 10, 7, 12, 14, 16, 20};
@@ -744,7 +744,7 @@ int main() {
     }
 
     // Step 9B: Direct T=512 c128_kswitch (blk=512) FP64 parity test across k4={4,5,6,8,10}.
-    // Each of e=0..4 receives 198 pairs -> plan_gpu creates BOTH a cnt=128 chunk AND a cnt=70 chunk!
+    // Each of e=0..4 receives 198 pairs -> plan_gpu creates BOTH a cnt=128 chunk AND a cnt=70 chunk
     // Tested both unfused (x_per_slot=0 on w13 + x_per_slot=1 on w2) and fused (w1w3_c128 + w2_c128).
     {
       constexpr int T = 1024, top_k = 2;
@@ -794,7 +794,7 @@ int main() {
           wts[t * top_k + 1] = 0.4f;
         }
       }
-      // Confirm exact counts for e=0..4 are > 128 (so every k4 in {4,5,6,8,10} hits cnt=128 AND cnt>64 tail!)
+      // Confirm exact counts for e=0..4 are > 128 (so every k4 in {4,5,6,8,10} hits cnt=128 AND cnt>64 tail)
       int ecnt[6] = {0, 0, 0, 0, 0, 0};
       for (int32_t eid : ids) if (eid >= 0 && eid < 6) ecnt[eid]++;
       for (int e = 0; e < 5; ++e) {
@@ -847,7 +847,7 @@ int main() {
         for (int m = 0; m < M2; ++m) ref.push_back(acc[m]);
       }
 
-      // Run 1: unfused w13+w2 -> tests c128_kswitch blk=512 with BOTH x_per_slot=0 AND x_per_slot=1!
+      // Run 1: unfused w13+w2 -> tests c128_kswitch blk=512 with BOTH x_per_slot=0 AND x_per_slot=1
       setenv("DSV41_NO_FUSED_W1W3", "1", 1);
       std::memset(by.host_ptr(), 0, y_init.size() * 4);
       k.moe_routed_prefill(ctx, by, bx, layer, bids, bwts, bsxr, bmid, bh, bout,
@@ -861,7 +861,7 @@ int main() {
         if (!check_gate("moe_c128_w512 unfused (x_per_slot=0+1) T=1024", compare_f64(got, ref), 0.999, 5e-2)) ++fails;
       }
 
-      // Run 2: fused w1w3_c128 (Step 9A) + w2 c128_w512 (Step 9B, x_per_slot=1)!
+      // Run 2: fused w1w3_c128 (Step 9A) + w2 c128_w512 (Step 9B, x_per_slot=1)
       unsetenv("DSV41_NO_FUSED_W1W3");
       std::memset(by.host_ptr(), 0, y_init.size() * 4);
       k.moe_routed_prefill(ctx, by, bx, layer, bids, bwts, bsxr, bmid, bh, bout,

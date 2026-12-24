@@ -563,7 +563,7 @@ void EngramReader::init_lru(size_t cache_mib) {
   if (const char* e = std::getenv("DSV41_ENGRAM_L14_PCT"); e && *e) {
     l14_pct = std::max(0, std::min(80, std::atoi(e)));
   }
-  // LM4-packed RAM storage (144 B/row vs 512 B/row BF16 -> ~3.2x more cached rows in same RAM!).
+  // LM4-packed RAM storage (144 B/row vs 512 B/row BF16 -> ~3.2x more cached rows in same RAM).
   // Enabled by default when LM4 tables are active; set DSV41_ENGRAM_PACKED_LM4=0 for legacy BF16 LRU.
   bool packed_lm4 = is_lm4_;
   if (const char* e = std::getenv("DSV41_ENGRAM_PACKED_LM4"); e && *e) {
@@ -598,7 +598,7 @@ void EngramReader::free_lru() {
 void EngramReader::init_uring(int li) {
   free_uring(li);
   struct io_uring_params p {};
-  // Wave 41 (Report #4 §0.2): SINGLE_ISSUER | DEFER_TASKRUN cuts io_uring overhead (with clean fallback)
+  // SINGLE_ISSUER | DEFER_TASKRUN cuts io_uring overhead (with clean fallback)
   p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
   int fd = static_cast<int>(::syscall(__NR_io_uring_setup, 512u, &p));
   if (fd < 0) {
@@ -1023,7 +1023,7 @@ void EngramReader::sub_worker_loop(int ti) {
 void EngramReader::init_sub_pool() {
   stop_sub_pool();
   io_sub_threads_ = 8;
-  io_read_threads_ = 8; // Adaptive: 4 threads for <20k ops (T<=256), 8 threads x QD=256 for large prefill!
+  io_read_threads_ = 8; // Adaptive: 4 threads for <20k ops (T<=256), 8 threads x QD=256 for large prefill
   if (const char* e = std::getenv("DSV41_ENGRAM_IO_THREADS"); e && *e) {
     int v = std::max(1, std::min(kMaxIoSub, std::atoi(e)));
     io_sub_threads_ = std::max(v, 4);
@@ -1291,7 +1291,7 @@ uint8_t* EngramReader::lru_insert(int li, uint64_t key) {
     slot = mv;
     stat_wtinylfu_promotes_.fetch_add(1, std::memory_order_relaxed);
   } else {
-    // Reject window victim (scan protection!): evict win_tail directly; Main 99% untouched!
+    // Reject window victim (scan protection): evict win_tail directly; Main 99% untouched
     const uint64_t old_key = lru.keys[wv];
     list_unlink(lru.win_head, lru.win_tail, wv);
     ht_erase(wv, old_key);
@@ -1556,7 +1556,7 @@ bool EngramReader::load_meta_and_start(const std::string& meta_bin_path, size_t 
     free_lru();
     throw;
   }
-  // Wait for both workers to initialize io_uring on their own threads (required by IORING_SETUP_SINGLE_ISSUER!)
+  // Wait for both workers to initialize io_uring on their own threads (required by IORING_SETUP_SINGLE_ISSUER)
   {
     std::unique_lock<std::mutex> lk(mu_);
     cv_done_.wait(lk, [&]() { return worker_ready_[0] && worker_ready_[1]; });
@@ -1741,7 +1741,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
   const auto& tb = tables_[li];
   if (!tb.valid) throw std::runtime_error("Engram table not initialized");
 
-  // 1. Compute all row indices (lookback stops at start-of-seq OR any DEAD = -1 image token!)
+  // 1. Compute all row indices (lookback stops at start-of-seq OR any DEAD = -1 image token)
   for (int j = 0; j < n; ++j) {
     int p = hist_len - n + j;
     uint64_t rolling = 0;
@@ -1770,7 +1770,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
     }
   }
 
-  // 2. Disjoint per-layer O(1) Hot-Row BF16 LRU probe + flat generation-stamped dedup!
+  // 2. Disjoint per-layer O(1) Hot-Row BF16 LRU probe + flat generation-stamped dedup
   struct MissItem {
     uint64_t row_id;
     size_t first_pos;
@@ -1869,7 +1869,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
   if (nm == 0) return;
 
   // 3. Build cold SSD read ops:
-  //    - LM4_G32_FP16: 1 contiguous 144 B read per row!
+  //    - LM4_G32_FP16: 1 contiguous 144 B read per row
   //    - FP8_E4M3+E8M0: 2 reads per row (256 B weight + 8 B scale)
 
   auto& raw_w = raw_w_buf_[li];
@@ -1896,7 +1896,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
     }
   }
 
-  // 4. On DRAMless HMB NVMe (Lexar NQ790), sorting LBAs collapses NAND-channel parallelism (157 vs 276 KIOPS)!
+  // 4. On DRAMless HMB NVMe (Lexar NQ790), sorting LBAs collapses NAND-channel parallelism (157 vs 276 KIOPS)
   //    Only sort+coalesce when buffered I/O or explicitly requested via DSV41_ENGRAM_SORT=1.
   static const bool env_prof_eng = []() {
     const char* e = std::getenv("DSV41_PROFILE");
@@ -1921,7 +1921,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
   std::vector<std::pair<size_t, size_t>> coal_op_offs;
   const bool do_coal = (tb.is_lm4 && do_sort);
   if (do_coal) {
-    constexpr uint64_t kMaxSpan = 8192u; // merge same/adjacent 4K NVMe pages into 1 io_uring read!
+    constexpr uint64_t kMaxSpan = 8192u; // merge same/adjacent 4K NVMe pages into 1 io_uring read
     coal_ops.reserve(cold_ops.size());
     coal_copies.reserve(cold_ops.size());
     size_t total_buf = 0;
@@ -1977,11 +1977,11 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
     std::memcpy(cc.dst, coal_buf.data() + cc.src_off, cc.len);
   }
   const auto ep_t2 = env_prof_eng ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  // 5. Insert misses into cache + LUT-accelerated dequant to first_pos & duplicates!
+  // 5. Insert misses into cache + LUT-accelerated dequant to first_pos & duplicates
   if (tb.is_lm4) {
     if (packed_lru) {
       // LM4-packed cache: store raw 144 B/row directly (zero slot aliasing even if nm > win_cap),
-      // and skip BF16 decode entirely for prefetch_only!
+      // and skip BF16 decode entirely for prefetch_only
       if (lru_[li].cap > 0) {
         for (size_t i = 0; i < nm; ++i) {
           uint8_t* slot_dst = lru_insert(li, misses[i].row_id);
@@ -2069,7 +2069,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
 }
 
 void EngramReader::worker_loop(int li) {
-  // Initialize io_uring on the owning worker thread so IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN succeeds!
+  // Initialize io_uring on the owning worker thread so IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN succeeds
   init_uring(li);
   worker_fixed_ok_[li] = false;
   worker_fixed_fd0_[li] = -1;
@@ -2128,7 +2128,7 @@ void EngramReader::worker_loop(int li) {
           if (!prefetch_only) data_done_gen_[1] = data_req_gen_[1];
         }
       }
-      // Step 9D: Auto-chain queued next-chunk LRU prefetch as soon as BOTH real-data workers finish!
+      // Step 9D: Auto-chain queued next-chunk LRU prefetch as soon as BOTH real-data workers finish
       if (!prefetch_only && !stop_ && has_queued_pf_ && !l14_deferred_ &&
           done_gen_[0] == req_gen_[0] && done_gen_[1] == req_gen_[1] &&
           worker_err_[0].empty() && worker_err_[1].empty()) {

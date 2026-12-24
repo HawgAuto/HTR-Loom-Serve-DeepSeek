@@ -12,7 +12,7 @@
 namespace dsv41 {
 
 // Stateless Philox-4x32-10 PRNG (Salmon et al., SC11) -> exact open-interval Gumbel(0, 1) noise.
-// 100% bit-identical between gfx1151 GPU and Zen 5 CPU; zero DRAM, zero v_div ops!
+// 100% bit-identical between gfx1151 GPU and Zen 5 CPU; zero DRAM, zero v_div ops
 DSV41_HD uint32_t philox4x32_10_u32(
     uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
     uint32_t k0, uint32_t k1) {
@@ -41,7 +41,7 @@ DSV41_HD uint32_t philox4x32_10_u32(
 }
 
 // Maximum possible Gumbel(0, 1) value under u <= 0.9999999f: -ln(-ln(0.9999999f)) = 16.118096f.
-// Used by Theorem 4 v2 to skip >95% of vocabulary rows without even evaluating Philox!
+// Used by Theorem 4 v2 to skip >95% of vocabulary rows without even evaluating Philox
 constexpr float kMaxPhiloxGumbel = 16.12f;
 
 DSV41_HD float philox_gumbel_f32(

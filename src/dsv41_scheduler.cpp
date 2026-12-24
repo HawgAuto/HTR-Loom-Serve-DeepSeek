@@ -340,7 +340,7 @@ inline void update_deep_sam_state(bool used_sam, int k_eff, int n_acc, int& stre
 std::atomic<float> g_dspark_conf_thresh{-1e9f};  // disabled by default; PAV handles pruning
 std::atomic<bool> g_pav_enabled{true};
 std::atomic<float> g_pav_min_prob{0.22f};
-std::atomic<int> g_dspark_max_batch{4};           // B=4, K=3 -> T=16 sweet spot!
+std::atomic<int> g_dspark_max_batch{4};           // B=4, K=3 -> T=16 sweet spot
 std::atomic<int> g_admit_coalesce_ms{5};
 std::atomic<int> g_admit_coalesce_max_ms{30};
 
@@ -434,7 +434,7 @@ int Dsv41Scheduler::effective_k_for_batch(int B) const {
   const int max_batch = g_dspark_max_batch.load(std::memory_order_relaxed);
   if (cfg_k <= 0 || !eng_.dspark_ready() || B > max_batch) return 0;
   if (B <= 1) return std::min(cfg_k, 5);
-  if (B <= 4) return std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary!
+  if (B <= 4) return std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary
   if (B <= 8) return std::min(cfg_k, 2);
   return std::min(cfg_k, 1);
 }
@@ -947,14 +947,14 @@ GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const Tok
   job->sp.top_k = req.top_k;
   job->sp.seed = req.seed;
 
-  // Wave 5.5 P1: Fix seed==0 collision via explicit has_seed bool!
+  // Fix seed==0 collision via explicit has_seed bool
   const uint64_t eff_seed = req.has_seed ? req.seed : fresh_random_seed();
   job->rng = htr::SamplerRng(eff_seed);
   job->dice_lo = static_cast<uint32_t>(eff_seed & 0xFFFFFFFFULL);
   job->dice_hi = static_cast<uint32_t>(eff_seed >> 32);
   job->branch_id = next_branch_id_.fetch_add(1u, std::memory_order_relaxed);
 
-  // Copy extended Wave 5.5 sampling fields when present in SamplerParams.
+  // Copy extended sampling fields when present in SamplerParams.
   if constexpr (HasSamplerPenalties<htr::SamplingParams>) {
     job->sp.min_p = req.min_p;
     job->sp.repetition_penalty = req.repetition_penalty;
@@ -1167,7 +1167,7 @@ bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
     return false;
   }
 
-  // Wave 5.5 P1: Suppress stop_strings BEFORE emitting so matched stop suffix never leaks!
+  // Suppress stop_strings BEFORE emitting so matched stop suffix never leaks
   if (job->max_stop_len > 0) {
     const std::string piece = tok_.decode_token_bytes(tok, false);
     const std::string combined = job->holdback_text + piece;
@@ -1274,7 +1274,7 @@ bool Dsv41Scheduler::maybe_force_close_think(const std::shared_ptr<Job>& job,
   const int f_len = static_cast<int>(job->forced_close_ids.size());
   const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
   const int rem_ctx = eng_.max_seq_len() - job->cur_pos;
-  // Wave 5.5 P0 fix: check capacity BEFORE clearing job->in_think = false!
+  // Check capacity BEFORE clearing job->in_think = false
   if (rem_tok <= f_len || rem_ctx <= f_len + 1) return true;
   job->in_think = false;
 
@@ -2062,7 +2062,7 @@ void Dsv41Scheduler::worker_loop() {
           continue;
         }
 
-        // YOCO-Split chunked prefill: enqueue as PREFILL instead of blocking active decode!
+        // YOCO-Split chunked prefill: enqueue as PREFILL instead of blocking active decode
         if constexpr (HasStepMixedYoco<Dsv41Engine>) {
           if (has_active_decode && prompt_n > chunk_t) {
             const int est_cached = (prefix_cache_ && prefix_cache_->enabled())
@@ -2205,11 +2205,11 @@ void Dsv41Scheduler::worker_loop() {
     }
     active.clear();
 
-    // Sarathi YOCO-Split piggyback step: L00..L19 runs [chunk_t | B_dec], L20..L39 runs B_dec (+ final ced_tail)!
+    // Sarathi YOCO-Split piggyback step: L00..L19 runs [chunk_t | B_dec], L20..L39 runs B_dec (+ final ced_tail)
     if constexpr (HasStepMixedYoco<Dsv41Engine>) {
       if (!pf_jobs.empty()) {
         const int chunk_t = prefill_chunk_t_.load(std::memory_order_relaxed);
-        // Process 1 active chunked prefill job at a time (keeps CED stash at 5.0 MiB exact!).
+        // Process 1 active chunked prefill job at a time (keeps CED stash at 5.0 MiB exact).
         auto& pf = pf_jobs[0];
         const int prompt_n = static_cast<int>(pf->req.prompt_ids.size());
         const int take_t = std::min(chunk_t, prompt_n - pf->pf_pos);
@@ -2248,7 +2248,7 @@ void Dsv41Scheduler::worker_loop() {
         sm.prefill_computed.fetch_add(static_cast<uint64_t>(take_t), std::memory_order_relaxed);
         sm.prefill_ns.fetch_add(pf_ns, std::memory_order_relaxed);
 
-        // Emit all piggybacked decode tokens immediately!
+        // Emit all piggybacked decode tokens immediately
         for (int i = 0; i < n_dec; ++i) {
           auto& dj = dec_jobs[static_cast<size_t>(i)];
           dj->cur_pos += 1;
@@ -2420,8 +2420,8 @@ void Dsv41Scheduler::worker_loop() {
     }
 
     // 3) Multi-slot continuous batching (B >= 2):
-    //    When verify_batch is available and B <= max_batch (e.g. B=4, K=3 -> T=16 sweet spot!),
-    //    draft per slot then verify ALL B*(1+K) tokens in ONE batched forward pass!
+    //    When verify_batch is available and B <= max_batch (e.g. B=4, K=3 -> T=16 sweet spot),
+    //    draft per slot then verify ALL B*(1+K) tokens in ONE batched forward pass
     if constexpr (HasVerifyBatch<Dsv41Engine>) {
       if (k_tier > 0 && eng_.dspark_ready()) {
         std::vector<std::vector<int32_t>> b_drafts(static_cast<size_t>(B));

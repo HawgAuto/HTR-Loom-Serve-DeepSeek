@@ -1,4 +1,4 @@
-// Swarm Attn Batch 1: RoPE-CW, Fused mHC, Exact-BMW-CSA2 v2 (gfx1151, Wave32)
+// Attention Batch 1: RoPE-CW, Fused mHC, Exact-BMW-CSA2 v2 (gfx1151, Wave32)
 amdgpu.target<gfx1151> @htr_gfx1151 {subgroup_size = 32}
 
 low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dsv41_rope_cw_check_loom(

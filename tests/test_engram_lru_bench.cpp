@@ -177,8 +177,8 @@ bool run_test_bit_exact_and_churn(const fs::path& work_dir, const std::string& m
 
   // Build 3 deterministic sequences:
   // - seq_small (64 tokens, fits in cache)
-  // - seq_par   (256 tokens = 6,144 rows/layer -> triggers 8-thread parallel LM4 hit decode!)
-  // - seq_churn (600 unique tokens = 14,400 rows/layer -> 3x larger than 1 MiB cache -> heavy evictions!)
+  // - seq_par   (256 tokens = 6,144 rows/layer -> triggers 8-thread parallel LM4 hit decode)
+  // - seq_churn (600 unique tokens = 14,400 rows/layer -> 3x larger than 1 MiB cache -> heavy evictions)
   auto make_seq = [](int n, uint64_t seed) {
     std::vector<int32_t> v(n);
     for (int i = 0; i < n; ++i) {
@@ -218,7 +218,7 @@ bool run_test_bit_exact_and_churn(const fs::path& work_dir, const std::string& m
   run_seq(oracle, seq_small, ref_s0, ref_s1);
   run_seq(oracle, seq_par, ref_p0, ref_p1);
   run_seq(oracle, seq_churn, ref_c0, ref_c1);
-  // Sanity: ensure non-zero reference data!
+  // Sanity: ensure non-zero reference data
   uint64_t nz = 0;
   for (uint16_t b : ref_s0) if (b != 0) nz++;
   if (nz < ref_s0.size() / 4) {
@@ -264,7 +264,7 @@ bool run_test_bit_exact_and_churn(const fs::path& work_dir, const std::string& m
       bool eq2 = (g0 == ref_s0 && g1 == ref_s1);
       bool hot_ok = (h_after - h_before == static_cast<uint64_t>(seq_small.size()) * 24u * 2u);
 
-      // Cold + Hot parallel hit-decode (256 tokens = 6,144 rows/layer >= 1024 threshold!)
+      // Cold + Hot parallel hit-decode (256 tokens = 6,144 rows/layer >= 1024 threshold)
       run_seq(r, seq_par, g0, g1);
       bool eq3 = (g0 == ref_p0 && g1 == ref_p1);
       const uint64_t hp0 = r.lru_hits();
@@ -298,7 +298,7 @@ bool run_test_bit_exact_and_churn(const fs::path& work_dir, const std::string& m
       dsv41::EngramReader rp;
       rp.init_dir(sim_dir.string(), meta_bin, 16);
       rp.prefetch_hint(tails.data(), 6);
-      // Immediately start real read (waits for prefetch to finish, then should be 100% cache hits!)
+      // Immediately start real read (waits for prefetch to finish, then should be 100% cache hits)
       rp.start_read_batch_tails_async(tails.data(), 6);
       auto pt0 = rp.wait_and_get(0);
       auto pt1 = rp.wait_and_get(1);
@@ -314,7 +314,7 @@ bool run_test_bit_exact_and_churn(const fs::path& work_dir, const std::string& m
       all_ok = all_ok && ok16;
     }
 
-    // 2) Tiny cache (1 MiB) heavy eviction/promotion/rejection churn stress test (forces >50K evictions!)
+    // 2) Tiny cache (1 MiB) heavy eviction/promotion/rejection churn stress test (forces >50K evictions)
     {
       dsv41::EngramReader rc;
       if (!rc.init_dir(sim_dir.string(), meta_bin, 1)) {
@@ -363,7 +363,7 @@ bool run_test_scan_resistance(const fs::path& work_dir, const std::string& meta_
   std::vector<int32_t> hot_toks(120);
   for (int i = 0; i < 120; ++i) hot_toks[i] = 500 + i * 7;
 
-  // Adversarial cold 1-hit longdoc scan: 4,000 unique tokens (~96,000 unique rows/layer > 6x cache!)
+  // Adversarial cold 1-hit longdoc scan: 4,000 unique tokens (~96,000 unique rows/layer > 6x cache)
   std::vector<int32_t> cold_scan(4000);
   for (int i = 0; i < 4000; ++i) cold_scan[i] = 20000 + i * 19;
 
@@ -388,7 +388,7 @@ bool run_test_scan_resistance(const fs::path& work_dir, const std::string& meta_
       (void)r.wait_and_get(0);
       (void)r.wait_and_get(1);
     }
-    // Re-query hot decode set and measure exact retention!
+    // Re-query hot decode set and measure exact retention
     const uint64_t h0 = r.lru_hits();
     const uint64_t m0 = r.lru_misses();
     r.reset_history();
@@ -473,7 +473,7 @@ void run_bench_hit_latency(const fs::path& work_dir, const std::string& meta_bin
 }
 
 // ============================================================================
-// Benchmark D: Real 1,200-Prompt Stage 2 Trace (768,973 real DeepSeek tokens!)
+// Benchmark D: Real 1,200-Prompt Stage 2 Trace (768,973 real DeepSeek tokens)
 // ============================================================================
 struct PromptRec {
   uint32_t dom;
@@ -674,7 +674,7 @@ void run_bench_stage2_trace(const fs::path& work_dir, const std::string& meta_bi
               static_cast<unsigned long long>(total_toks * 48ull));
 
   // Step 1: Real EngramReader io_uring end-to-end A/B on first 160 stratified prompts (40/domain, 2 passes)
-  //         so we verify real EngramReader hits/dedups/misses directly with zero syscall timeout!
+  //         so we verify real EngramReader hits/dedups/misses directly with zero syscall timeout
   const size_t e2e_n = std::min<size_t>(160, prompts.size());
   EnvGuard g1("DSV41_ENGRAM_NO_ODIRECT", "1");
   EnvGuard g2("DSV41_ENGRAM_ALLOW_BUFFERED", "1");
@@ -754,7 +754,7 @@ void run_bench_stage2_trace(const fs::path& work_dir, const std::string& meta_bi
   }
   fs::remove_all(sim_dir);
 
-  // Step 2: Full 1,200-prompt x 2-pass exact cache-policy sweep (73.8M real Engram lookups, zero syscall overhead!)
+  // Step 2: Full 1,200-prompt x 2-pass exact cache-policy sweep (73.8M real Engram lookups, zero syscall overhead)
   // Uses the EXACT same row-hash, capacity sizing, open-addressed HT, 4-bit CMS, and W-TinyLFU transitions as EngramReader.
   std::printf("\n  [D.2] Full 1,200-Prompt x 2-Pass Sweep (73.8M real lookups across 512 MiB -> 5120 MiB):\n");
   MetaCpu meta;
@@ -884,9 +884,9 @@ void run_bench_stage2_trace(const fs::path& work_dir, const std::string& meta_bi
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string meta_bin = "/home/hawg/work/dsv41-loom-serve/build/engram_meta.bin";
-  std::string trace_path = "/home/hawg/.hermes/cache/scratch/stage2_real_prompts_toks.bin";
-  std::string scratch_dir = "/home/hawg/.hermes/cache/scratch/engram_lru_test";
+  std::string meta_bin = "build/engram_meta.bin";
+  std::string trace_path;  // optional; pass --trace FILE
+  std::string scratch_dir = "build/engram_lru_test";
   bool skip_trace = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];

@@ -1,4 +1,4 @@
-// Focused reproducer for prefill_batch_slots vs prefill_slot divergence (Wave 6).
+// Focused reproducer for prefill_batch_slots vs prefill_slot divergence.
 // Usage: test_prefill_batch_repro [--engram] [--B 16] [--len 65] [--reps 2] [--swap]
 //                                 [--serial-only] [--batch-only] [--ced-tail N]
 #include "dsv41_engine.hpp"

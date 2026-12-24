@@ -34,7 +34,7 @@ struct Dsv41EngineOptions {
   size_t engram_lru_mib = 512;
   bool use_graph = true;
   int dspark_k = 0; // 0 = disabled (saves ~3.55 GiB); 1..5 = load draft/mtp_00..02
-  int ced_tail = -1; // -1 = read DSV41_CED_TAIL env (default 128); 0 = full-40L exact
+  int ced_tail = -1; // -1 = read DSV41_CED_TAIL env (default 256); 0 = full-40L exact
 };
 
 // Optional per-stage FP64 verification dump callback.
@@ -127,7 +127,7 @@ class Dsv41Engine {
 
   // Single-pass speculative/Deep-SAM verify of `K_plus_1` tokens on `slot` (1 <= K_plus_1 <= 48).
   // Writes out_logits_k1[i * VOCAB_SIZE .. (i+1) * VOCAB_SIZE) for all i in [0..K_plus_1).
-  // Set defer_dspark_seed=true when caller invokes dspark_seed_after_verify() after rollback (#75).
+  // Set defer_dspark_seed=true when caller invokes dspark_seed_after_verify() after rollback.
   void verify_slot(int slot, const int32_t* tokens, int K_plus_1, float* out_logits_k1,
                    bool defer_dspark_seed = false);
 
@@ -147,16 +147,16 @@ class Dsv41Engine {
                              int32_t* draft_toks, float* draft_conf,
                              uint32_t branch_id = 0u);
 
-  // Wave 5 Lane 2 (#75): post-verify DSpark KV seed (accepted+1 only) + FrSpec OOV tracker.
+  // post-verify DSpark KV seed (accepted+1 only) + FrSpec OOV tracker.
   void dspark_seed_after_verify(int slot, int accepted_plus_1);
   void dspark_note_emitted_token(int slot, int32_t tok);
 
-  // Wave 5 Lane 2: Single-pass fused ragged batched speculative verify (T = sum(lens),
-  // e.g. B=2..4, K=3 -> T=8..16 t16_soa WMMA sweet spot!).
+  // Single-pass fused ragged batched speculative verify (T = sum(lens),
+  // e.g. B=2..4, K=3 -> T=8..16 t16_soa WMMA sweet spot).
   void verify_batch(const int* slots, const int32_t* const* toks, const int* lens,
                     int B, float* out_logits, bool defer_dspark_seed = false);
 
-  // Wave 5 Lane 3: Sarathi YOCO-split chunked prefill + decode piggybacking.
+  // Sarathi YOCO-split chunked prefill + decode piggybacking.
   // L00..L19 (+ L20 comp) runs [chunk_t | n_dec]; L20..L39 runs only n_dec (+ final chunk ced_tail).
   void step_mixed_yoco(const int* pf_slots, const int32_t* const* pf_toks,
                        const int* pf_pos, const int* pf_lens, const int* pf_is_last,

@@ -32,12 +32,12 @@ void launch_mxfp4_batch_w1w3(
     float* gate_batch, float* up_batch, const uint16_t* x_bf16,
     const MxExpertBatch& batch, int N, int K, hipStream_t stream);
 
-// Fused SwiGLU + block-32 FP8 activation quant over `rows` rows of width `N` (1 launch!)
+// Fused SwiGLU + block-32 FP8 activation quant over `rows` rows of width `N` (1 launch)
 void launch_swiglu_actquant_bf16(
     uint16_t* mid_bf16, const float* gate_f32, const float* up_f32,
     const float* route_w, int rows, int N, float limit, hipStream_t stream);
 
-// Batched multi-expert W2 scatter-accum for T=1 (1 launch, zero atomics, deterministic!)
+// Batched multi-expert W2 scatter-accum for T=1 (1 launch, zero atomics, deterministic)
 void launch_mxfp4_batch_w2_accum_t1(
     float* y_acc_f32, const uint16_t* mid_batch_bf16,
     const MxExpertBatch& batch, int N, int K, hipStream_t stream);
@@ -65,7 +65,7 @@ void launch_fp8_gemv(
     int T, int N, int K, bool out_bf16, bool accum_y,
     hipStream_t stream);
 
-// Dual FP8 GEMV in 1 launch (grid.y = 2) for shared_expert w1 + w3!
+// Dual FP8 GEMV in 1 launch (grid.y = 2) for shared_expert w1 + w3
 void launch_fp8_dual_gemv(
     float* y0_f32, float* y1_f32, const uint16_t* x_bf16,
     const uint8_t* w0_code, const uint8_t* w0_scale,
@@ -139,7 +139,7 @@ void launch_add_f32_to_bf16(uint16_t* dst_bf16, const float* src_f32, size_t n, 
 void launch_f32_to_bf16(uint16_t* dst_bf16, const float* src_f32, size_t n, hipStream_t stream);
 
 // Router: logits[T, E] f32 + bias[E] f32 -> topk_idx[T, K] i32, topk_w[T, K] f32
-// Also outputs top `n_pred` ranked indices for next-layer prefetch & credit!
+// Also outputs top `n_pred` ranked indices for next-layer prefetch & credit
 void launch_router_topk(
     int32_t* topk_idx, float* topk_w, int32_t* rank_idx,
     const float* logits, const float* bias,
@@ -172,27 +172,27 @@ void launch_scatter_add_weighted_f32(
     const int32_t* row_idxs, const float* weights,
     int n_rows, int D, hipStream_t stream);
 
-// Certified 6-bit Output Head Screen (100% mathematically bit-exact greedy argmax!)
+// Certified 6-bit Output Head Screen (100% mathematically bit-exact greedy argmax)
 // Builds packed 6-bit (lo4 + hi2) weights, BF16 block-32 scales, and exact per-row L2 error bounds on GPU.
 void launch_build_head_6bit(
     uint8_t* w_lo4, uint8_t* w_hi2, uint16_t* w_scale_bf16, float* row_err_l2,
     const uint16_t* head_w_bf16, int V, int D, hipStream_t stream);
 
-// Certified 6-bit screen + exact BF16 verification of surviving candidates -> exact argmax token id!
+// Certified 6-bit screen + exact BF16 verification of surviving candidates -> exact argmax token id
 void launch_head_certified_argmax(
     int32_t* out_id, float* scratch_bounds, int32_t* scratch_cands, int32_t* scratch_cnt,
     const uint16_t* x_bf16, const uint16_t* head_w_bf16,
     const uint8_t* w_lo4, const uint8_t* w_hi2, const uint16_t* w_scale_bf16, const float* row_err_l2,
     int V, int D, hipStream_t stream);
 
-// Multi-row (T=1..8) certified 6-bit exact argmax reading 0.50 GiB ONCE for all T rows!
+// Multi-row (T=1..8) certified 6-bit exact argmax reading 0.50 GiB ONCE for all T rows
 void launch_head_certified_argmax_multi(
     int32_t* out_ids, float* scratch_bounds, int32_t* scratch_cands, int32_t* scratch_cnt,
     const uint16_t* x_bf16, const uint16_t* head_w_bf16,
     const uint8_t* w_lo4, const uint8_t* w_hi2, const uint16_t* w_scale_bf16, const float* row_err_l2,
     int T, int V, int D, hipStream_t stream);
 
-// Multi-row (T=1..8) fast 6-bit logits for DSpark-5 drafting (2.64x less DRAM traffic!)
+// Multi-row (T=1..8) fast 6-bit logits for DSpark-5 drafting (2.64x less DRAM traffic)
 void launch_head_logits_6bit_multi(
     float* out_logits, float* scratch_xstats,
     const uint16_t* x_bf16,
@@ -269,7 +269,7 @@ void launch_dspark_conf(float* out_conf, const uint16_t* conf_proj,
                         const uint16_t* x_bf16, const uint16_t* markov_emb,
                         int D, int R, hipStream_t stream);
 
-// Zero-copy GPU <-> XDNA 2 NPU K128_VSW pack & unpack (operates directly on hipHostRegister NPU UMA!)
+// Zero-copy GPU <-> XDNA 2 NPU K128_VSW pack & unpack (operates directly on hipHostRegister NPU UMA)
 void launch_npu_pack_x_k128(
     int8_t* dst_x, float* out_x_sc, const uint16_t* x_bf16,
     int M_actual, int N_pad, int K, bool use_ret_x, hipStream_t stream);

@@ -815,7 +815,7 @@ PrefixLookupResult Dsv41PrefixCache::lookup_longest_handles(
 }
 
 // -----------------------------------------------------------------------------
-// NVMe Tier-2: O_DIRECT + raw io_uring (ZERO std::fopen / setvbuf / page cache!)
+// NVMe Tier-2: O_DIRECT + raw io_uring (ZERO std::fopen / setvbuf / page cache)
 // -----------------------------------------------------------------------------
 bool Dsv41PrefixCache::ensure_disk_io_locked(size_t staging_bytes) {
   if (staging_bytes < kDiskPagePaddedBytes) staging_bytes = kDiskPagePaddedBytes;

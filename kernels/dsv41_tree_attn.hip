@@ -1,5 +1,5 @@
 // Exact gfx1151 Tree Verification Kernels for DeepSeek-V4.1-Flash (T <= 16).
-// Zero LDS, zero workgroup barriers, 1 Wave32 per (head, tree_node) with 16 dims/lane!
+// Zero LDS, zero workgroup barriers, 1 Wave32 per (head, tree_node) with 16 dims/lane
 // Matches k_sparse_attn_mqa_wmma_v2 + compressor_pool2 + RoPE bit-for-bit.
 
 #include <hip/hip_runtime.h>
@@ -93,7 +93,7 @@ __device__ __forceinline__ float wave32_sum(float x) {
 }  // namespace
 
 // 1. Tree-depth RoPE inplace on [T, H, D] BF16 (last rope_dim=64 dims, pair-interleaved (2k, 2k+1)).
-//    Grid: (H, T, 1), Block: (32, 1, 1) — each lane handles 1 pair (2k, 2k+1) of rope_dim=64!
+//    Grid: (H, T, 1), Block: (32, 1, 1) — each lane handles 1 pair (2k, 2k+1) of rope_dim=64
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(32, 32)))
 void k_rope_tree_inplace(
     uint16_t* __restrict__ x_bf16,
@@ -117,7 +117,7 @@ void k_rope_tree_inplace(
 }
 
 // 2. Exact Tree Sparse Attention (SWA prefix + masked tree SWA + NVFP4 prefix comp + masked tree comp + sink).
-//    Grid: (H, T, 1), Block: (32, 1, 1) — each lane owns 16 dims = 1 exact NVFP4 group!
+//    Grid: (H, T, 1), Block: (32, 1, 1) — each lane owns 16 dims = 1 exact NVFP4 group
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(32, 32)))
 void k_sparse_attn_tree_bf16(
     uint16_t* __restrict__ out_bf16,
@@ -146,7 +146,7 @@ void k_sparse_attn_tree_bf16(
   }
 
   float m = attn_sink[h];
-  float l = 1.0f;  // exact online softmax initialized with attn_sink!
+  float l = 1.0f;  // exact online softmax initialized with attn_sink
 
   auto attend_bf16_key = [&](const uint16_t* k_ptr) {
     float kv[16];
@@ -169,7 +169,7 @@ void k_sparse_attn_tree_bf16(
   };
 
   auto attend_nvfp4_key = [&](const uint8_t* slot_ptr) {
-    // Lane owns exact 16-element group `lane`: 8 bytes nibbles at lane*8, 1 scale byte at 256+lane!
+    // Lane owns exact 16-element group `lane`: 8 bytes nibbles at lane*8, 1 scale byte at 256+lane
     const uint8_t* nib_ptr = slot_ptr + lane * 8;
     const float sf = e4m3_u8_to_f32(slot_ptr[256 + lane]);
     float kv[16];
@@ -196,12 +196,12 @@ void k_sparse_attn_tree_bf16(
     m = m_new;
   };
 
-  // 1) Prefix sliding-window keys (unmasked: all committed prefix keys in window!)
+  // 1) Prefix sliding-window keys (unmasked: all committed prefix keys in window)
   //    Clamp oldest prefix keys if depth(t) shifts window beyond SLIDING_WINDOW?
   //    Caller sets exact per-node prefix start via hist_len (for start_pos <= WIN-16 all hist_len valid;
   //    even for start_pos >= WIN, prefix slots [0..hist_len-1] keep exact SLIDING_WINDOW - 1 - depth?
-  //    Let's handle exact window cutoff cleanly: prefix_start = max(0, hist_len - (128 - 1 - depth))!)
-  //    Actually pack prefix_start in high 16 bits of tree_win_mask[t]!!
+  //    Let's handle exact window cutoff cleanly: prefix_start = max(0, hist_len - (128 - 1 - depth)))
+  //    Actually pack prefix_start in high 16 bits of tree_win_mask[t]
   const uint32_t wm_packed = tree_win_mask[t];
   const uint32_t win_bits = wm_packed & 0xFFFFu;
   const int pref_begin = static_cast<int>((wm_packed >> 16) & 0xFFFFu);
@@ -209,7 +209,7 @@ void k_sparse_attn_tree_bf16(
     attend_bf16_key(win_hist + static_cast<size_t>(k) * D + d0);
   }
 
-  // 2) Tree sliding-window keys (masked by ancestor bitmask!)
+  // 2) Tree sliding-window keys (masked by ancestor bitmask)
   for (int u = 0; u < T; ++u) {
     if ((win_bits >> u) & 1u) {
       attend_bf16_key(win_hist + static_cast<size_t>(hist_len + u) * D + d0);
@@ -227,7 +227,7 @@ void k_sparse_attn_tree_bf16(
     }
   }
 
-  // 4) Tree compressed NVFP4 keys (masked by tree_comp_mask!)
+  // 4) Tree compressed NVFP4 keys (masked by tree_comp_mask)
   if (comp_kv_tree != nullptr && tree_comp_mask != nullptr) {
     const uint32_t cm = tree_comp_mask[t];
     for (int u = 0; u < T; ++u) {
@@ -246,7 +246,7 @@ void k_sparse_attn_tree_bf16(
 }
 
 // 3. Tree cr=2 compressor pool2 + RMSNorm + RoPE + NVFP4 pack for all odd-position tree nodes u in [0..T-1].
-//    Grid: (T, 1, 1), Block: (32, 1, 1) — each lane handles 16 dims (exact 1 NVFP4 group!).
+//    Grid: (T, 1, 1), Block: (32, 1, 1) — each lane handles 16 dims (exact 1 NVFP4 group).
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(32, 32)))
 void k_tree_comp_pack_nvfp4(
     uint8_t* __restrict__ out_nvfp4,        // [T, 288] U8
@@ -256,7 +256,7 @@ void k_tree_comp_pack_nvfp4(
     const float* __restrict__ carry_kv,     // [512] F32 (even slot carry for u==0 when start_pos odd)
     const float* __restrict__ carry_sc,     // [512] F32
     const uint16_t* __restrict__ norm_w,    // [512] BF16 (for cr=2; cr=1 already normed)
-    const float* __restrict__ cos1_tab,     // [max_seq, 32] F32 (freqs_1!)
+    const float* __restrict__ cos1_tab,     // [max_seq, 32] F32 (freqs_1)
     const float* __restrict__ sin1_tab,     // [max_seq, 32] F32
     const int32_t* __restrict__ tree_parents,
     const int32_t* __restrict__ tree_depths,
@@ -266,7 +266,7 @@ void k_tree_comp_pack_nvfp4(
   if (u >= T) return;
 
   const int pos_u = start_pos + tree_depths[u];
-  if (cr == 2 && ((pos_u & 1) == 0)) return;  // even position does not complete a cr=2 pair!
+  if (cr == 2 && ((pos_u & 1) == 0)) return;  // even position does not complete a cr=2 pair
 
   const int d0 = lane * 16;
   float v[16];
@@ -297,7 +297,7 @@ void k_tree_comp_pack_nvfp4(
     }
   }
 
-  // Apply freqs_1 RoPE to last 64 dims (lanes 28..31 -> d0 = 448..511)!
+  // Apply freqs_1 RoPE to last 64 dims (lanes 28..31 -> d0 = 448..511)
   if (lane >= 28) {
     const int rpos = (cr == 2) ? (pos_u - 1) : pos_u;
     const int pair_base = (lane - 28) * 8;
@@ -312,7 +312,7 @@ void k_tree_comp_pack_nvfp4(
     }
   }
 
-  // Quantize 16-element group to exact NVFP4 (e4m3 scale + e2m1 nibbles)!
+  // Quantize 16-element group to exact NVFP4 (e4m3 scale + e2m1 nibbles)
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
@@ -368,9 +368,9 @@ void k_tree_comp_pack_nvfp4(
   }
 }
 
-// 4. WMMA-Accelerated Exact Tree Sparse MQA Attention (B_K=32, 1 WG per tree node across ALL 64 heads!).
+// 4. WMMA-Accelerated Exact Tree Sparse MQA Attention (B_K=32, 1 WG per tree node across ALL 64 heads).
 //    Shares every SWA BF16 + NVFP4 K load across all 64 heads in LDS and computes QK^T & PV on RDNA 3.5 WMMA.
-//    Fuses in-register forward Q-RoPE at pos = start_pos + tree_depths[t]!
+//    Fuses in-register forward Q-RoPE at pos = start_pos + tree_depths[t]
 //    Grid: (H/64, T, 1), Block: (512, 1, 1). LDS = 65,192 B <= 65,536 B.
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(4, 8)))
 void k_sparse_attn_mqa_wmma_tree(
@@ -431,7 +431,7 @@ void k_sparse_attn_mqa_wmma_tree(
   const int d_wave = d_grp * 128;
   const int mh0 = m_grp * 16;
 
-  // 1. Load Q[16x128] via NT loads + fused in-register forward Q-RoPE at tree depth!
+  // 1. Load Q[16x128] via NT loads + fused in-register forward Q-RoPE at tree depth
   const size_t q_stride = static_cast<size_t>(64) * kD;
   const uint16_t* q_tok = q_bf16 + static_cast<size_t>(t) * q_stride;
   const uint16_t* q_row = q_tok + static_cast<size_t>(h0 + mh0 + lane16) * kD + d_wave;
@@ -511,7 +511,7 @@ void k_sparse_attn_mqa_wmma_tree(
   const int din_base  = l_half << 3;
   const int v_swiz_rd = (lane16 >> 1) & 3;
 
-  // 2. Paired B_K=32 Loop (exact same WMMA QK^T + fused softmax + PV as k_sparse_attn_mqa_wmma_v2!)
+  // 2. Paired B_K=32 Loop (exact same WMMA QK^T + fused softmax + PV as k_sparse_attn_mqa_wmma_v2)
 #pragma unroll 1
   for (int tile_p = 0; tile_p < total_tiles; tile_p += 2) {
     int sub_valid[2] = {0, 0};

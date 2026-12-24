@@ -768,7 +768,7 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
   std::vector<OwnedShard> shards;
   shards.reserve(1 + 1 + static_cast<size_t>(load_layers) * 4 + (load_dspark ? Config::NUM_DRAFT_LAYERS : 0));
 
-  // 1. Top unquantized tensors (embed.weight via 15 MiB pread cache; vision.safetensors SKIPPED!)
+  // 1. Top unquantized tensors (embed.weight via 15 MiB pread cache; vision.safetensors SKIPPED)
   {
     shards.emplace_back(model_dir + "/unquantized/top.safetensors");
     const auto& top = shards.back();
@@ -994,7 +994,7 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
                 slab_reqs.size(), slabs_.size(), hugepage_mode);
   }
 
-  // 4. Execute all direct pread jobs in parallel (zero duplicate host copies!).
+  // 4. Execute all direct pread jobs in parallel (zero duplicate host copies).
   const int n_workers = std::max(1, std::min(num_threads, static_cast<int>(jobs.size())));
   std::atomic<size_t> next_job{0};
   std::mutex err_mu;
@@ -1209,7 +1209,7 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
           pools.push_back({&dspark_.layers[static_cast<size_t>(l)].moe.w2, false, l, true});
       }
     }
-    // Fail-fast authoritative .meta validation across all pools BEFORE repacking (zero silent skips!)
+    // Fail-fast authoritative .meta validation across all pools BEFORE repacking (zero silent skips)
     uint32_t model_w13_mask = 0u, model_w2_mask = 0u;
     size_t k7_w13 = 0, k7_w2 = 0, k12_w2 = 0;
     for (const auto& pj : pools) {

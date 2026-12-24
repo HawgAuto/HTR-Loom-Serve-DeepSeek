@@ -7,12 +7,12 @@
 
 namespace dsv41 {
 
-// Wave 45B-3 (Brief #5 §0.4): Zero-Overhead |DSML| TagDispatch Speculative FSM + Tool-Schema Token Trie.
+// Zero-Overhead |DSML| TagDispatch Speculative FSM + Tool-Schema Token Trie.
 // Exact DeepSeek-V4.1-Flash-1214 tokenizer IDs verified against tokenizer.json:
 //   < = 30, ｜DSML｜ = 128825, </ = 1718, " = 4, > = 32, >\n = 1018, ">\n = 3816,
 //    calls = 10699,  invoke = 34756,  parameter = 10767,  name = 2329, =" = 1281,
 //    string = 3418, true = 11476, false = 19836, "> = 3320, EOS = 1.
-// 100% TVD = 0.000000: pure deterministic delta drafter verified by target forward pass!
+// 100% TVD = 0.000000: pure deterministic delta drafter verified by target forward pass
 struct DsmlParamSpec {
   std::vector<int32_t> name_toks;
   bool is_string = true;
@@ -180,14 +180,14 @@ class DsmlTagDispatchFSM {
             reset();
           }
         } else if (tok == kTokLt) {
-          // Another <｜DSML｜ invoke ...> inside same calls block!
+          // Another <｜DSML｜ invoke ...> inside same calls block
           state_ = State::IN_CALLS_HDR;
         }
         break;
     }
   }
 
-  // Propose up to `max_draft` deterministic tokens at 0.00 ms draft cost (TVD = 0.0!).
+  // Propose up to `max_draft` deterministic tokens at 0.00 ms draft cost (TVD = 0.0).
   // Zero-alloc overload reusing caller-owned `out` vector; returns tokens appended.
   int propose(int max_draft, std::vector<int32_t>& out) const {
     out.clear();
@@ -226,7 +226,7 @@ class DsmlTagDispatchFSM {
       }
 
       case State::IN_TOOL_NAME: {
-        // Walk Tool-Schema Token Trie: if 1 unique tool matches name_buf_, burst tool suffix + param header!
+        // Walk Tool-Schema Token Trie: if 1 unique tool matches name_buf_, burst tool suffix + param header
         int match_idx = -1;
         int match_cnt = 0;
         for (int ti = 0; ti < static_cast<int>(tools_.size()); ++ti) {
@@ -327,7 +327,7 @@ class DsmlTagDispatchFSM {
         } else if (last_tok_ == kTokParam) {
           push_seq({kTokGtNl});
         }
-        // Look ahead past </｜DSML｜ parameter>\n using tool schema!
+        // Look ahead past </｜DSML｜ parameter>\n using tool schema
         append_post_param_continuation(out, max_draft);
         break;
       }

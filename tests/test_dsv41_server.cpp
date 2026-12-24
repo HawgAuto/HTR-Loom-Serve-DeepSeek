@@ -262,7 +262,7 @@ void test_openai_anthropic_http(const dsv41::Dsv41Tokenizer& tok) {
             aj.find("content")->arr[2].find("type")->as_string() == "tool_use",
         "anthropic_response_json");
 
-  // 4. Loopback HTTP/1.1 server end-to-end test (CPU mock engine, zero GPU!)
+  // 4. Loopback HTTP/1.1 server end-to-end test (CPU mock engine, zero GPU)
   const std::string mock_reply = "step 1</think>Final answer!";
   const std::vector<int32_t> mock_ids = tok.encode(mock_reply, false);
   dsv41::Dsv41HttpServer srv(
