@@ -5,6 +5,8 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
 ## 0.0.2 — 2026-12-24
 
 - **Prebuilt package:** `make dist` builds a self-contained Linux tarball for `gfx1151` with the server, `libhrx.so`, the GPU kernels and the Engram metadata. No compiler, Bazel, HIP or Python is needed to run it.
+- **Repeatable single-token decode:** fixed a race in `dsv41_mhc_post_t1_loom_bf16` and `_f32`. Each workgroup updates the residual state in place, and one wave could overwrite a channel before another had read it. About 10% of single-token decode steps gave slightly different logits when repeated, which could change greedy output. With the fix, 0 of 6,000 repeated steps differed, at the same speed.
+- **Test fix:** `test_htr_w11_perf` no longer page-faults on undersized MoE plan buffers.
 
 - **Docs and cleanup:** rewrote the README and moved benchmarks, configuration and development notes into `docs/`. The build instructions now use the `htr/gfx1151` HRX branch, because the server does not compile against current upstream HRX. `tools/gen_engram_meta.py` now explains that it needs `tokenizers<1`. Removed unused `src/http_server.*` and `configs/`, and tidied comments; the compiled kernel code is identical when built with the same compilers.
 
