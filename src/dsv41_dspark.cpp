@@ -453,6 +453,37 @@ void Dsv41DSpark::rollback_slot_async(const htr::HrxContext& ctx, int slot, int 
   }
 }
 
+void Dsv41DSpark::capture_win_kv(int slot, int& out_layers, std::vector<uint8_t>& dst) const {
+  out_layers = 0;
+  dst.clear();
+  if (!ready_ || slot < 0 || slot >= max_seqs_ || active_layers_ <= 0) return;
+  const size_t layer_bytes = static_cast<size_t>(Config::SLIDING_WINDOW) * Config::HEAD_DIM * sizeof(uint16_t);
+  dst.resize(static_cast<size_t>(active_layers_) * layer_bytes);
+  for (int dl = 0; dl < active_layers_; ++dl) {
+    const auto& buf = win_kv_[static_cast<size_t>(slot)][static_cast<size_t>(dl)];
+    if (!buf || !buf.host_ptr() || buf.size() < layer_bytes) {
+      dst.clear();
+      return;
+    }
+    std::memcpy(dst.data() + static_cast<size_t>(dl) * layer_bytes, buf.host_ptr(), layer_bytes);
+  }
+  out_layers = active_layers_;
+}
+
+bool Dsv41DSpark::restore_win_kv(int slot, int prefix_len, int num_layers, const std::vector<uint8_t>& src) {
+  if (!ready_ || slot < 0 || slot >= max_seqs_ || active_layers_ <= 0) return false;
+  if (num_layers != active_layers_) return false;
+  const size_t layer_bytes = static_cast<size_t>(Config::SLIDING_WINDOW) * Config::HEAD_DIM * sizeof(uint16_t);
+  if (src.size() < static_cast<size_t>(active_layers_) * layer_bytes) return false;
+  for (int dl = 0; dl < active_layers_; ++dl) {
+    auto& buf = win_kv_[static_cast<size_t>(slot)][static_cast<size_t>(dl)];
+    if (!buf || !buf.host_ptr() || buf.size() < layer_bytes) return false;
+    std::memcpy(buf.host_ptr(), src.data() + static_cast<size_t>(dl) * layer_bytes, layer_bytes);
+  }
+  slot_pos_[static_cast<size_t>(slot)] = prefix_len;
+  return true;
+}
+
 void Dsv41DSpark::reset_all() {
   for (int s = 0; s < max_seqs_; ++s) reset_slot(s);
 }

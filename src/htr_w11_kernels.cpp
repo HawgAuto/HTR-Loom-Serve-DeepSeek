@@ -96,6 +96,14 @@ inline bool t256_dense_enabled() {
   return v;
 }
 
+inline bool t64_dense_small_enabled() {
+  static const bool v = []() {
+    const char* e = std::getenv("DSV41_T64_DENSE");
+    return (!e || !*e) ? true : (std::atoi(e) != 0);
+  }();
+  return v;
+}
+
 inline bool is_woa8_k4(int k4) {
   return k4 == 12 || k4 == 16 || k4 == 20;
 }
@@ -863,8 +871,12 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
   const bool soa_pf_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_pf_) || (w.k4 == 16 && has_soa_k16_pf_));
   const bool soa_gv_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_) || (w.k4 == 16 && has_soa_k16_));
   const bool soa_t16_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_t16_) || (w.k4 == 16 && has_soa_k16_t16_));
-  const bool use_soa_pf_here = soa_pf_ok && iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ &&
-                               fused_wmma_ready_ && T >= 128 && (w.M % 128) == 0 && (w.N % 128) == 0;
+  const bool soa_t64_here = t64_dense_small_enabled() && w.is_soa && T >= 33 && T < 128 &&
+                            ((w.k4 == 20 && has_t64_soa_) || (w.k4 == 16 && has_t64_soa_k16_)) &&
+                            iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ &&
+                            (w.M % 128) == 0 && (w.N % 128) == 0;
+  const bool use_soa_pf_here = ((soa_pf_ok && T >= 128) || soa_t64_here) && iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ &&
+                               fused_wmma_ready_ && (w.M % 128) == 0 && (w.N % 128) == 0;
   if (!use_soa_pf_here && soa_gv_ok && sk_partial_f32_ && (w.M % 64) == 0 && (w.N % 128) == 0) {
     const size_t elem_bytes = out_bf16 ? 2u : 4u;
     const int mt = w.M / 16;
@@ -1053,7 +1065,8 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
           const size_t tx_off = x_off + size_t(t0) * ((x_stride_override > 0) ? size_t(x_stride_override) * 2u : row_bytes_x);
           const size_t ty_off = y_off + size_t(t0) * size_t(w.M) * elem_bytes;
           if (iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ && (w.k4 == 16 || w.k4 == 20) &&
-              tc >= 128 && size_t(tc) <= kIu8MetaElems &&
+              (tc >= 128 || (t64_dense_small_enabled() && tc >= 33 && w.is_soa && ((w.k4 == 20 && has_t64_soa_) || (w.k4 == 16 && has_t64_soa_k16_)))) &&
+              size_t(tc) <= kIu8MetaElems &&
               cap_bytes >= size_t(tc) * size_t(w.N)) {
             hrx_buffer_ref_t rrefs[5] = {
                 x_bf16.ref(tx_off), w.su.ref(), xrot_buf->ref(0),
@@ -1102,7 +1115,7 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
                            frefs, 4, &fc, sizeof(fc), 32u, 1u, 1u);
               continue;
             }
-            if (t64_ok_d && tc <= 128 && w.M == 512) {
+            if (t64_ok_d && ((tc <= 128 && w.M == 512) || (t64_dense_small_enabled() && tc < 128))) {
               const uint32_t gyt64 = static_cast<uint32_t>((tc + 63) / 64);
               ctx.dispatch(mod_t64_soa_, w.k4 == 16 ? "htr_w11_qraw_wmma_t64_iu8_soa_k16" : "htr_w11_qraw_wmma_t64_iu8_soa_k20",
                            static_cast<uint32_t>(w.M / 128), gyt64, 1u,

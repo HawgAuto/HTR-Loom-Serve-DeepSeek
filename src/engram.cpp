@@ -968,7 +968,8 @@ void EngramReader::sub_worker_loop(int ti) {
             const char* e = std::getenv("DSV41_ENGRAM_QD");
             return (e && *e) ? std::max(32, std::min(256, std::atoi(e))) : 0;
           }();
-          const uint32_t qd = env_qd > 0 ? static_cast<uint32_t>(env_qd) : 256u;
+          // 8 threads x QD=128 = 1024 inflight <= NVMe nr_requests (1023), avoiding blk-mq tag contention.
+          const uint32_t qd = env_qd > 0 ? static_cast<uint32_t>(env_qd) : 128u;
           exec_uring_slice(sub_uring_[ti], sub_dontcache_[ti], is_direct,
                            sub_bounce_[ti], ops, n_ops, qd,
                            sub_fixed_ok_[ti], sub_fixed_fd0_[ti], sub_fixed_fd1_[ti],
@@ -1962,7 +1963,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
   auto& exec_ops = do_coal ? coal_ops : cold_ops;
   int used_rth = 1;
   if (!exec_ops.empty() && exec_ops.size() >= 1024 && io_sub_threads_ > 1 && io_read_threads_ > 1) {
-    const int rth = (exec_ops.size() >= 20000) ? io_read_threads_ : std::min(io_read_threads_, 4);
+    const int rth = (exec_ops.size() >= 2048) ? io_read_threads_ : std::min(io_read_threads_, 4);
     used_rth = rth;
     run_sub_parallel(rth, /*mode=*/0, tb.is_direct, exec_ops.data(), exec_ops.size(),
                      nullptr, nullptr, nullptr, nullptr, nullptr, 0);

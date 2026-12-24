@@ -322,7 +322,8 @@ struct EngineAux {
   struct VerifyWinBackup {
     int start_pos = -1;
     int count = 0;
-    std::vector<uint16_t> data; // [NUM_LAYERS, count, HEAD_DIM]
+    int cap_k = 0;
+    htr::HrxBuffer b_data; // GPU UMA [NUM_LAYERS, cap_k, HEAD_DIM] BF16 (async D2D, zero sync!)
   };
   std::vector<VerifyWinBackup> verify_win_bak;
   std::vector<htr::HrxBuffer> cand_mask;
@@ -369,6 +370,10 @@ struct EngineAux {
   };
   static constexpr size_t kMaxPrefillGraphLru = 4;
   std::vector<PrefillGraphEntry> prefill_graphs;
+  // Chunked YOCO CED state for step_mixed_yoco (1 active chunked prefill job at a time).
+  int mixed_ced_slot = -1;
+  int mixed_ced_pos = 0;
+  bool mixed_ced_active = false;
   htr::HrxModule mod_w6_graph_utils;
   bool has_w6_fill_cids = false;
   htr::HrxBuffer b_rope_cos_f32[2];
@@ -392,6 +397,10 @@ struct EngineAux {
   const std::array<int64_t, 4>* next_engram_tails = nullptr;
   int next_engram_n = 0;
   bool moe_skipped_comb_pending = false;
+
+  // Deferred DSpark post-verify seeding (#75) + per-slot row offset in b_main_hiddens_ for verify_batch.
+  bool defer_dspark_seed = false;
+  std::vector<int> verify_batch_row_off;
 
   int pending_graph_t = 1;
   std::array<GraphSetT, kMaxVerifyGraphT + 1> verify_graphs;
@@ -483,6 +492,10 @@ Dsv41Engine::~Dsv41Engine() {
 
 bool Dsv41Engine::dspark_ready() const {
   return dspark_ != nullptr && dspark_->ready();
+}
+
+int Dsv41Engine::dspark_active_layers() const {
+  return dspark_ready() ? dspark_->active_layers() : 0;
 }
 
 bool Dsv41Engine::npu_shared_ready() const {
@@ -1011,6 +1024,11 @@ void Dsv41Engine::reset_slot(int slot) {
   if (static_cast<size_t>(slot) < aux.bmw_valid_slots.size()) {
     aux.bmw_valid_slots[static_cast<size_t>(slot)].fill(0);
   }
+  if (aux.mixed_ced_slot == slot) {
+    aux.mixed_ced_slot = -1;
+    aux.mixed_ced_pos = 0;
+    aux.mixed_ced_active = false;
+  }
   if (static_cast<size_t>(slot) < aux.verify_win_bak.size()) {
     aux.verify_win_bak[static_cast<size_t>(slot)].count = 0;
   }
@@ -1043,20 +1061,21 @@ void Dsv41Engine::rollback_slot(int slot, int n_tokens) {
   // Restore any sliding-window ring slots overwritten by speculative verify_slot() when pos >= SLIDING_WINDOW.
   if (static_cast<size_t>(slot) < aux.verify_win_bak.size()) {
     auto& bak = aux.verify_win_bak[static_cast<size_t>(slot)];
-    if (bak.count > 0) {
+    if (bak.count > 0 && bak.b_data) {
       const int n_layers = weights_.loaded_layers();
       constexpr int WIN = Config::SLIDING_WINDOW;
       constexpr int HD = Config::HEAD_DIM;
       const size_t win_slot_off = static_cast<size_t>(slot) * win_kv_slot_bytes();
       const size_t row_bytes = static_cast<size_t>(HD) * sizeof(uint16_t);
+      const auto* bak_base = static_cast<const uint8_t*>(bak.b_data.host_ptr());
       for (int p = s.cur_pos; p < s.cur_pos + actual; ++p) {
         if (p >= WIN && p >= bak.start_pos && p < bak.start_pos + bak.count) {
           const int bi = p - bak.start_pos;
           const int rslot = p & (WIN - 1);
           const size_t dst_off = win_slot_off + static_cast<size_t>(rslot) * row_bytes;
           for (int l = 0; l < n_layers; ++l) {
-            const uint16_t* src = bak.data.data() +
-                (static_cast<size_t>(l) * static_cast<size_t>(bak.count) + static_cast<size_t>(bi)) * HD;
+            const uint8_t* src = bak_base +
+                (static_cast<size_t>(l) * static_cast<size_t>(bak.cap_k) + static_cast<size_t>(bi)) * row_bytes;
             std::memcpy(static_cast<uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + dst_off,
                         src, row_bytes);
           }
@@ -1121,7 +1140,12 @@ void Dsv41Engine::rollback_slot(int slot, int n_tokens) {
       bv[static_cast<size_t>(k)] = std::min(bv[static_cast<size_t>(k)], valid_k & ~63);
     }
   }
-  if (dspark_) dspark_->rollback_slot(slot, actual);
+  if (dspark_) {
+    const int ds_pos = dspark_->slot_pos(slot);
+    if (ds_pos > s.cur_pos) {
+      dspark_->rollback_slot(slot, ds_pos - s.cur_pos);
+    }
+  }
 }
 
 int Dsv41Engine::slot_pos(int slot) const {
@@ -1343,7 +1367,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     }
   };
 
-  const bool use_g = use_engram_stage && slot == 0 && !hook &&
+  const bool use_g = use_engram_stage && slot >= 0 && !hook &&
                      T >= 1 && T <= kMaxVerifyGraphT &&
                      aux.verify_graphs[static_cast<size_t>(T)].ready;
 
@@ -1469,8 +1493,8 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     const int q_ldy_active = use_q_pad ? (H * HD + 128) : (H * HD);
     aux_q_ldy = q_ldy_active;
     if (use_fused_q_norm_i8) {
-      // Pad q_b ldy 32768 -> 32896 (+256 B) to break 65536 B (2^16) LPDDR5X channel collision + tc=4096!
-      const int kWqBTc = (use_q_pad && T >= 2048) ? 16384 : 1024;
+      // Pad q_b ldy 32768 -> 32896 (+256 B) to break 65536 B (2^16) LPDDR5X channel collision + single-pass wq_b!
+      const int kWqBTc = (use_q_pad && b_htr_sx_.size() >= static_cast<size_t>(T) * static_cast<size_t>(QLR)) ? T : 1024;
       for (int t0 = 0; t0 < T; t0 += kWqBTc) {
         const int tc = std::min(T - t0, kWqBTc);
         const size_t qr_off = static_cast<size_t>(t0) * static_cast<size_t>(QLR) * 2u;
@@ -1936,7 +1960,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
 
     static const int npu_sh_min_t = []() {
       const char* e = std::getenv("DSV41_NPU_SH_MIN_T");
-      return (e && *e) ? std::atoi(e) : 256;
+      return (e && *e) ? std::atoi(e) : 512;
     }();
     const bool use_npu_sh = !hook && npu_sh_ && npu_sh_->can_run(l, T) &&
                             T >= npu_sh_min_t && htr_.use_iu8_moe_prefill() &&
@@ -2149,7 +2173,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
   const int n_layers = weights_.loaded_layers();
   const bool graph_t1 = (T == 1);
   const bool graph_tv = (T >= 2 && T <= kMaxVerifyGraphT && all_logits && htr_.has_moe_dedup());
-  const bool use_graph_3seg = (opts_.use_graph && !hook && slot == 0 &&
+  const bool use_graph_3seg = (opts_.use_graph && !hook && slot >= 0 &&
                                compute_logits && weights_.head().valid() &&
                                !LayerProf::get().enabled &&
                                (graph_t1 || graph_tv));
@@ -2159,7 +2183,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
 
     // Segment 0: L00 (overlaps with Engram L1 async I/O)
     const int s1 = std::min(1, n_layers);
-    forward_layer_range_slot(0, 0, s1, T, start_pos, true, hook);
+    forward_layer_range_slot(slot, 0, s1, T, start_pos, true, hook);
 
     if (engram_.ready() && n_layers > 1 && weights_.layer(1).has_engram) {
       ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O!
@@ -2171,7 +2195,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
 
     // Segment 1: L01..L13 (overlaps with Engram L14 async I/O)
     const int s2 = std::min(14, n_layers);
-    forward_layer_range_slot(0, s1, s2, T, start_pos, true, hook);
+    forward_layer_range_slot(slot, s1, s2, T, start_pos, true, hook);
 
     if (engram_.ready() && n_layers > 14 && weights_.layer(14).has_engram) {
       ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O!
@@ -2182,11 +2206,11 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
     }
 
     // Segment 2: L14..L39 + final head + argmax
-    forward_layer_range_slot(0, s2, n_layers, T, start_pos, true, hook);
+    forward_layer_range_slot(slot, s2, n_layers, T, start_pos, true, hook);
 
-    if (dspark_ready() && n_layers > Config::DSPARK_TARGET_LAYERS[2]) {
+    if (dspark_ready() && !aux.defer_dspark_seed && n_layers > Config::DSPARK_TARGET_LAYERS[2]) {
       dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(),
-                            0, T, start_pos, b_cos_[0], 0);
+                            slot, T, start_pos, b_cos_[0], 0);
     }
 
     ctx_->sync();
@@ -2201,7 +2225,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
 
   forward_layer_range_slot(slot, 0, n_layers, T, start_pos, false, hook);
 
-  if (dspark_ready() && n_layers > Config::DSPARK_TARGET_LAYERS[2]) {
+  if (dspark_ready() && !aux.defer_dspark_seed && n_layers > Config::DSPARK_TARGET_LAYERS[2]) {
     dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(),
                           slot, T, start_pos, b_cos_[0], 0);
   }
@@ -2235,6 +2259,12 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
     ctx_->sync();
   }
   if (LayerProf::get().enabled && !hook) LayerProf::get().dump("slot");
+
+  // Release transient long-prefill candidate mask immediately once GPU has synced (-32 MiB idle GTT).
+  {
+    auto& aux_rel = get_aux(this);
+    if (aux_rel.b_cand_mask_full) aux_rel.b_cand_mask_full.reset();
+  }
 
   st.cur_pos = start_pos + T;
 }
@@ -2343,6 +2373,11 @@ void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>&
                     win_snap->data.data() + static_cast<size_t>(l) * wbytes, wbytes);
       }
     }
+    if (nl >= Config::NUM_LAYERS && dspark_ready() &&
+        win_snap->dspark_layers == dspark_->active_layers() && !win_snap->dspark_data.empty()) {
+      if (ctx_) ctx_->sync();
+      dspark_->restore_win_kv(slot, prefix_len, win_snap->dspark_layers, win_snap->dspark_data);
+    }
   }
   if (prefix_tokens && prefix_len > 0) {
     push_slot_engram_hist(slot, prefix_tokens, prefix_len);
@@ -2364,6 +2399,12 @@ void Dsv41Engine::capture_win_kv(int slot, int num_layers, WinKvSnapshot& dst) c
     std::memcpy(dst.data.data() + static_cast<size_t>(l) * wbytes,
                 static_cast<const uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + woff,
                 wbytes);
+  }
+  dst.dspark_layers = 0;
+  dst.dspark_data.clear();
+  if (nl >= Config::NUM_LAYERS && dspark_ready() &&
+      dspark_->slot_pos(slot) == slots_[static_cast<size_t>(slot)].cur_pos) {
+    dspark_->capture_win_kv(slot, dst.dspark_layers, dst.dspark_data);
   }
 }
 
@@ -3786,6 +3827,11 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
 
     if (do_prof) pr.dump("batch_pf");
 
+    // Release transient prefill-only staging buffers after GPU sync (-32..-289 MiB idle GTT).
+    if (aux.b_cand_mask_full) aux.b_cand_mask_full.reset();
+    if (aux.b_prefill_q_stg) aux.b_prefill_q_stg.reset();
+    if (aux.b_prefill_o_stg) aux.b_prefill_o_stg.reset();
+
     for (int g = 0; g < G; ++g) {
       slots_[static_cast<size_t>(seq_slot[static_cast<size_t>(g)])].cur_pos =
           seq_len[static_cast<size_t>(g)];
@@ -4630,7 +4676,8 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
   }
 }
 
-void Dsv41Engine::verify_slot(int slot, const int32_t* tokens, int K_plus_1, float* out_logits_k1) {
+void Dsv41Engine::verify_slot(int slot, const int32_t* tokens, int K_plus_1, float* out_logits_k1,
+                              bool defer_dspark_seed) {
   if (slot < 0 || slot >= max_seqs_) {
     throw std::runtime_error("Dsv41Engine::verify_slot: slot out of range");
   }
@@ -4639,34 +4686,57 @@ void Dsv41Engine::verify_slot(int slot, const int32_t* tokens, int K_plus_1, flo
   }
   const int sp = slot_pos(slot);
   auto& aux = get_aux(this);
+  if (static_cast<size_t>(slot) >= aux.verify_batch_row_off.size()) {
+    aux.verify_batch_row_off.resize(static_cast<size_t>(max_seqs_), 0);
+  }
+  aux.verify_batch_row_off[static_cast<size_t>(slot)] = 0;
   if (K_plus_1 > 1 && sp + K_plus_1 > Config::SLIDING_WINDOW &&
       static_cast<size_t>(slot) < aux.verify_win_bak.size()) {
-    if (ctx_) ctx_->sync();
+    // Async GPU D2D backup of overwritten ring rows — zero ctx_->sync() & zero CPU uncached UMA reads!
     auto& bak = aux.verify_win_bak[static_cast<size_t>(slot)];
     const int n_layers = weights_.loaded_layers();
     constexpr int WIN = Config::SLIDING_WINDOW;
     constexpr int HD = Config::HEAD_DIM;
+    const size_t row_bytes = static_cast<size_t>(HD) * sizeof(uint16_t);
+    const int need_cap = std::max(16, K_plus_1);
+    if (!bak.b_data || bak.cap_k < K_plus_1) {
+      bak.cap_k = need_cap;
+      bak.b_data = ctx_->alloc_buffer(
+          static_cast<size_t>(n_layers) * static_cast<size_t>(bak.cap_k) * row_bytes, true, true);
+    }
     bak.start_pos = sp;
     bak.count = K_plus_1;
-    bak.data.resize(static_cast<size_t>(n_layers) * static_cast<size_t>(K_plus_1) * HD);
     const size_t win_slot_off = static_cast<size_t>(slot) * win_kv_slot_bytes();
-    const size_t row_bytes = static_cast<size_t>(HD) * sizeof(uint16_t);
-    for (int j = 0; j < K_plus_1; ++j) {
-      const int p = sp + j;
-      if (p < WIN) continue;
-      const int rslot = p & (WIN - 1);
-      const size_t src_off = win_slot_off + static_cast<size_t>(rslot) * row_bytes;
+    const int first_j = (sp < WIN) ? (WIN - sp) : 0;
+    const int n_copy = K_plus_1 - first_j;
+    if (n_copy > 0) {
+      const int r0 = (sp + first_j) & (WIN - 1);
+      const int seg1 = std::min(n_copy, WIN - r0);
+      const int seg2 = n_copy - seg1;
       for (int l = 0; l < n_layers; ++l) {
-        uint16_t* dst = bak.data.data() +
-            (static_cast<size_t>(l) * static_cast<size_t>(K_plus_1) + static_cast<size_t>(j)) * HD;
-        std::memcpy(dst,
-                    static_cast<const uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + src_off,
-                    row_bytes);
+        const size_t l_dst_base =
+            (static_cast<size_t>(l) * static_cast<size_t>(bak.cap_k) + static_cast<size_t>(first_j)) * row_bytes;
+        ctx_->copy_d2d(win_kv_pool_[static_cast<size_t>(l)],
+                       win_slot_off + static_cast<size_t>(r0) * row_bytes,
+                       bak.b_data, l_dst_base,
+                       static_cast<size_t>(seg1) * row_bytes);
+        if (seg2 > 0) {
+          ctx_->copy_d2d(win_kv_pool_[static_cast<size_t>(l)],
+                         win_slot_off,
+                         bak.b_data, l_dst_base + static_cast<size_t>(seg1) * row_bytes,
+                         static_cast<size_t>(seg2) * row_bytes);
+        }
       }
     }
   } else if (static_cast<size_t>(slot) < aux.verify_win_bak.size()) {
     aux.verify_win_bak[static_cast<size_t>(slot)].count = 0;
   }
+  struct DeferGuard {
+    bool& flag;
+    bool prev;
+    ~DeferGuard() { flag = prev; }
+  } dg{aux.defer_dspark_seed, aux.defer_dspark_seed};
+  aux.defer_dspark_seed = defer_dspark_seed;
   forward_chunk_slot(slot, tokens, K_plus_1, slot_pos(slot),
                      true, true, out_logits_k1, {});
 }
@@ -4703,10 +4773,14 @@ int Dsv41Engine::dspark_draft_slot_dice(int slot, int32_t last_tok, int K,
 void Dsv41Engine::dspark_seed_after_verify(int slot, int accepted_plus_1) {
   if (!dspark_ready() || accepted_plus_1 <= 0) return;
   if (slot < 0 || slot >= max_seqs_) return;
+  auto& aux = get_aux(this);
+  const int row_off = (static_cast<size_t>(slot) < aux.verify_batch_row_off.size())
+                          ? aux.verify_batch_row_off[static_cast<size_t>(slot)]
+                          : 0;
   // #75: Seed ONLY the accepted+1 committed tokens (saves streaming rejected drafts through 43.3 MB main_proj+wkv!).
   const int start_pos = std::max(0, slot_pos(slot) - accepted_plus_1);
   dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(),
-                        slot, accepted_plus_1, start_pos, b_cos_[0], 0);
+                        slot, accepted_plus_1, start_pos, b_cos_[0], row_off);
 }
 
 void Dsv41Engine::dspark_note_emitted_token(int slot, int32_t tok) {
@@ -4715,19 +4789,503 @@ void Dsv41Engine::dspark_note_emitted_token(int slot, int32_t tok) {
 }
 
 void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, const int* lens,
-                               int B, float* out_logits) {
+                               int B, float* out_logits, bool defer_dspark_seed) {
   if (B <= 0 || !slots || !toks || !lens) return;
   constexpr int V = Config::VOCAB_SIZE;
   if (B == 1) {
-    verify_slot(slots[0], toks[0], lens[0], out_logits);
+    verify_slot(slots[0], toks[0], lens[0], out_logits, defer_dspark_seed);
     return;
   }
-  // Exact correctness baseline (routes each slot through verify_slot until fused ragged verify graph lands).
-  int row_off = 0;
+
+  int total_T = 0;
+  std::vector<int> row_off(static_cast<size_t>(B), 0);
+  std::vector<int> start_pos(static_cast<size_t>(B), 0);
+  bool any_cm_active = false;
   for (int b = 0; b < B; ++b) {
-    float* dst = out_logits ? (out_logits + static_cast<size_t>(row_off) * V) : nullptr;
-    verify_slot(slots[b], toks[b], lens[b], dst);
-    row_off += lens[b];
+    const int sl = slots[b];
+    const int Tb = lens[b];
+    if (sl < 0 || sl >= max_seqs_) {
+      throw std::runtime_error("Dsv41Engine::verify_batch: slot out of range");
+    }
+    if (Tb < 1 || Tb > 48) {
+      throw std::runtime_error("Dsv41Engine::verify_batch: lens[b] must be in [1, 48]");
+    }
+    const int sp = slot_pos(sl);
+    if (sp + Tb > opts_.max_seq_len) {
+      throw std::runtime_error("Dsv41Engine::verify_batch: sequence exceeds max_seq_len");
+    }
+    row_off[static_cast<size_t>(b)] = total_T;
+    start_pos[static_cast<size_t>(b)] = sp;
+    total_T += Tb;
+    if ((sp + Tb) > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE) {
+      any_cm_active = true;
+    }
+  }
+
+  static const bool no_fused_vb = env_flag_enabled("DSV41_NO_FUSED_VERIFY_BATCH");
+  const int n_layers = weights_.loaded_layers();
+  if (no_fused_vb || total_T > 48 || total_T > max_t_ || any_cm_active || !weights_.head().valid()) {
+    int roff = 0;
+    for (int b = 0; b < B; ++b) {
+      float* dst = out_logits ? (out_logits + static_cast<size_t>(roff) * V) : nullptr;
+      verify_slot(slots[b], toks[b], lens[b], dst, defer_dspark_seed);
+      roff += lens[b];
+    }
+    return;
+  }
+
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int H = Config::NUM_HEADS;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr int QLR = Config::Q_LORA_RANK;
+  constexpr int E = Config::N_ROUTED_EXPERTS;
+  constexpr int K = Config::TOP_K;
+  constexpr int INTER = Config::MOE_INTER_SIZE;
+  constexpr int WIN = Config::SLIDING_WINDOW;
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+  auto& aux = get_aux(this);
+  if (aux.verify_batch_row_off.size() < static_cast<size_t>(max_seqs_)) {
+    aux.verify_batch_row_off.resize(static_cast<size_t>(max_seqs_), 0);
+  }
+
+  const size_t win_row_bytes = static_cast<size_t>(HD) * sizeof(uint16_t);
+  for (int b = 0; b < B; ++b) {
+    const int sl = slots[b];
+    const int Tb = lens[b];
+    const int sp = start_pos[static_cast<size_t>(b)];
+    aux.verify_batch_row_off[static_cast<size_t>(sl)] = row_off[static_cast<size_t>(b)];
+    if (Tb > 1 && sp + Tb > WIN && static_cast<size_t>(sl) < aux.verify_win_bak.size()) {
+      auto& bak = aux.verify_win_bak[static_cast<size_t>(sl)];
+      const int need_cap = std::max(16, Tb);
+      if (!bak.b_data || bak.cap_k < Tb) {
+        bak.cap_k = need_cap;
+        bak.b_data = ctx_->alloc_buffer(
+            static_cast<size_t>(n_layers) * static_cast<size_t>(bak.cap_k) * win_row_bytes, true, true);
+      }
+      bak.start_pos = sp;
+      bak.count = Tb;
+      const size_t win_slot_off = static_cast<size_t>(sl) * win_kv_slot_bytes();
+      const int first_j = (sp < WIN) ? (WIN - sp) : 0;
+      const int n_copy = Tb - first_j;
+      if (n_copy > 0) {
+        const int r0 = (sp + first_j) & (WIN - 1);
+        const int seg1 = std::min(n_copy, WIN - r0);
+        const int seg2 = n_copy - seg1;
+        for (int l = 0; l < n_layers; ++l) {
+          const size_t l_dst_base =
+              (static_cast<size_t>(l) * static_cast<size_t>(bak.cap_k) + static_cast<size_t>(first_j)) * win_row_bytes;
+          ctx_->copy_d2d(win_kv_pool_[static_cast<size_t>(l)],
+                         win_slot_off + static_cast<size_t>(r0) * win_row_bytes,
+                         bak.b_data, l_dst_base,
+                         static_cast<size_t>(seg1) * win_row_bytes);
+          if (seg2 > 0) {
+            ctx_->copy_d2d(win_kv_pool_[static_cast<size_t>(l)],
+                           win_slot_off,
+                           bak.b_data, l_dst_base + static_cast<size_t>(seg1) * win_row_bytes,
+                           static_cast<size_t>(seg2) * win_row_bytes);
+          }
+        }
+      }
+    } else if (static_cast<size_t>(sl) < aux.verify_win_bak.size()) {
+      aux.verify_win_bak[static_cast<size_t>(sl)].count = 0;
+    }
+  }
+
+  ctx_->sync();
+  auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
+  for (int b = 0; b < B; ++b) {
+    weights_.embed().gather_hc_bf16(
+        toks[b], lens[b], Config::HC_MULT,
+        h_dst + static_cast<size_t>(row_off[static_cast<size_t>(b)]) * Config::HC_DIM);
+  }
+
+  const bool eng_on = engram_.ready();
+  if (eng_on) {
+    std::vector<std::array<int64_t, 4>> all_tails;
+    all_tails.reserve(static_cast<size_t>(total_T));
+    for (int b = 0; b < B; ++b) {
+      auto& hist = slots_[static_cast<size_t>(slots[b])].engram_hist;
+      const int Tb = lens[b];
+      for (int t = 0; t < Tb; ++t) {
+        hist.push_back(engram_.compress_token(toks[b][t]));
+        all_tails.push_back(make_tail4(hist));
+      }
+    }
+    engram_.start_read_batch_tails_async(all_tails.data(), total_T);
+  } else {
+    for (int b = 0; b < B; ++b) {
+      push_slot_engram_hist(slots[b], toks[b], lens[b]);
+    }
+  }
+
+  auto fill_vb_cids = [&](const htr::HrxBuffer& buf, int cr) {
+    if (!buf.host_ptr()) return;
+    auto* base = static_cast<int32_t*>(buf.host_ptr());
+    for (int b = 0; b < B; ++b) {
+      const int Tb = lens[b];
+      const int sp = start_pos[static_cast<size_t>(b)];
+      const int comp_len = (sp + Tb) / cr;
+      if (comp_len <= 0 || comp_len > Config::INDEX_TOPK) continue;
+      int32_t* gbase = base + static_cast<size_t>(row_off[static_cast<size_t>(b)]) * Config::INDEX_TOPK;
+      for (int t = 0; t < Tb; ++t) {
+        const int clen = std::min(comp_len, (sp + t + 1) / cr);
+        int32_t* row = gbase + static_cast<size_t>(t) * comp_len;
+        for (int j = 0; j < comp_len; ++j) {
+          row[j] = (j < clen) ? j : -1;
+        }
+      }
+    }
+  };
+  fill_vb_cids(aux.b_prefill_cids_cr2, 2);
+  fill_vb_cids(aux.b_prefill_cids_cr1, 1);
+
+  const bool use_fused_mhc = fused_mhc_enabled(ops_);
+  const bool dsp_on = dspark_ready();
+  static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
+  const size_t x_f16_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D) * 2u;
+
+  const bool use_vg = (opts_.use_graph && total_T >= 2 && total_T <= kMaxVerifyGraphT &&
+                       htr_.has_moe_dedup() && !LayerProf::get().enabled);
+  if (use_vg) {
+    aux.pending_graph_t = total_T;
+    ensure_graphs_slot0();
+  }
+  const bool vg_ready = use_vg && aux.verify_graphs[static_cast<size_t>(total_T)].ready;
+
+  for (int l = 0; l < n_layers; ++l) {
+    const auto& lw = weights_.layer(l);
+    const int cr = Config::compress_ratio(l);
+    const int rope_idx = (cr == 0) ? 0 : 1;
+
+    const int ei = Config::engram_idx(l);
+    if (ei >= 0 && lw.has_engram && eng_on) {
+      ctx_->flush();
+      const auto& rows_bf16 = engram_.wait_and_get(ei);
+      const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
+      if (!engram_.last_used_direct(ei)) {
+        std::memcpy(ein.host_ptr(), rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t));
+      }
+    }
+
+    if (vg_ready) {
+      aux.verify_graphs[static_cast<size_t>(total_T)].pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    } else {
+      if (dsp_on) {
+        const int ti = dspark_target_idx(l);
+        if (ti >= 0) {
+          dspark_->capture_main_h(*ctx_, b_h_, total_T, ti);
+        }
+      }
+
+      if (ei >= 0 && lw.has_engram && eng_on) {
+        const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
+        htr_.dense_linear(*ctx_, b_eng_kv_, 0, ein, 0, lw.eng_wkv,
+                          b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
+        ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, total_T, D, Config::RMS_EPS);
+      }
+
+      const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0);
+      if (!attn_mhc_ready) {
+        ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_attn_fn, total_T, D);
+        ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                                 b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
+                                 total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+      }
+      const auto& prev_pre = (l == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre, lw.attn_norm, total_T, D, Config::RMS_EPS);
+
+      if (!no_msu_f16 && htr_.has_multi_su_f16() && D == 5120 &&
+          b_htr_sx_.size() >= 2u * x_f16_stride) {
+        htr_.rht128_multi_su_2_f16(*ctx_, b_x_, 0,
+                                   lw.wq_a.su, b_htr_sx_, 0,
+                                   lw.wkv.su, b_htr_sx_, x_f16_stride, total_T, D);
+        htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, total_T, true);
+        htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, lw.wkv, total_T, true);
+      } else {
+        htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, total_T, true);
+        htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, total_T, true);
+      }
+      ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, total_T, QLR, Config::RMS_EPS);
+      htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, total_T, true);
+      ops_.rmsnorm(*ctx_, b_kv_, 0, b_kv_, 0, lw.kv_norm, total_T, HD, Config::RMS_EPS);
+    }
+
+    for (int b = 0; b < B; ++b) {
+      const int sl = slots[b];
+      const int Tb = lens[b];
+      const int sp = start_pos[static_cast<size_t>(b)];
+      const int off = row_off[static_cast<size_t>(b)];
+      const size_t q_off_b = static_cast<size_t>(off) * static_cast<size_t>(H) * HD * sizeof(uint16_t);
+      const size_t q_bytes = static_cast<size_t>(Tb) * static_cast<size_t>(H) * HD * sizeof(uint16_t);
+      const size_t kv_off_b = static_cast<size_t>(off) * HD * sizeof(uint16_t);
+      const size_t kv_bytes = static_cast<size_t>(Tb) * HD * sizeof(uint16_t);
+      auto q_sl = b_q_.alias_slice(q_off_b, q_bytes);
+      auto kv_sl = b_kv_.alias_slice(kv_off_b, kv_bytes);
+      auto o_sl = b_attn_o_.alias_slice(q_off_b, q_bytes);
+
+      ops_.rope_inplace(*ctx_, q_sl, 0, b_cos_[rope_idx], Tb, H, HD, Config::ROPE_DIM, sp, 1, false);
+      ops_.rope_inplace(*ctx_, kv_sl, 0, b_cos_[rope_idx], Tb, 1, HD, Config::ROPE_DIM, sp, 1, false);
+
+      const size_t win_slot_off = static_cast<size_t>(sl) * win_kv_slot_bytes();
+      const htr::HrxBuffer* attn_win_buf = &win_kv_pool_[static_cast<size_t>(l)];
+      size_t attn_win_off = win_slot_off;
+      bool attn_win_is_ring = true;
+      int attn_win_base_pos = 0;
+      if (Tb == 1) {
+        ops_.write_window_kv(*ctx_, win_kv_pool_[static_cast<size_t>(l)], kv_sl, 1, HD,
+                             sp, WIN, win_slot_off);
+      } else if (sp == 0) {
+        ops_.write_window_kv(*ctx_, win_kv_pool_[static_cast<size_t>(l)], kv_sl, Tb, HD,
+                             0, WIN, win_slot_off);
+        attn_win_buf = &kv_sl;
+        attn_win_off = 0;
+        attn_win_is_ring = false;
+        attn_win_base_pos = 0;
+      } else {
+        const int hist_len = std::min(sp, WIN - 1);
+        const int win_base_pos = sp - hist_len;
+        ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_kv_pool_[static_cast<size_t>(l)], win_slot_off,
+                              kv_sl, 0, hist_len, Tb, HD, win_base_pos, WIN);
+        ops_.write_window_kv(*ctx_, win_kv_pool_[static_cast<size_t>(l)], kv_sl, Tb, HD,
+                             sp, WIN, win_slot_off);
+        attn_win_buf = &aux.b_win_hist;
+        attn_win_off = 0;
+        attn_win_is_ring = false;
+        attn_win_base_pos = win_base_pos;
+      }
+
+      const htr::HrxBuffer* comp_kv_ptr = nullptr;
+      const htr::HrxBuffer* comp_idx_ptr = nullptr;
+      size_t comp_slot_off = 0;
+      size_t cidx_off = 0;
+      int n_comp_sel = 0;
+
+      if (cr > 0) {
+        const int kv_src = Config::kv_source_idx(l);
+        const int end_pos = sp + Tb;
+        const int comp_len = end_pos / cr;
+        comp_slot_off = static_cast<size_t>(sl) * comp_kv_slot_bytes(kv_src);
+        const size_t idx_k_slot_off = static_cast<size_t>(sl) * idx_k_slot_bytes(kv_src);
+        const size_t carry_slot_off = static_cast<size_t>(sl) * comp_carry_slot_bytes();
+        comp_kv_ptr = &comp_kv_pool_[static_cast<size_t>(kv_src)];
+
+        int lat_count = 0;
+        const int lat_start_slot = sp / cr;
+        if (lw.has_compressor) {
+          const size_t x_off_b = static_cast<size_t>(off) * D * sizeof(uint16_t);
+          if (cr == 1) {
+            ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, x_off_b, lw.comp_wkv, 0, Tb, HD, D, true);
+            ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw.comp_norm, Tb, HD, Config::RMS_EPS);
+            lat_count = Tb;
+          } else {
+            ops_.bf16_linear(*ctx_, b_comp_kv_f32_, 0, b_x_, x_off_b, lw.comp_wkv, 0, Tb, HD, D, false);
+            ops_.bf16_linear(*ctx_, b_comp_sc_f32_, 0, b_x_, x_off_b, lw.comp_wgate, 0, Tb, HD, D, false);
+            const int has_carry = (sp & 1);
+            const int avail = has_carry + Tb;
+            lat_count = avail / 2;
+            if (lat_count > 0) {
+              ops_.compressor_pool2_batch(*ctx_, b_comp_lat_, 0, b_comp_kv_f32_, b_comp_sc_f32_,
+                                          comp_carry_kv_pool_[static_cast<size_t>(kv_src)],
+                                          comp_carry_sc_pool_[static_cast<size_t>(kv_src)],
+                                          lw.comp_norm, lat_count, has_carry, HD, Config::RMS_EPS,
+                                          carry_slot_off);
+            }
+            const int t_begin = std::max(0, Tb - 2 * kCarryRingSlots);
+            const size_t vec_bytes = static_cast<size_t>(HD) * sizeof(float);
+            if (ops_.has_snapshot_carry_ring() && t_begin < Tb) {
+              ops_.snapshot_carry_ring(
+                  *ctx_,
+                  aux.carry_kv_ring[static_cast<size_t>(sl)][static_cast<size_t>(kv_src)],
+                  aux.carry_sc_ring[static_cast<size_t>(sl)][static_cast<size_t>(kv_src)],
+                  b_comp_kv_f32_, b_comp_sc_f32_,
+                  t_begin, Tb, sp, HD, kCarryRingSlots - 1);
+              for (int t = t_begin; t < Tb; ++t) {
+                const int p = sp + t;
+                if ((p & 1) == 0) {
+                  const int rslot = (p >> 1) & (kCarryRingSlots - 1);
+                  aux.carry_ring_pos[static_cast<size_t>(sl)][static_cast<size_t>(rslot)] = p;
+                }
+              }
+            } else {
+              for (int t = t_begin; t < Tb; ++t) {
+                const int p = sp + t;
+                if ((p & 1) == 0) {
+                  const int rslot = (p >> 1) & (kCarryRingSlots - 1);
+                  ctx_->copy_d2d(b_comp_kv_f32_, static_cast<size_t>(t) * vec_bytes,
+                                 aux.carry_kv_ring[static_cast<size_t>(sl)][static_cast<size_t>(kv_src)],
+                                 static_cast<size_t>(rslot) * vec_bytes, vec_bytes);
+                  ctx_->copy_d2d(b_comp_sc_f32_, static_cast<size_t>(t) * vec_bytes,
+                                 aux.carry_sc_ring[static_cast<size_t>(sl)][static_cast<size_t>(kv_src)],
+                                 static_cast<size_t>(rslot) * vec_bytes, vec_bytes);
+                  aux.carry_ring_pos[static_cast<size_t>(sl)][static_cast<size_t>(rslot)] = p;
+                }
+              }
+            }
+            if ((avail & 1) == 1) {
+              ctx_->copy_d2d(b_comp_kv_f32_, static_cast<size_t>(Tb - 1) * vec_bytes,
+                             comp_carry_kv_pool_[static_cast<size_t>(kv_src)], carry_slot_off, vec_bytes);
+              ctx_->copy_d2d(b_comp_sc_f32_, static_cast<size_t>(Tb - 1) * vec_bytes,
+                             comp_carry_sc_pool_[static_cast<size_t>(kv_src)], carry_slot_off, vec_bytes);
+            }
+          }
+
+          if (lat_count > 0) {
+            ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src)],
+                               comp_slot_off + static_cast<size_t>(lat_start_slot) * Config::COMP_KV_SLOT_BYTES,
+                               b_comp_lat_, 0, b_cos_[1], lat_count, HD, lat_start_slot * cr, cr);
+            if (lw.has_indexer_kv) {
+              ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0,
+                               lat_count, Config::INDEX_HEAD_DIM, HD, true);
+              ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src)],
+                                            idx_k_slot_off + static_cast<size_t>(lat_start_slot) * Config::IDX_K_SLOT_BYTES,
+                                            b_idx_k_tmp_, 0, lw.idx_k_norm, b_cos_[1],
+                                            lat_count, lat_start_slot * cr, cr, Config::RMS_EPS);
+            }
+          }
+        }
+
+        if (comp_len > 0) {
+          if (comp_len <= Config::INDEX_TOPK) {
+            n_comp_sel = comp_len;
+            if (Tb == 1) {
+              comp_idx_ptr = &aux.comp_iota;
+              cidx_off = 0;
+            } else {
+              comp_idx_ptr = (cr == 2) ? &aux.b_prefill_cids_cr2 : &aux.b_prefill_cids_cr1;
+              cidx_off = static_cast<size_t>(off) * Config::INDEX_TOPK * sizeof(int32_t);
+            }
+          } else {
+            n_comp_sel = Config::INDEX_TOPK;
+            comp_idx_ptr = &b_comp_idxs_;
+            cidx_off = 0;
+            if (lw.has_indexer) {
+              const int kIdxStrip = std::max(1, idx_strip_);
+              for (int t0 = 0; t0 < Tb; t0 += kIdxStrip) {
+                const int ts = std::min(kIdxStrip, Tb - t0);
+                const int sp_t = sp + t0;
+                ops_.bf16_linear(*ctx_, b_idx_q_, 0,
+                                 b_qr_, static_cast<size_t>(off + t0) * QLR * sizeof(uint16_t),
+                                 lw.idx_wq_b_bf16, 0,
+                                 ts, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true);
+                ops_.bf16_linear(*ctx_, b_idx_w_, 0,
+                                 b_x_, static_cast<size_t>(off + t0) * D * sizeof(uint16_t),
+                                 lw.idx_weights_proj, 0,
+                                 ts, Config::INDEX_N_HEADS, D, false);
+                ops_.rope_inplace(*ctx_, b_idx_q_, 0, b_cos_[1],
+                                  ts, Config::INDEX_N_HEADS, Config::INDEX_HEAD_DIM, Config::ROPE_DIM,
+                                  sp_t, 1, /*inverse=*/false);
+                ops_.indexer_scores(*ctx_, b_idx_scores_, b_idx_q_,
+                                    idx_k_pool_[static_cast<size_t>(kv_src)], b_idx_w_,
+                                    nullptr, ts, comp_len, sp_t, cr,
+                                    idx_k_slot_off, /*unpack_k=*/(t0 == 0));
+                ops_.indexer_topk_causal(*ctx_, b_comp_idxs_, b_idx_scores_,
+                                         ts, comp_len, n_comp_sel, sp_t, cr,
+                                         static_cast<size_t>(t0) * static_cast<size_t>(n_comp_sel) * sizeof(int32_t));
+              }
+            }
+          }
+        }
+      }
+
+      dispatch_sparse_attn(ops_, *ctx_, o_sl, q_sl,
+                           *attn_win_buf, WIN, attn_win_is_ring, attn_win_base_pos,
+                           comp_kv_ptr, comp_idx_ptr, n_comp_sel,
+                           lw.attn_sink, Tb, H, HD, sp, attn_scale,
+                           attn_win_off, comp_slot_off, cidx_off, false);
+      ops_.rope_inplace(*ctx_, o_sl, 0, b_cos_[rope_idx], Tb, H, HD, Config::ROPE_DIM, sp, 1, true);
+    }
+
+    if (vg_ready) {
+      aux.verify_graphs[static_cast<size_t>(total_T)].post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    } else {
+      dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, total_T);
+      htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, total_T, true);
+
+      if (use_fused_mhc) {
+        ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+                               b_mhc_pmix_, b_mhc_pss_,
+                               b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
+                               lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                               total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                               /*sub_is_f32=*/false);
+      } else {
+        ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
+        ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, total_T, D);
+        ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+                                 b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                 total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+      }
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, total_T, D, Config::RMS_EPS);
+
+      ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, total_T, E, D, false);
+      ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
+                       total_T, E, K, 0, /*route_scale=*/1.0f);
+
+      const bool use_msu3_f16 = !no_msu_f16 && htr_.has_multi_su_f16() && D == 5120 &&
+                                lw.moe.w13.shared_layer_su &&
+                                b_htr_sx_.size() >= 2u * x_f16_stride &&
+                                b_moe_xrot_.size() >= x_f16_stride;
+      if (use_msu3_f16) {
+        htr_.rht128_multi_su_3_f16(*ctx_, b_x_, 0,
+                                   lw.sh_w1.su, b_htr_sx_, 0,
+                                   lw.sh_w3.su, b_htr_sx_, x_f16_stride,
+                                   lw.moe.w13.su, b_moe_xrot_, 0, total_T, D);
+        htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, total_T, false);
+        htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, total_T, false);
+        ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER, Config::SWIGLU_LIMIT);
+        htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, total_T, false);
+      } else {
+        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, false);
+        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, false);
+        ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER, Config::SWIGLU_LIMIT);
+        htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, total_T, false);
+      }
+
+      htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
+                             b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
+                             total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
+                             /*skip_rht_x=*/use_msu3_f16);
+
+      const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
+      if (fuse_next_attn) {
+        const auto& nlw = weights_.layer(l + 1);
+        ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                               b_mhc_pmix_, b_mhc_pss_,
+                               b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
+                               nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
+                               total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                               /*sub_is_f32=*/true);
+      } else if (ops_.has_mhc_post_f32()) {
+        ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
+      } else {
+        ops_.f32_to_bf16(*ctx_, b_sub_, b_ffn_acc_, static_cast<size_t>(total_T) * D);
+        ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
+      }
+    }
+  }
+
+  if (dsp_on && !defer_dspark_seed && n_layers > Config::DSPARK_TARGET_LAYERS[2]) {
+    for (int b = 0; b < B; ++b) {
+      dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(),
+                            slots[b], lens[b], start_pos[static_cast<size_t>(b)],
+                            b_cos_[0], row_off[static_cast<size_t>(b)]);
+    }
+  }
+
+  if (!vg_ready) {
+    ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(),
+                         total_T, D, Config::RMS_EPS);
+    htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
+                      b_htr_sx_, b_logits_, total_T, /*out_bf16=*/false);
+  }
+  ctx_->sync();
+  if (out_logits) {
+    std::memcpy(out_logits, b_logits_.host_ptr(),
+                static_cast<size_t>(total_T) * V * sizeof(float));
+  }
+  for (int b = 0; b < B; ++b) {
+    slots_[static_cast<size_t>(slots[b])].cur_pos = start_pos[static_cast<size_t>(b)] + lens[b];
   }
 }
 
@@ -4735,17 +5293,193 @@ void Dsv41Engine::step_mixed_yoco(const int* pf_slots, const int32_t* const* pf_
                                   const int* pf_pos, const int* pf_lens, const int* pf_is_last,
                                   int n_pf, float* out_pf_logits,
                                   const int* dec_slots, const int32_t* dec_toks, int n_dec,
-                                  float* out_dec_logits) {
+                                  float* out_dec_logits,
+                                  uint64_t* out_pf_ns) {
   constexpr int V = Config::VOCAB_SIZE;
-  // Exact Sarathi YOCO-split piggyback interface:
-  //   Pass 1 (L00..L19 + L20 comp): [pf chunk_t | dec B_dec] (rides active decode on ~0 ms extra MoE DRAM!)
-  //   Pass 2 (L20..L39 + lm_head):  [dec B_dec | (final chunk ? ced_tail : 0)]
-  // Current drop-in functional path keeps full exact logits while coordinator integrates the
-  // single-pass split buffer wiring into forward_layer_range_slot().
-  for (int i = 0; i < n_pf; ++i) {
-    const bool want_lg = (pf_is_last && pf_is_last[i] != 0 && out_pf_logits != nullptr);
-    float* dst = want_lg ? (out_pf_logits + static_cast<size_t>(i) * V) : nullptr;
-    forward_chunk_slot(pf_slots[i], pf_toks[i], pf_lens[i], pf_pos[i], want_lg, false, dst, {});
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr size_t kRowBytes = static_cast<size_t>(Config::HC_DIM) * sizeof(uint16_t);
+  constexpr size_t kPreBytes = static_cast<size_t>(Config::HC_MULT) * sizeof(float);
+
+  const auto t_pf0 = std::chrono::steady_clock::now();
+  auto& aux = get_aux(this);
+  const int n_layers = weights_.loaded_layers();
+  const int eff_ced_tail = dspark_ready() ? std::max(ced_tail_, Config::SLIDING_WINDOW) : ced_tail_;
+
+  bool handled_ced = false;
+  if (n_pf == 1 && ced_tail_ > 0 && n_layers == Config::NUM_LAYERS && pf_lens[0] > 0) {
+    const int slot = pf_slots[0];
+    const int pos0 = pf_pos[0];
+    const int tc = pf_lens[0];
+    const bool is_last = (pf_is_last && pf_is_last[0] != 0);
+    const bool continuing = aux.mixed_ced_active && aux.mixed_ced_slot == slot && aux.mixed_ced_pos == pos0;
+    const bool can_start = !is_last && !aux.mixed_ced_active && tc >= eff_ced_tail;
+    if (continuing || can_start) {
+      if (can_start) {
+        ced_stash_len_ = 0;
+        aux.mixed_ced_slot = slot;
+        aux.mixed_ced_pos = pos0;
+        aux.mixed_ced_active = true;
+      }
+      auto& st = slots_[static_cast<size_t>(slot)];
+      ctx_->sync();
+      weights_.embed().gather_hc_bf16(pf_toks[0], tc, Config::HC_MULT,
+                                      static_cast<uint16_t*>(b_h_.host_ptr()));
+      if (engram_.ready()) {
+        std::vector<std::array<int64_t, 4>> tails;
+        tails.reserve(static_cast<size_t>(tc));
+        for (int t = 0; t < tc; ++t) {
+          st.engram_hist.push_back(engram_.compress_token(pf_toks[0][t]));
+          tails.push_back(make_tail4(st.engram_hist));
+        }
+        engram_.set_direct_outputs(
+            static_cast<uint16_t*>(b_eng_in_.host_ptr()), b_eng_in_.size() / sizeof(uint16_t),
+            static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
+        engram_.start_read_batch_tails_async(tails.data(), tc);
+      } else {
+        push_slot_engram_hist(slot, pf_toks[0], tc);
+      }
+
+      aux.prefill_cids_cr2_ready = false;
+      aux.prefill_cids_cr1_ready = false;
+      if (tc > 1 && tc <= max_t_) {
+        const int comp_len2 = (pos0 + tc) / 2;
+        if (aux.b_prefill_cids_cr2.host_ptr() && comp_len2 > 0 && comp_len2 <= Config::INDEX_TOPK) {
+          auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
+          for (int t = 0; t < tc; ++t) {
+            const int clen = std::min(comp_len2, (pos0 + t + 1) / 2);
+            int32_t* row = cids + static_cast<size_t>(t) * comp_len2;
+            for (int j = 0; j < comp_len2; ++j) row[j] = (j < clen) ? j : -1;
+          }
+          aux.prefill_cids_cr2_ready = true;
+        }
+      }
+
+      forward_layer_range_slot(slot, 0, 20, tc, pos0, false, {}, false);
+      if (engram_.ready()) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
+
+      const auto& lw20 = weights_.layer(20);
+      const int kv_src20 = Config::kv_source_idx(20);
+      const size_t comp_slot_off20 = static_cast<size_t>(slot) * comp_kv_slot_bytes(kv_src20);
+      const size_t idx_k_slot_off20 = static_cast<size_t>(slot) * idx_k_slot_bytes(kv_src20);
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_, lw20.attn_norm, tc, D, Config::RMS_EPS);
+      if (lw20.has_compressor) {
+        ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, 0, lw20.comp_wkv, 0, tc, HD, D, true);
+        ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, tc, HD, Config::RMS_EPS);
+        ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
+                           comp_slot_off20 + static_cast<size_t>(pos0) * Config::COMP_KV_SLOT_BYTES,
+                           b_comp_lat_, 0, b_cos_[1], tc, HD, pos0, 1);
+        if (lw20.has_indexer_kv) {
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw20.idx_wk, 0,
+                           tc, Config::INDEX_HEAD_DIM, HD, true);
+          ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src20)],
+                                        idx_k_slot_off20 + static_cast<size_t>(pos0) * Config::IDX_K_SLOT_BYTES,
+                                        b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1],
+                                        tc, pos0, 1, Config::RMS_EPS);
+        }
+      }
+
+      if (tc >= eff_ced_tail) {
+        ctx_->copy_d2d(b_h_, static_cast<size_t>(tc - eff_ced_tail) * kRowBytes,
+                       b_ced_stash_h_, 0,
+                       static_cast<size_t>(eff_ced_tail) * kRowBytes);
+        ctx_->copy_d2d(b_mhc_pre_, static_cast<size_t>(tc - eff_ced_tail) * kPreBytes,
+                       b_ced_stash_pre_, 0,
+                       static_cast<size_t>(eff_ced_tail) * kPreBytes);
+        ced_stash_len_ = eff_ced_tail;
+      } else {
+        const int keep = std::min(ced_stash_len_, eff_ced_tail - tc);
+        if (keep > 0) {
+          ctx_->sync();
+          auto* sp = static_cast<uint8_t*>(b_ced_stash_h_.host_ptr());
+          std::memmove(sp,
+                       sp + static_cast<size_t>(ced_stash_len_ - keep) * kRowBytes,
+                       static_cast<size_t>(keep) * kRowBytes);
+          auto* pp = static_cast<uint8_t*>(b_ced_stash_pre_.host_ptr());
+          std::memmove(pp,
+                       pp + static_cast<size_t>(ced_stash_len_ - keep) * kPreBytes,
+                       static_cast<size_t>(keep) * kPreBytes);
+        }
+        ctx_->copy_d2d(b_h_, 0,
+                       b_ced_stash_h_, static_cast<size_t>(keep) * kRowBytes,
+                       static_cast<size_t>(tc) * kRowBytes);
+        ctx_->copy_d2d(b_mhc_pre_, 0,
+                       b_ced_stash_pre_, static_cast<size_t>(keep) * kPreBytes,
+                       static_cast<size_t>(tc) * kPreBytes);
+        ced_stash_len_ = keep + tc;
+      }
+
+      const int T_now = pos0 + tc;
+      st.cur_pos = T_now;
+      aux.mixed_ced_pos = T_now;
+
+      if (is_last) {
+        const int tail_t = std::min(ced_stash_len_, eff_ced_tail);
+        const int tail_start = T_now - tail_t;
+        ctx_->copy_d2d(b_ced_stash_h_, 0, b_h_, 0, static_cast<size_t>(tail_t) * kRowBytes);
+        ctx_->copy_d2d(b_ced_stash_pre_, 0, b_mhc_pre_, 0, static_cast<size_t>(tail_t) * kPreBytes);
+        aux.prefill_cids_cr2_ready = false;
+        aux.prefill_cids_cr1_ready = false;
+        if (tail_t > 1 && T_now <= Config::INDEX_TOPK && aux.b_prefill_cids_cr1) {
+          if (aux.has_w6_fill_cids) {
+            hrx_buffer_ref_t crefs[1] = {aux.b_prefill_cids_cr1.ref(0)};
+            struct __attribute__((packed)) CF { int32_t tail_t, tail_start, comp_len, cr; } cf{tail_t, tail_start, T_now, 1};
+            ctx_->dispatch(aux.mod_w6_graph_utils, "dsv41_fill_causal_cids_loom",
+                           static_cast<uint32_t>((T_now + 255) / 256), static_cast<uint32_t>(tail_t), 1u,
+                           crefs, 1, &cf, sizeof(cf), 256u, 1u, 1u);
+            aux.prefill_cids_cr1_ready = true;
+          } else if (aux.b_prefill_cids_cr1.host_ptr()) {
+            ctx_->sync();
+            auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr1.host_ptr());
+            for (int t = 0; t < tail_t; ++t) {
+              const int clen = std::min(T_now, tail_start + t + 1);
+              int32_t* row = cids + static_cast<size_t>(t) * T_now;
+              for (int j = 0; j < T_now; ++j) row[j] = (j < clen) ? j : -1;
+            }
+            aux.prefill_cids_cr1_ready = true;
+          }
+        }
+
+        forward_layer_range_slot(slot, 20, n_layers, tail_t, tail_start, false, {}, /*skip_l20_comp_write=*/true);
+
+        if (dspark_ready() && n_layers > Config::DSPARK_TARGET_LAYERS[2]) {
+          dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(),
+                                slot, tail_t, tail_start, b_cos_[0], 0);
+        }
+        if (out_pf_logits && weights_.head().valid()) {
+          if (tail_t > 1) {
+            ctx_->copy_d2d(b_h_, static_cast<size_t>(tail_t - 1) * kRowBytes, b_h_, 0, kRowBytes);
+            ctx_->copy_d2d(b_mhc_pre_, static_cast<size_t>(tail_t - 1) * kPreBytes, b_mhc_pre_, 0, kPreBytes);
+          }
+          ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(), 1, D, Config::RMS_EPS);
+          htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
+                            b_htr_sx_, b_logits_, 1, /*out_bf16=*/false);
+          ops_.argmax_f32(*ctx_, b_argmax_, b_logits_, V);
+          ctx_->sync();
+          std::memcpy(out_pf_logits, b_logits_.host_ptr(), static_cast<size_t>(V) * sizeof(float));
+        } else {
+          ctx_->sync();
+        }
+        aux.mixed_ced_active = false;
+        aux.mixed_ced_slot = -1;
+        aux.mixed_ced_pos = 0;
+      } else {
+        ctx_->sync();
+      }
+      handled_ced = true;
+    }
+  }
+  if (!handled_ced) {
+    for (int i = 0; i < n_pf; ++i) {
+      const bool want_lg = (pf_is_last && pf_is_last[i] != 0 && out_pf_logits != nullptr);
+      float* dst = want_lg ? (out_pf_logits + static_cast<size_t>(i) * V) : nullptr;
+      forward_chunk_slot(pf_slots[i], pf_toks[i], pf_lens[i], pf_pos[i], want_lg, false, dst, {});
+    }
+  }
+  const auto t_pf1 = std::chrono::steady_clock::now();
+  if (out_pf_ns) {
+    *out_pf_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t_pf1 - t_pf0).count());
   }
   if (n_dec > 0) {
     decode_batch(dec_slots, dec_toks, n_dec, out_dec_logits);

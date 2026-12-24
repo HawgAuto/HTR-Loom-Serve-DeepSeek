@@ -283,7 +283,7 @@ class EngramReader {
   std::atomic<uint64_t> stat_wtinylfu_rejects_{0};
 
   // Multi-ring parallel cold SSD I/O + LM4 decode pool (DeepInfer #5 / Pillar 4D).
-  static constexpr int kMaxIoSub = 8;
+  static constexpr int kMaxIoSub = 16;
   struct ReadOp {
     int fd = -1;
     uint8_t* dst = nullptr;

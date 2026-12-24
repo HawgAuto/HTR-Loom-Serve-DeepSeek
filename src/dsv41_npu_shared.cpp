@@ -104,6 +104,36 @@ void quant_pack_rowmajor_k128(int8_t* dst_packed, float* dst_scales,
   for (auto& th : ths) th.join();
 }
 
+inline void unrepack_wave32_soa_to_aos(const uint32_t* src_soa, uint32_t* dst_aos,
+                                       uint32_t mt, uint32_t nt, int k4) {
+  constexpr uint32_t GM = 4u, GN = 8u;
+  const uint32_t W = static_cast<uint32_t>(2 * k4);
+  const uint32_t Pk = ((W & 3u) == 0u) ? 1u : 2u;
+  const uint32_t Wg = W * Pk;
+  const uint32_t nb = Wg >> 2;
+  const uint32_t mg_words = GM * nt * W;
+  const uint32_t st_words = nb << 7;
+  const uint32_t row_words = nt * W;
+  for (uint32_t mg = 0; mg < mt / GM; ++mg) {
+    const uint32_t* sbase = src_soa + static_cast<size_t>(mg) * mg_words;
+    uint32_t* dbase = dst_aos + static_cast<size_t>(mg) * mg_words;
+    for (uint32_t ng = 0; ng < nt / (GN * Pk); ++ng) {
+      const uint32_t* src = sbase + static_cast<size_t>(ng) * st_words;
+      const uint32_t n0 = ng * (GN * Pk);
+      for (uint32_t ml = 0; ml < GM; ++ml) {
+        uint32_t* drow = dbase + static_cast<size_t>(ml) * row_words + static_cast<size_t>(n0) * W;
+        for (uint32_t nl = 0; nl < GN; ++nl) {
+          const uint32_t lane = (ml << 3) | nl;
+          uint32_t* dlane = drow + static_cast<size_t>(nl) * Wg;
+          for (uint32_t b = 0; b < nb; ++b) {
+            std::memcpy(dlane + (b << 2), src + (b << 7) + (lane << 2), 16u);
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 bool Dsv41NpuSharedExpert::init(const htr::HrxContext& ctx, const std::string& kernel_dir,
@@ -159,7 +189,24 @@ bool Dsv41NpuSharedExpert::init(const htr::HrxContext& ctx, const std::string& k
 
   const size_t max_elems = static_cast<size_t>(kD) * static_cast<size_t>(kI);
   htr::HrxBuffer d_tmp_bf16 = ctx.alloc_buffer(max_elems * sizeof(uint16_t), true, false);
+  // Reusable AoS bounce buffer when GPU dense weights were repacked in-place to Wave32-SoA.
+  const size_t max_qw_bytes = static_cast<size_t>(kD / 16) * static_cast<size_t>(kI / 16) * 160u;
+  htr::HrxBuffer d_tmp_aos_qw = ctx.alloc_buffer(max_qw_bytes, true, false);
   std::vector<uint16_t> h_bf16(max_elems);
+  auto dequant_sh_linear = [&](const HtrW11Linear& w, int M_out, int K_in) {
+    const htr::HrxBuffer* qw_src = &w.qweight;
+    if (w.is_soa) {
+      unrepack_wave32_soa_to_aos(static_cast<const uint32_t*>(w.qweight.host_ptr()),
+                                 static_cast<uint32_t*>(d_tmp_aos_qw.host_ptr()),
+                                 static_cast<uint32_t>(M_out / 16),
+                                 static_cast<uint32_t>(K_in / 16), w.k4);
+      qw_src = &d_tmp_aos_qw;
+    }
+    htr.dequant_linear_bf16(ctx, d_tmp_bf16, *qw_src, 0, w.scales, 0,
+                            w.su, 0, w.sv, 0, M_out, K_in, w.k4);
+    ctx.sync();
+    ctx.copy_d2h(d_tmp_bf16, 0, h_bf16.data(), max_elems * sizeof(uint16_t));
+  };
   std::vector<int8_t> h_w13(kW13Bytes);
   std::vector<int8_t> h_w2(kW2Bytes);
   std::vector<float> h_w13_sc(kW13ScCount);
@@ -178,26 +225,17 @@ bool Dsv41NpuSharedExpert::init(const htr::HrxContext& ctx, const std::string& k
     std::memset(h_w2.data(), 0, h_w2.size());
 
     // 1) sh_w1 [2304, 5120] -> ng = j (0..2303)
-    htr.dequant_linear_bf16(ctx, d_tmp_bf16, lw.sh_w1.qweight, 0, lw.sh_w1.scales, 0,
-                            lw.sh_w1.su, 0, lw.sh_w1.sv, 0, kI, kD, lw.sh_w1.k4);
-    ctx.sync();
-    ctx.copy_d2h(d_tmp_bf16, 0, h_bf16.data(), max_elems * sizeof(uint16_t));
+    dequant_sh_linear(lw.sh_w1, kI, kD);
     quant_pack_rowmajor_k128(h_w13.data(), h_w13_sc.data(), h_bf16.data(), kI, kD,
                              kPackThreads, [](int n) { return n; });
 
     // 2) sh_w3 [2304, 5120] -> n<2048: ng=n+3072 (+196608 B), n>=2048: ng=n+512 (+16384 B)
-    htr.dequant_linear_bf16(ctx, d_tmp_bf16, lw.sh_w3.qweight, 0, lw.sh_w3.scales, 0,
-                            lw.sh_w3.su, 0, lw.sh_w3.sv, 0, kI, kD, lw.sh_w3.k4);
-    ctx.sync();
-    ctx.copy_d2h(d_tmp_bf16, 0, h_bf16.data(), max_elems * sizeof(uint16_t));
+    dequant_sh_linear(lw.sh_w3, kI, kD);
     quant_pack_rowmajor_k128(h_w13.data(), h_w13_sc.data() + kI, h_bf16.data(), kI, kD,
                              kPackThreads, [](int n) { return (n < 2048) ? (n + 3072) : (n + 512); });
 
     // 3) sh_w2 [5120, 2304] -> ng = n (0..5119)
-    htr.dequant_linear_bf16(ctx, d_tmp_bf16, lw.sh_w2.qweight, 0, lw.sh_w2.scales, 0,
-                            lw.sh_w2.su, 0, lw.sh_w2.sv, 0, kD, kI, lw.sh_w2.k4);
-    ctx.sync();
-    ctx.copy_d2h(d_tmp_bf16, 0, h_bf16.data(), max_elems * sizeof(uint16_t));
+    dequant_sh_linear(lw.sh_w2, kD, kI);
     quant_pack_rowmajor_k128(h_w2.data(), h_w2_sc.data(), h_bf16.data(), kD, kI,
                              kPackThreads, [](int n) { return n; });
 

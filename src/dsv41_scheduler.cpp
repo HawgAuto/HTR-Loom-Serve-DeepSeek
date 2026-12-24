@@ -79,18 +79,28 @@ inline void call_step_mixed_yoco(E& eng, const int* pf_slots, const int32_t* con
                                  const int* pf_pos, const int* pf_lens, const int* pf_is_last,
                                  int n_pf, float* out_pf_logits,
                                  const int* dec_slots, const int32_t* dec_toks, int n_dec,
-                                 float* out_dec_logits) {
+                                 float* out_dec_logits, uint64_t* out_pf_ns = nullptr) {
   if constexpr (HasStepMixedYoco<E>) {
-    eng.step_mixed_yoco(pf_slots, pf_toks, pf_pos, pf_lens, pf_is_last, n_pf, out_pf_logits,
-                        dec_slots, dec_toks, n_dec, out_dec_logits);
+    if constexpr (requires {
+                    eng.step_mixed_yoco(pf_slots, pf_toks, pf_pos, pf_lens, pf_is_last, n_pf,
+                                        out_pf_logits, dec_slots, dec_toks, n_dec,
+                                        out_dec_logits, out_pf_ns);
+                  }) {
+      eng.step_mixed_yoco(pf_slots, pf_toks, pf_pos, pf_lens, pf_is_last, n_pf, out_pf_logits,
+                          dec_slots, dec_toks, n_dec, out_dec_logits, out_pf_ns);
+    } else {
+      eng.step_mixed_yoco(pf_slots, pf_toks, pf_pos, pf_lens, pf_is_last, n_pf, out_pf_logits,
+                          dec_slots, dec_toks, n_dec, out_dec_logits);
+    }
   }
 }
 
 template <typename E>
 inline void call_verify_batch(E& eng, const int* slots, const int32_t* const* toks,
-                              const int* lens, int B, float* out_logits) {
+                              const int* lens, int B, float* out_logits,
+                              bool defer_dspark_seed = false) {
   if constexpr (HasVerifyBatch<E>) {
-    eng.verify_batch(slots, toks, lens, B, out_logits);
+    eng.verify_batch(slots, toks, lens, B, out_logits, defer_dspark_seed);
   }
 }
 
@@ -471,7 +481,31 @@ struct alignas(8) DiskWinBoundaryHeader {
 };
 static_assert(sizeof(DiskWinBoundaryHeader) == 16, "DiskWinBoundaryHeader must be 16 B");
 
+struct alignas(8) DiskWinBoundaryHeaderV2 {
+  uint32_t magic = 0x32575344u;  // "DSW2" (includes DSpark 3-layer SWA KV ring <= 384 KiB)
+  int32_t  num_layers = 0;
+  uint64_t data_bytes = 0;
+  int32_t  dspark_layers = 0;
+  uint32_t reserved = 0;
+  uint64_t dspark_bytes = 0;
+};
+static_assert(sizeof(DiskWinBoundaryHeaderV2) == 32, "DiskWinBoundaryHeaderV2 must be 32 B");
+
 void serialize_win_boundary(const WinKvSnapshot& ws, std::vector<uint8_t>& out) {
+  if (ws.dspark_layers > 0 && !ws.dspark_data.empty()) {
+    DiskWinBoundaryHeaderV2 hdr;
+    hdr.num_layers = ws.num_layers;
+    hdr.data_bytes = static_cast<uint64_t>(ws.data.size());
+    hdr.dspark_layers = ws.dspark_layers;
+    hdr.dspark_bytes = static_cast<uint64_t>(ws.dspark_data.size());
+    out.resize(sizeof(DiskWinBoundaryHeaderV2) + ws.data.size() + ws.dspark_data.size());
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (!ws.data.empty()) {
+      std::memcpy(out.data() + sizeof(hdr), ws.data.data(), ws.data.size());
+    }
+    std::memcpy(out.data() + sizeof(hdr) + ws.data.size(), ws.dspark_data.data(), ws.dspark_data.size());
+    return;
+  }
   DiskWinBoundaryHeader hdr;
   hdr.num_layers = ws.num_layers;
   hdr.data_bytes = static_cast<uint64_t>(ws.data.size());
@@ -484,6 +518,34 @@ void serialize_win_boundary(const WinKvSnapshot& ws, std::vector<uint8_t>& out) 
 
 bool deserialize_win_boundary(const std::vector<uint8_t>& buf, WinKvSnapshot& out) {
   if (buf.size() < sizeof(DiskWinBoundaryHeader)) return false;
+  uint32_t magic = 0;
+  std::memcpy(&magic, buf.data(), sizeof(magic));
+  if (magic == 0x32575344u) {
+    if (buf.size() < sizeof(DiskWinBoundaryHeaderV2)) return false;
+    DiskWinBoundaryHeaderV2 hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    if (hdr.num_layers <= 0 || hdr.num_layers > Config::NUM_LAYERS ||
+        hdr.dspark_layers < 0 || hdr.dspark_layers > Config::NUM_DRAFT_LAYERS) {
+      return false;
+    }
+    if (buf.size() != sizeof(DiskWinBoundaryHeaderV2) + static_cast<size_t>(hdr.data_bytes) +
+                          static_cast<size_t>(hdr.dspark_bytes)) {
+      return false;
+    }
+    out.num_layers = hdr.num_layers;
+    out.data.resize(static_cast<size_t>(hdr.data_bytes));
+    if (hdr.data_bytes > 0) {
+      std::memcpy(out.data.data(), buf.data() + sizeof(hdr), static_cast<size_t>(hdr.data_bytes));
+    }
+    out.dspark_layers = hdr.dspark_layers;
+    out.dspark_data.resize(static_cast<size_t>(hdr.dspark_bytes));
+    if (hdr.dspark_bytes > 0) {
+      std::memcpy(out.dspark_data.data(),
+                  buf.data() + sizeof(hdr) + static_cast<size_t>(hdr.data_bytes),
+                  static_cast<size_t>(hdr.dspark_bytes));
+    }
+    return true;
+  }
   DiskWinBoundaryHeader hdr{};
   std::memcpy(&hdr, buf.data(), sizeof(hdr));
   if (hdr.magic != 0x31575344u || hdr.num_layers <= 0 || hdr.num_layers > Config::NUM_LAYERS) {
@@ -497,6 +559,8 @@ bool deserialize_win_boundary(const std::vector<uint8_t>& buf, WinKvSnapshot& ou
   if (hdr.data_bytes > 0) {
     std::memcpy(out.data.data(), buf.data() + sizeof(hdr), static_cast<size_t>(hdr.data_bytes));
   }
+  out.dspark_layers = 0;
+  out.dspark_data.clear();
   return true;
 }
 
@@ -579,15 +643,18 @@ bool Dsv41Scheduler::configure_kv_disk_cache(const std::string& dir, size_t max_
 void Dsv41Scheduler::win_lru_put(const WinKey& key, WinKvSnapshot&& snap) {
   if (snap.num_layers <= 0 || snap.data.empty() || win_lru_max_bytes_ == 0) return;
   std::lock_guard<std::mutex> lk(win_lru_mu_);
-  const size_t snap_bytes = snap.data.size();
+  const size_t snap_bytes = snap.data.size() + snap.dspark_data.size();
   if (snap_bytes > win_lru_max_bytes_) return;
   auto it = win_lru_map_.find(key);
   if (it != win_lru_map_.end()) {
-    if (it->second->second.num_layers >= snap.num_layers) {
+    const auto& cur = it->second->second;
+    const bool better = (snap.num_layers > cur.num_layers) ||
+                        (snap.num_layers == cur.num_layers && snap.dspark_layers > cur.dspark_layers);
+    if (!better) {
       win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
       return;
     }
-    win_lru_used_bytes_ -= it->second->second.data.size();
+    win_lru_used_bytes_ -= (cur.data.size() + cur.dspark_data.size());
     it->second->second = std::move(snap);
     win_lru_used_bytes_ += snap_bytes;
     win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
@@ -598,7 +665,7 @@ void Dsv41Scheduler::win_lru_put(const WinKey& key, WinKvSnapshot&& snap) {
   }
   while (win_lru_used_bytes_ > win_lru_max_bytes_ && win_lru_list_.size() > 1) {
     auto& back = win_lru_list_.back();
-    win_lru_used_bytes_ -= back.second.data.size();
+    win_lru_used_bytes_ -= (back.second.data.size() + back.second.dspark_data.size());
     win_lru_map_.erase(back.first);
     win_lru_list_.pop_back();
   }
@@ -616,15 +683,17 @@ int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, b
   out_has_full_win40 = false;
   if (!prefix_cache_ || !prefix_cache_->enabled()) return 0;
   const int T = static_cast<int>(job->req.prompt_ids.size());
-  const int min_suffix = eng_.dspark_ready() ? Config::SLIDING_WINDOW : 1;
+  const int dsp_layers = eng_.dspark_active_layers();
+  const int min_suffix_no_dsp = eng_.dspark_ready() ? Config::SLIDING_WINDOW : 1;
   const int eff_ced_tail = eng_.dspark_ready()
                                ? std::max(eng_.ced_tail(), Config::SLIDING_WINDOW)
                                : eng_.ced_tail();
-  if (T < static_cast<int>(kPrefixBlockSize) + min_suffix) return 0;
+  // With DSpark KV checkpointed alongside win40, suffix can be as small as 1 token.
+  if (T < static_cast<int>(kPrefixBlockSize) + 1) return 0;
 
   std::vector<KvPageHandle> pinned;
   PrefixLookupResult res = prefix_cache_->lookup_longest_handles(
-      job->req.prompt_ids, T - min_suffix, &pinned, true);
+      job->req.prompt_ids, T - 1, &pinned, true);
 
   if (!res.from_disk && res.cached_tokens >= static_cast<int>(kPrefixBlockSize) && !pinned.empty()) {
     const int P_raw = res.cached_tokens;
@@ -639,7 +708,10 @@ int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, b
       const WinKey wk{pm.hash_lo, pm.hash_hi, pm.block_idx};
       const WinKvSnapshot* ws = win_lru_get(wk);
       if (!ws) continue;
-      if (best40_blks == 0 && ws->num_layers >= Config::NUM_LAYERS && (T - plen) >= min_suffix) {
+      const bool has_dsp_kv = !eng_.dspark_ready() ||
+                              (ws->dspark_layers == dsp_layers && !ws->dspark_data.empty());
+      const int req_suffix40 = has_dsp_kv ? 1 : min_suffix_no_dsp;
+      if (best40_blks == 0 && ws->num_layers >= Config::NUM_LAYERS && (T - plen) >= req_suffix40) {
         best40_blks = b + 1;
         best40_win = ws;
       }
@@ -688,7 +760,7 @@ int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, b
 
   // NVMe Tier-2 O_DIRECT + io_uring restore path (survives full server restarts & RAM evictions).
   if (prefix_cache_->disk_max_bytes() > 0) {
-    const std::vector<int> cands = prefix_cache_->lookup_disk_candidates(job->req.prompt_ids, T - min_suffix);
+    const std::vector<int> cands = prefix_cache_->lookup_disk_candidates(job->req.prompt_ids, T - 1);
     for (int cand_len : cands) {
       const int n_blks = cand_len / static_cast<int>(kPrefixBlockSize);
       if (n_blks <= 0) continue;
@@ -727,7 +799,10 @@ int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, b
         continue;
       }
       const bool has_win40 = (ws.num_layers >= Config::NUM_LAYERS);
-      const bool ok_suffix = has_win40 ? ((T - cand_len) >= min_suffix)
+      const bool has_dsp_kv = !eng_.dspark_ready() ||
+                              (ws.dspark_layers == dsp_layers && !ws.dspark_data.empty());
+      const int req_suffix40 = has_dsp_kv ? 1 : min_suffix_no_dsp;
+      const bool ok_suffix = has_win40 ? ((T - cand_len) >= req_suffix40)
                                        : (ws.num_layers >= 20 && (T - cand_len) >= eff_ced_tail);
       if (!ok_suffix) {
         continue;
@@ -1296,7 +1371,7 @@ bool Dsv41Scheduler::run_spec_verify(const std::shared_ptr<Job>& job,
   for (int i = 0; i < K_eff; ++i) vin[i + 1] = drafts[static_cast<size_t>(i)];
 
   logits_k1.resize(static_cast<size_t>(K_plus_1) * V);
-  eng_.verify_slot(job->slot, vin, K_plus_1, logits_k1.data());
+  eng_.verify_slot(job->slot, vin, K_plus_1, logits_k1.data(), /*defer_dspark_seed=*/true);
 
   int n_acc = 0;
   bool mismatched = false;
@@ -2155,22 +2230,23 @@ void Dsv41Scheduler::worker_loop() {
         w_logits_batch.resize(static_cast<size_t>(n_dec) * V);
 
         const auto t0 = std::chrono::steady_clock::now();
+        uint64_t pf_ns = 0;
         call_step_mixed_yoco(eng_, &pf_slot, &pf_tok_ptr, &pf_pos0, &pf_len, &is_last, 1,
                              is_last ? w_logits.data() : nullptr,
                              w_slots.data(), w_toks.data(), n_dec,
-                             (n_dec > 0) ? w_logits_batch.data() : nullptr);
+                             (n_dec > 0) ? w_logits_batch.data() : nullptr, &pf_ns);
         const auto t1 = std::chrono::steady_clock::now();
-        const double step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        pf->stats.prefill_ms += step_ms;
+        if (pf_ns == 0) {
+          pf_ns = static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        }
+        pf->stats.prefill_ms += static_cast<double>(pf_ns) * 1e-6;
         pf->pf_pos += take_t;
 
         auto& sm = htr::ServeMetrics::get();
         sm.input_tokens.fetch_add(static_cast<uint64_t>(take_t), std::memory_order_relaxed);
         sm.prefill_computed.fetch_add(static_cast<uint64_t>(take_t), std::memory_order_relaxed);
-        sm.prefill_ns.fetch_add(
-            static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
-            std::memory_order_relaxed);
+        sm.prefill_ns.fetch_add(pf_ns, std::memory_order_relaxed);
 
         // Emit all piggybacked decode tokens immediately!
         for (int i = 0; i < n_dec; ++i) {
@@ -2419,7 +2495,8 @@ void Dsv41Scheduler::worker_loop() {
         if (!v_jobs.empty()) {
           w_logits_batch.resize(static_cast<size_t>(total_v) * V);
           call_verify_batch(eng_, v_slots.data(), v_ptrs.data(), v_lens.data(),
-                            static_cast<int>(v_jobs.size()), w_logits_batch.data());
+                            static_cast<int>(v_jobs.size()), w_logits_batch.data(),
+                            /*defer_dspark_seed=*/true);
 
           int row_off = 0;
           for (size_t vi = 0; vi < v_jobs.size(); ++vi) {

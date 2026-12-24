@@ -79,6 +79,11 @@ class Dsv41DSpark {
   void rollback_slot(int slot, int n_tokens);
   void reset_slot_async(const htr::HrxContext& ctx, int slot);
   void rollback_slot_async(const htr::HrxContext& ctx, int slot, int n_tokens);
+  int slot_pos(int slot) const {
+    return (slot >= 0 && slot < max_seqs_) ? slot_pos_[static_cast<size_t>(slot)] : 0;
+  }
+  void capture_win_kv(int slot, int& out_layers, std::vector<uint8_t>& dst) const;
+  bool restore_win_kv(int slot, int prefix_len, int num_layers, const std::vector<uint8_t>& src);
   void reset_all();
 
   // Track emitted target tokens for automatic FrSpec-16K high-ID OOV fallback (>=10/32 OOV).

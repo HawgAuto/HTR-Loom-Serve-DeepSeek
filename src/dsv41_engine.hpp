@@ -48,6 +48,8 @@ struct KvPage128;
 struct WinKvSnapshot {
   int num_layers = 0; // 20 (encoder L00..L19) or 40 (full L00..L39)
   std::vector<uint8_t> data; // num_layers * win_kv_slot_bytes()
+  int dspark_layers = 0; // 0 or active DSpark draft layers (<= 3)
+  std::vector<uint8_t> dspark_data; // dspark_layers * SLIDING_WINDOW * HEAD_DIM * 2 B (<= 384 KiB)
 };
 
 // DeepSeek-V4.1-Flash HTR-W1.1 engine over HRX/Loom.
@@ -125,7 +127,9 @@ class Dsv41Engine {
 
   // Single-pass speculative/Deep-SAM verify of `K_plus_1` tokens on `slot` (1 <= K_plus_1 <= 48).
   // Writes out_logits_k1[i * VOCAB_SIZE .. (i+1) * VOCAB_SIZE) for all i in [0..K_plus_1).
-  void verify_slot(int slot, const int32_t* tokens, int K_plus_1, float* out_logits_k1);
+  // Set defer_dspark_seed=true when caller invokes dspark_seed_after_verify() after rollback (#75).
+  void verify_slot(int slot, const int32_t* tokens, int K_plus_1, float* out_logits_k1,
+                   bool defer_dspark_seed = false);
 
   // Exact WMMA tree verification for T in [1..16] nodes (node 0 = root at depth 0, parents[0] = -1).
   // Does not mutate KV/engram/cur_pos until commit_tree_path() is called with winning path [0..L-1].
@@ -147,9 +151,10 @@ class Dsv41Engine {
   void dspark_seed_after_verify(int slot, int accepted_plus_1);
   void dspark_note_emitted_token(int slot, int32_t tok);
 
-  // Wave 5 Lane 2: Batched speculative verify (T = sum(lens), e.g. B=4, K=3 -> T=16 t16_soa sweet spot!).
+  // Wave 5 Lane 2: Single-pass fused ragged batched speculative verify (T = sum(lens),
+  // e.g. B=2..4, K=3 -> T=8..16 t16_soa WMMA sweet spot!).
   void verify_batch(const int* slots, const int32_t* const* toks, const int* lens,
-                    int B, float* out_logits);
+                    int B, float* out_logits, bool defer_dspark_seed = false);
 
   // Wave 5 Lane 3: Sarathi YOCO-split chunked prefill + decode piggybacking.
   // L00..L19 (+ L20 comp) runs [chunk_t | n_dec]; L20..L39 runs only n_dec (+ final chunk ced_tail).
@@ -157,7 +162,8 @@ class Dsv41Engine {
                        const int* pf_pos, const int* pf_lens, const int* pf_is_last,
                        int n_pf, float* out_pf_logits,
                        const int* dec_slots, const int32_t* dec_toks, int n_dec,
-                       float* out_dec_logits);
+                       float* out_dec_logits,
+                       uint64_t* out_pf_ns = nullptr);
 
   static constexpr int kMaxCedTail = 256;
   void set_ced_tail(int n);
@@ -168,6 +174,7 @@ class Dsv41Engine {
   int max_seq_len() const { return opts_.max_seq_len; }
   bool engram_ready() const { return engram_.ready(); }
   bool dspark_ready() const;
+  int dspark_active_layers() const;
   Dsv41DSpark* dspark_raw() { return dspark_.get(); }
   bool npu_shared_ready() const;
   bool graph_enabled() const { return opts_.use_graph; }

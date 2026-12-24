@@ -188,6 +188,9 @@ void EmbedRowCache::open(const std::string& shard_path, uint64_t file_offset,
   close();
   fd_ = ::open(shard_path.c_str(), O_RDONLY);
   if (fd_ < 0) throw std::runtime_error("EmbedRowCache: failed to open " + shard_path);
+  // Disable Linux 4 MiB sequential readahead on random 10 KiB token lookups so embed reads
+  // never flood the NVMe queue right before Engram L0 io_uring bursts.
+  ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
   base_offset_ = file_offset;
   vocab_size_ = vocab_size;
   hidden_size_ = hidden_size;
@@ -353,81 +356,135 @@ void EmbedRowCache::gather_hc_bf16(const int32_t* token_ids, int T, int hc_mult,
     }
     return;
   }
-  std::lock_guard<std::mutex> lock(mu_);
-  // Collect unique uncached (slot, tid) misses so we can pread in parallel without races.
-  if (T >= 128) {
-    std::vector<std::pair<int, int32_t>> misses;
-    std::vector<int32_t> planned(tags_.size(), -1);
+  const size_t h_row_elems = static_cast<size_t>(hc_mult) * static_cast<size_t>(hidden_size_);
+  const bool has_hot = (hot_count_ > 0 && static_cast<int>(hot_id_to_slot_.size()) == vocab_size_);
+
+  // Fast collision-free path for prefill batches (T >= 64):
+  //   1) Serve Top-8K hot tokens directly from lock-free RAM (hot_data_).
+  //   2) Deduplicate non-hot tokens by tid and read each unique row once into dst_h_bf16
+  //      in parallel across 8 threads (no 1638-slot modulo thrashing or single-thread fallback).
+  //   3) Replicate HC_MULT streams and copy duplicates in parallel.
+  if (T >= 64) {
+    struct MissTask {
+      int32_t tid;
+      int first_t;
+    };
+    std::vector<MissTask> uniq_misses;
+    std::vector<int> dup_first_t(static_cast<size_t>(T), -1);
+    std::vector<int> tok_src(static_cast<size_t>(T), -1);  // >=0: hot_slot, -1: unique miss, -2: dup
+    size_t ht_sz = 128;
+    while (ht_sz < static_cast<size_t>(T) * 2u) ht_sz <<= 1;
+    std::vector<int32_t> ht_key(ht_sz, -1);
+    std::vector<int> ht_first(ht_sz, -1);
+    const size_t ht_mask = ht_sz - 1u;
+
     for (int t = 0; t < T; ++t) {
-      int32_t tid = token_ids[t];
+      const int32_t tid = token_ids[t];
       if (tid < 0 || tid >= vocab_size_) {
         throw std::runtime_error("EmbedRowCache: token_id out of range: " + std::to_string(tid));
       }
-      int slot = tid % static_cast<int>(tags_.size());
-      if (tags_[slot] != tid && planned[slot] != tid) {
-        if (planned[slot] == -1) {
-          planned[slot] = tid;
-          misses.emplace_back(slot, tid);
+      if (has_hot) {
+        const int hs = hot_id_to_slot_[static_cast<size_t>(tid)];
+        if (hs >= 0) {
+          tok_src[static_cast<size_t>(t)] = hs;
+          continue;
         }
       }
+      size_t h = (static_cast<size_t>(tid) * 2654435761u) & ht_mask;
+      while (ht_key[h] != -1 && ht_key[h] != tid) h = (h + 1u) & ht_mask;
+      if (ht_key[h] == tid) {
+        tok_src[static_cast<size_t>(t)] = -2;
+        dup_first_t[static_cast<size_t>(t)] = ht_first[h];
+      } else {
+        ht_key[h] = tid;
+        ht_first[h] = t;
+        tok_src[static_cast<size_t>(t)] = -1;
+        uniq_misses.push_back({tid, t});
+      }
     }
-    if (misses.size() >= 16) {
-      const int n_thr = std::min<int>(8, static_cast<int>(misses.size()));
-      std::atomic<size_t> next_i{0};
+
+    if (!uniq_misses.empty()) {
+      const int n_slots = static_cast<int>(tags_.size());
+      std::vector<MissTask> ssd_reads;
+      ssd_reads.reserve(uniq_misses.size());
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& mt : uniq_misses) {
+          const int slot = mt.tid % n_slots;
+          if (tags_[static_cast<size_t>(slot)] == mt.tid) {
+            const uint8_t* slot_ptr = data_.data() + static_cast<size_t>(slot) * row_bytes_;
+            uint16_t* row_dst = dst_h_bf16 + static_cast<size_t>(mt.first_t) * h_row_elems;
+            std::memcpy(row_dst, slot_ptr, row_bytes_);
+          } else {
+            ssd_reads.push_back(mt);
+          }
+        }
+      }
+      if (!ssd_reads.empty()) {
+        const int n_thr = std::min<int>(8, static_cast<int>(ssd_reads.size()));
+        std::atomic<size_t> next_i{0};
+        std::vector<std::thread> thrs;
+        thrs.reserve(n_thr);
+        for (int wi = 0; wi < n_thr; ++wi) {
+          thrs.emplace_back([&]() {
+            while (true) {
+              const size_t idx = next_i.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= ssd_reads.size()) break;
+              const auto& mt = ssd_reads[idx];
+              uint16_t* row_dst = dst_h_bf16 + static_cast<size_t>(mt.first_t) * h_row_elems;
+              pread_exact(fd_, row_dst, row_bytes_,
+                          base_offset_ + static_cast<uint64_t>(mt.tid) * row_bytes_, "embed.weight");
+            }
+          });
+        }
+        for (auto& th : thrs) th.join();
+      }
+    }
+
+    const int n_thr = std::min<int>(8, std::max(1, T / 32));
+    const int chunk = (T + n_thr - 1) / n_thr;
+    auto fill_range = [&](int t0, int t1) {
+      for (int t = t0; t < t1; ++t) {
+        const int src = tok_src[static_cast<size_t>(t)];
+        uint16_t* row_dst = dst_h_bf16 + static_cast<size_t>(t) * h_row_elems;
+        if (src >= 0) {
+          const uint8_t* hp = hot_data_.data() + static_cast<size_t>(src) * row_bytes_;
+          for (int m = 0; m < hc_mult; ++m) {
+            std::memcpy(row_dst + static_cast<size_t>(m) * hidden_size_, hp, row_bytes_);
+          }
+        } else if (src == -1) {
+          for (int m = 1; m < hc_mult; ++m) {
+            std::memcpy(row_dst + static_cast<size_t>(m) * hidden_size_, row_dst, row_bytes_);
+          }
+        }
+      }
+      for (int t = t0; t < t1; ++t) {
+        if (tok_src[static_cast<size_t>(t)] == -2) {
+          const uint16_t* src_row = dst_h_bf16 + static_cast<size_t>(dup_first_t[static_cast<size_t>(t)]) * h_row_elems;
+          uint16_t* row_dst = dst_h_bf16 + static_cast<size_t>(t) * h_row_elems;
+          for (int m = 0; m < hc_mult; ++m) {
+            std::memcpy(row_dst + static_cast<size_t>(m) * hidden_size_, src_row, row_bytes_);
+          }
+        }
+      }
+    };
+    if (n_thr > 1) {
       std::vector<std::thread> thrs;
       thrs.reserve(n_thr);
       for (int wi = 0; wi < n_thr; ++wi) {
-        thrs.emplace_back([&]() {
-          while (true) {
-            size_t idx = next_i.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= misses.size()) break;
-            const auto [slot, tid] = misses[idx];
-            uint8_t* slot_ptr = data_.data() + static_cast<size_t>(slot) * row_bytes_;
-            pread_exact(fd_, slot_ptr, row_bytes_,
-                        base_offset_ + static_cast<uint64_t>(tid) * row_bytes_, "embed.weight");
-            tags_[slot] = tid;
-          }
-        });
+        const int t0 = wi * chunk;
+        const int t1 = std::min(T, t0 + chunk);
+        if (t0 >= t1) break;
+        thrs.emplace_back([&, t0, t1]() { fill_range(t0, t1); });
       }
       for (auto& th : thrs) th.join();
+    } else {
+      fill_range(0, T);
     }
-  }
-  const size_t h_row_elems = static_cast<size_t>(hc_mult) * static_cast<size_t>(hidden_size_);
-  // Step 10C: Parallelize 4x HC replication memcpy across 8 threads when zero slot collisions exist.
-  bool can_parallel_copy = (T >= 512);
-  if (can_parallel_copy) {
-    for (int t = 0; t < T; ++t) {
-      const int32_t tid = token_ids[t];
-      if (tags_[tid % static_cast<int>(tags_.size())] != tid) {
-        can_parallel_copy = false;
-        break;
-      }
-    }
-  }
-  if (can_parallel_copy) {
-    constexpr int kCopyThreads = 8;
-    const int chunk = (T + kCopyThreads - 1) / kCopyThreads;
-    std::vector<std::thread> thrs;
-    thrs.reserve(kCopyThreads);
-    for (int wi = 0; wi < kCopyThreads; ++wi) {
-      const int t0 = wi * chunk;
-      const int t1 = std::min(T, t0 + chunk);
-      if (t0 >= t1) break;
-      thrs.emplace_back([&, t0, t1]() {
-        const int n_slots = static_cast<int>(tags_.size());
-        for (int t = t0; t < t1; ++t) {
-          const int slot = token_ids[t] % n_slots;
-          const uint8_t* slot_ptr = data_.data() + static_cast<size_t>(slot) * row_bytes_;
-          uint16_t* row_dst = dst_h_bf16 + static_cast<size_t>(t) * h_row_elems;
-          for (int m = 0; m < hc_mult; ++m) {
-            std::memcpy(row_dst + static_cast<size_t>(m) * hidden_size_, slot_ptr, row_bytes_);
-          }
-        }
-      });
-    }
-    for (auto& th : thrs) th.join();
     return;
   }
+
+  std::lock_guard<std::mutex> lock(mu_);
   for (int t = 0; t < T; ++t) {
     int32_t tid = token_ids[t];
     if (tid < 0 || tid >= vocab_size_) {
