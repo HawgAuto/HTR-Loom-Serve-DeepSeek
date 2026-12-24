@@ -450,6 +450,8 @@ HealthSnapshot Dsv41Scheduler::health() const {
   h.dspark_ready = eng_.dspark_ready();
   h.graph_enabled = eng_.graph_enabled();
   h.engram_ready = eng_.engram_ready();
+  h.vision_ready = eng_.vision_ready();
+  h.vision_resident = eng_.vision_resident();
   h.prefix_cache_mib = prefix_cache_mib_;
   if (prefix_cache_ && prefix_cache_->enabled()) {
     size_t win_bytes = 0;
@@ -2064,7 +2066,7 @@ void Dsv41Scheduler::worker_loop() {
 
         // YOCO-Split chunked prefill: enqueue as PREFILL instead of blocking active decode
         if constexpr (HasStepMixedYoco<Dsv41Engine>) {
-          if (has_active_decode && prompt_n > chunk_t) {
+          if (has_active_decode && prompt_n > chunk_t && job->req.image_patches.empty()) {
             const int est_cached = (prefix_cache_ && prefix_cache_->enabled())
                                        ? prefix_cache_->lookup_longest(job->req.prompt_ids, prompt_n - 1)
                                        : 0;
@@ -2104,6 +2106,61 @@ void Dsv41Scheduler::worker_loop() {
         const auto t_pf0 = std::chrono::steady_clock::now();
         bool has_full_win40 = false;
         int cached_n = 0;
+
+        // Image prompts skip the prefix cache: every image token has the same ID, so two different
+        // pictures would look like the same prefix.
+        if (!job->req.image_patches.empty()) {
+          std::vector<EncodedVisionImage> enc_imgs;
+          try {
+            enc_imgs = eng_.encode_vision_patches(job->req.image_patches);
+          } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[Vision] image encode error: %s\n", ex.what());
+            eng_.reset_slot(job->slot);
+            finish_job(job, "error");
+            free_slots.push_back(job->slot);
+            return;
+          }
+          constexpr int32_t kImgId = Config::IMAGE_TOKEN_ID;
+          std::vector<int32_t> exp_ids;
+          std::vector<int8_t> exp_types;
+          exp_ids.reserve(job->req.prompt_ids.size() + enc_imgs.size() * 512);
+          exp_types.reserve(exp_ids.capacity());
+          size_t ii = 0;
+          for (int32_t tid : job->req.prompt_ids) {
+            if (tid == kImgId && ii < enc_imgs.size()) {
+              const auto& tt = enc_imgs[ii++].token_types;
+              exp_ids.insert(exp_ids.end(), tt.size(), kImgId);
+              exp_types.insert(exp_types.end(), tt.begin(), tt.end());
+            } else {
+              exp_ids.push_back(tid);
+              exp_types.push_back(static_cast<int8_t>(VlTokenType::Text));
+            }
+          }
+          const int vl_n = static_cast<int>(exp_ids.size());
+          if (vl_n <= 0 || vl_n >= eng_.max_seq_len()) {
+            eng_.reset_slot(job->slot);
+            finish_job(job, "context_length_exceeded");
+            free_slots.push_back(job->slot);
+            return;
+          }
+          job->req.prompt_ids = std::move(exp_ids);
+          w_logits.resize(V);
+          eng_.prefill_slot_vl(job->slot, job->req.prompt_ids.data(), exp_types.data(),
+                               enc_imgs, vl_n, w_logits.data(), job->req.cancelled);
+          const auto t_pf1 = std::chrono::steady_clock::now();
+          job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+          job->stats.cached_tokens = 0;
+          job->stats.prompt_tokens = vl_n;
+          sm.input_tokens.fetch_add(static_cast<uint64_t>(vl_n), std::memory_order_relaxed);
+          sm.prefill_computed.fetch_add(static_cast<uint64_t>(vl_n), std::memory_order_relaxed);
+          sm.prefill_ns.fetch_add(
+              static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(t_pf1 - t_pf0).count()),
+              std::memory_order_relaxed);
+          finalize_admitted(job, vl_n, t_pf1, w_logits.data(), defer_sam);
+          return;
+        }
+
         if (use_pc) {
           cached_n = lookup_and_restore_prefix(job, has_full_win40);
         }
@@ -2155,9 +2212,13 @@ void Dsv41Scheduler::worker_loop() {
       };
 
       const int n_admit = static_cast<int>(w_admit.size());
+      bool any_vl = false;
+      for (const auto& j : w_admit) {
+        if (!j->req.image_patches.empty()) { any_vl = true; break; }
+      }
       if (n_admit == 1) {
         run_single_prefill(w_admit[0], w_admit_lens[0], !active.empty());
-      } else if (n_admit >= 2 && use_pc) {
+      } else if (n_admit >= 2 && (use_pc || any_vl)) {
         for (int i = 0; i < n_admit; ++i) {
           run_single_prefill(w_admit[static_cast<size_t>(i)], w_admit_lens[static_cast<size_t>(i)], true);
         }

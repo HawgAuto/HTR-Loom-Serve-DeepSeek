@@ -52,7 +52,8 @@ LOOM_SRCS := \
 	kernels/w13_c64_i8epi.loom
 
 LOOM_HSACOS := $(patsubst kernels/%.loom,$(BUILD)/%.hsaco,$(LOOM_SRCS))
-HIP_HSACOS  := $(BUILD)/dsv41_ops.hsaco $(BUILD)/dsv41_attn_opt.hsaco $(BUILD)/dsv41_tree_attn.hsaco
+HIP_HSACOS  := $(BUILD)/dsv41_ops.hsaco $(BUILD)/dsv41_attn_opt.hsaco $(BUILD)/dsv41_tree_attn.hsaco \
+               $(BUILD)/dsv41_vision.hsaco
 ALL_HSACOS  := $(LOOM_HSACOS) $(HIP_HSACOS)
 
 XDNA_SRCS   := \
@@ -66,6 +67,7 @@ RT_OBJS := \
 	$(BUILD)/engram.o \
 	$(BUILD)/htr_w11_kernels.o \
 	$(BUILD)/dsv41_ops_hrx.o \
+	$(BUILD)/dsv41_vision.o \
 	$(BUILD)/sampler.o \
 	$(BUILD)/dsv41_weights.o \
 	$(BUILD)/dsv41_dspark.o \
@@ -85,7 +87,7 @@ all: hsaco server
 help:
 	@echo "Targets:"
 	@echo "  all      GPU code objects + build/dsv41-loom-serve (default)"
-	@echo "  hsaco    GPU code objects only (19 Loom + 3 HIP modules)"
+	@echo "  hsaco    GPU code objects only (19 Loom + 4 HIP modules)"
 	@echo "  server   build/dsv41-loom-serve only"
 	@echo "  xdna     optional XDNA2 NPU shared-expert binaries"
 	@echo "  tests    test and benchmark binaries"
@@ -132,6 +134,12 @@ $(BUILD)/dsv41_tree_attn.hsaco: kernels/dsv41_tree_attn.hip | $(BUILD)
 	rm -f $@.bundle
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
 
+$(BUILD)/dsv41_vision.hsaco: kernels/dsv41_vision.hip | $(BUILD)
+	$(HIPCC) $(HIP_FLAGS) -o $@.bundle $<
+	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$@.bundle -output=$@ -unbundle
+	rm -f $@.bundle
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@; fi
+
 $(BUILD)/%.xdna: kernels/xdna/%.loom | $(BUILD)
 	$(LOOM_COMP) --target=$(XDNA_TARGET) $< --output=$@
 
@@ -151,6 +159,7 @@ tests: \
 	$(BUILD)/test_dsv41_e2e_phase1 \
 	$(BUILD)/test_dsv41_batch_graph \
 	$(BUILD)/test_dsv41_server \
+	$(BUILD)/test_dsv41_vision \
 	$(BUILD)/bench_prefill_depths \
 	$(BUILD)/bench_decode
 
@@ -195,6 +204,9 @@ $(BUILD)/test_dsv41_prefill_ops: tests/test_dsv41_prefill_ops.cpp $(BUILD)/hrx_c
 
 $(BUILD)/test_dsv41_npu_shared: tests/test_dsv41_npu_shared.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_weights.o $(BUILD)/dsv41_npu_shared.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_weights.o $(BUILD)/dsv41_npu_shared.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_vision: tests/test_dsv41_vision.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_vision.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_vision.o $(LDFLAGS) -o $@
 
 $(BUILD)/test_prefill_batch_repro: tests/test_prefill_batch_repro.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@

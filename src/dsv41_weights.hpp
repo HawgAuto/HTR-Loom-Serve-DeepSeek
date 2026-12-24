@@ -49,6 +49,7 @@ struct Dsv41LayerWeights {
   // Router
   htr::HrxBuffer gate_w;          // BF16 [384, 5120]
   htr::HrxBuffer gate_bias;       // F32  [384]
+  htr::HrxBuffer gate_bias_vl;    // F32  [384] (vision-token routing bias, optional 60 KiB total)
 
   // Engram (layers 1 & 14)
   bool has_engram = false;
@@ -171,6 +172,13 @@ class Dsv41Weights {
   const HtrW11Linear& head() const { return head_; }
   const EmbedRowCache& embed() const { return embed_; }
 
+  bool has_image_delims() const {
+    return !image_start_.empty() && !image_newline_.empty() && !image_end_.empty();
+  }
+  const uint16_t* image_start() const { return image_start_.data(); }
+  const uint16_t* image_newline() const { return image_newline_.data(); }
+  const uint16_t* image_end() const { return image_end_.data(); }
+
   uint64_t resident_bytes() const { return resident_bytes_; }
   double load_seconds() const { return load_seconds_; }
   int loaded_layers() const { return loaded_layers_; }
@@ -185,6 +193,9 @@ class Dsv41Weights {
   EmbedRowCache embed_;
   htr::HrxBuffer final_norm_;
   HtrW11Linear head_;
+  std::vector<uint16_t> image_start_;
+  std::vector<uint16_t> image_newline_;
+  std::vector<uint16_t> image_end_;
   std::array<Dsv41LayerWeights, Config::NUM_LAYERS> layers_;
   Dsv41DSparkWeights dspark_;
 

@@ -195,6 +195,7 @@ class Dsv41HttpServer {
   void handle_openai_completions(int fd, const std::string& body, bool keep_alive, bool& sse_started);
   void handle_openai_responses(int fd, const std::string& body, bool keep_alive, bool& sse_started);
   void handle_anthropic_messages(int fd, const std::string& body, bool keep_alive, bool& sse_started);
+  bool prepare_images(GenerationRequest& gen, std::string& err) const;
   void handle_anthropic_count_tokens(int fd, const std::string& body, bool keep_alive);
   void handle_tokenize(int fd, const std::string& body, bool keep_alive);
   void handle_detokenize(int fd, const std::string& body, bool keep_alive);

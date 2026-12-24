@@ -23,6 +23,7 @@
 | `--dspark-max-batch N` | `4` | Largest batch that uses the draft model |
 | `--dspark-conf-thresh F` | off | Drop draft tokens below this confidence |
 | `--think-budget N` | `0` | Reasoning token cap: negative is off, `0` is automatic |
+| `--vision-resident` | | Keep the 926 MiB vision model loaded. By default it loads for each request with images. `DSV41_VISION_RESIDENT=1` does the same |
 | `--no-graph` | | Disable captured decode graphs |
 | `--load-threads N` | `8` | Weight loader threads |
 | `--model-id ID` | `deepseek-v4.1-flash` | Model name reported by the API |

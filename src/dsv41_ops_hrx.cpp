@@ -1562,11 +1562,22 @@ void Dsv41OpsHrx::router_topk(const htr::HrxContext& ctx,
                               const htr::HrxBuffer& logits_f32,
                               const htr::HrxBuffer& bias_f32,
                               int T, int E, int K, int n_rank, float route_scale) const {
+  router_topk_off(ctx, topk_idx_i32, 0, topk_w_f32, 0, rank_idx_i32,
+                  logits_f32, 0, bias_f32, T, E, K, n_rank, route_scale);
+}
+
+void Dsv41OpsHrx::router_topk_off(const htr::HrxContext& ctx,
+                                  const htr::HrxBuffer& topk_idx_i32, size_t idx_off,
+                                  const htr::HrxBuffer& topk_w_f32, size_t w_off,
+                                  const htr::HrxBuffer* rank_idx_i32,
+                                  const htr::HrxBuffer& logits_f32, size_t logits_off,
+                                  const htr::HrxBuffer& bias_f32,
+                                  int T, int E, int K, int n_rank, float route_scale) const {
   if (T <= 0) return;
   hrx_buffer_ref_t refs[5] = {
-      topk_idx_i32.ref(), topk_w_f32.ref(),
+      topk_idx_i32.ref(idx_off), topk_w_f32.ref(w_off),
       (rank_idx_i32 && n_rank > 0) ? rank_idx_i32->ref() : dummy_buf_.ref(),
-      logits_f32.ref(), bias_f32.ref()};
+      logits_f32.ref(logits_off), bias_f32.ref()};
   struct __attribute__((packed)) C {
     int32_t E, K, n_rank;
     float route_scale;

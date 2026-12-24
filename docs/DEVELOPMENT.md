@@ -5,7 +5,7 @@
 | Target | Builds |
 |---|---|
 | `make all` | GPU kernels and the server |
-| `make hsaco` | GPU kernels only: 19 Loom and 3 HIP modules |
+| `make hsaco` | GPU kernels only: 19 Loom and 4 HIP modules |
 | `make server` | `build/dsv41-loom-serve` |
 | `make xdna` | Optional NPU binaries |
 | `make tests` | Tests and benchmarks |
@@ -20,6 +20,7 @@ Each kernel build runs `audit_isa.py`, which reports spills, scratch use and reg
 export DSV41_MODEL_DIR=/path/to/checkpoint
 build/test_dsv41_server "$DSV41_MODEL_DIR"     # CPU only: tokenizer, tool-call parser, sampler, suffix matcher
 build/test_hrx_ops_abi                         # GPU kernel interface
+build/test_dsv41_vision "$DSV41_MODEL_DIR" build out.bin photo.jpg   # vision model on the GPU
 build/test_dsv41_batch_graph --no-engram --dspark-k 5
 build/bench_prefill_depths --no-engram --depths 512,1024,2048,4096
 ```
@@ -33,6 +34,7 @@ Known numerical note (`TEST 3A`): In `test_dsv41_batch_graph`, `verify_slot(T=6)
 | `src/dsv41_engine.*`, `src/dsv41_scheduler.*` | Model execution, batching, speculative decoding |
 | `src/dsv41_http_server.*`, `src/dsml_fsm.hpp` | HTTP API and tool-call parsing |
 | `src/dsv41_weights.*`, `src/htr_w11_kernels.*` | Checkpoint loading and HTR kernel dispatch |
+| `src/dsv41_vision.*` | Image decoding and the vision model |
 | `src/dsv41_dspark.*`, `src/dual_sam.hpp` | Draft model and repeated-text matcher |
 | `src/engram.*`, `src/prefix_cache.*` | Engram tables on SSD; prefix cache in RAM and on disk |
 | `src/hrx_ctx.*`, `src/dsv41_ops_hrx.*` | HRX runtime wrapper and GPU dispatch |

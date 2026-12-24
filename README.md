@@ -2,7 +2,7 @@
 
 # HTR Loom Serve: DeepSeek
 
-A C++20 inference server for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on AMD Strix Halo. It keeps the full 549B-parameter MoE in the memory of one 128 GB machine, with up to 1M tokens of context, and serves OpenAI- and Anthropic-style APIs.
+A C++20 inference server for [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on AMD Strix Halo. It keeps the full 549B-parameter MoE in the memory of one 128 GB machine, with up to 1M tokens of context, takes text and images, and serves OpenAI- and Anthropic-style APIs.
 
 There is no Docker, PyTorch or Python in the serving path. The GPU kernels are written in [Loom](https://github.com/ROCm/hrx-system) and HIP for `gfx1151`, and the weights use [HTR](https://github.com/HawgAuto/HTR-HaloTrellis-Quantizer) trellis quantization.
 
@@ -126,6 +126,19 @@ python3 -m venv .venv && .venv/bin/pip install "tokenizers<1" numpy
 | `POST /v1/messages` | Anthropic Messages |
 | `GET /v1/models` | Model list |
 | `GET /health`, `GET /metrics` | Status and Prometheus metrics |
+
+### Images
+
+Send pictures in chat, Responses or Anthropic Messages requests. A picture can be base64 data, a web link, or a path to a file on the server:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "/home/me/photo.jpg"}},
+    {"type": "text", "text": "What is in this picture?"}]}]}'
+```
+
+JPEG, PNG, GIF and BMP work; WebP does not yet. Each picture uses up to 1,024 tokens. The vision model takes no memory until a request has a picture, then loads for that request (926 MiB). Pass `--vision-resident` to keep it loaded. Web links need `curl` on the server.
 
 ## How it works
 

@@ -768,7 +768,7 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
   std::vector<OwnedShard> shards;
   shards.reserve(1 + 1 + static_cast<size_t>(load_layers) * 4 + (load_dspark ? Config::NUM_DRAFT_LAYERS : 0));
 
-  // 1. Top unquantized tensors (embed.weight via 15 MiB pread cache; vision.safetensors SKIPPED)
+  // 1. Top unquantized tensors (embed.weight via the row cache, plus the three image delimiter embeddings)
   {
     shards.emplace_back(model_dir + "/unquantized/top.safetensors");
     const auto& top = shards.back();
@@ -776,6 +776,22 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
     embed_.open(top.path, emb_e->file_offset,
                 static_cast<int>(emb_e->shape[0]), static_cast<int>(emb_e->shape[1]));
     alloc_enqueue_into(final_norm_, top, "norm.weight");
+    auto load_host_bf16 = [&](const std::string& tname, std::vector<uint16_t>& dst) {
+      dst.clear();
+      const auto* te = top.st.find(tname);
+      if (!te || te->nbytes != static_cast<size_t>(Config::HIDDEN_SIZE) * sizeof(uint16_t)) return;
+      dst.resize(static_cast<size_t>(Config::HIDDEN_SIZE));
+      int tfd = ::open(top.path.c_str(), O_RDONLY);
+      if (tfd >= 0) {
+        pread_exact(tfd, dst.data(), te->nbytes, te->file_offset, tname.c_str());
+        ::close(tfd);
+      } else {
+        dst.clear();
+      }
+    };
+    load_host_bf16("image_start", image_start_);
+    load_host_bf16("image_newline", image_newline_);
+    load_host_bf16("image_end", image_end_);
   }
 
   // 2. LM Head (HTR-W1.1 K5)
@@ -832,6 +848,9 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
     alloc_enqueue_f32_as_bf16_into(lw.hc_ffn_fn, sh_unq, pfx + "hc_ffn_fn");
     alloc_enqueue_into(lw.gate_w, sh_unq, pfx + "ffn.gate.weight");
     alloc_enqueue_into(lw.gate_bias, sh_unq, pfx + "ffn.gate.bias");
+    if (sh_unq.st.find(pfx + "ffn.gate.bias_vl") != nullptr) {
+      alloc_enqueue_into(lw.gate_bias_vl, sh_unq, pfx + "ffn.gate.bias_vl");
+    }
 
     if (lw.has_engram) {
       const auto* qe = require_tensor(sh_unq, pfx + "engram.q_weight");

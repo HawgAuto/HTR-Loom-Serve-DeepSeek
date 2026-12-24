@@ -2,6 +2,10 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
+## 0.0.3 — unreleased
+
+- **Image input:** chat, Responses and Anthropic Messages requests accept pictures as base64 data, web links or local file paths. It runs DeepSeek's own vision model on the GPU, loaded only while a request needs it.
+
 ## 0.0.2 — 2026-12-24
 
 - **Prebuilt package:** `make dist` builds a self-contained Linux tarball for `gfx1151` with the server, `libhrx.so`, the GPU kernels and the Engram metadata. No compiler, Bazel, HIP or Python is needed to run it.

@@ -364,7 +364,15 @@ class Dsv41OpsHrx {
                    const htr::HrxBuffer* rank_idx_i32,
                    const htr::HrxBuffer& logits_f32,
                    const htr::HrxBuffer& bias_f32,
-                   int T, int E, int K, int n_rank, float route_scale) const;
+                   int T, int E, int K, int n_rank = 0, float route_scale = 1.5f) const;
+
+  void router_topk_off(const htr::HrxContext& ctx,
+                       const htr::HrxBuffer& topk_idx_i32, size_t idx_off,
+                       const htr::HrxBuffer& topk_w_f32, size_t w_off,
+                       const htr::HrxBuffer* rank_idx_i32,
+                       const htr::HrxBuffer& logits_f32, size_t logits_off,
+                       const htr::HrxBuffer& bias_f32,
+                       int T, int E, int K, int n_rank = 0, float route_scale = 1.5f) const;
 
   void swiglu_bf16(const htr::HrxContext& ctx,
                    const htr::HrxBuffer& mid_bf16,

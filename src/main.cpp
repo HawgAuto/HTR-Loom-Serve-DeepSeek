@@ -43,6 +43,7 @@ void print_usage(const char* prog) {
       "  --kv-cache-dir DIR      NVMe Tier-2 persistent KV cache directory (default: $XDG_CACHE_HOME/dsv41-kv or ~/.cache/dsv41-kv)\n"
       "  --kv-cache-gb N         NVMe Tier-2 KV cache capacity in GiB (default: 32; 0=off)\n"
       "  --no-kv-cache           Disable NVMe Tier-2 persistent KV cache (RAM-only)\n"
+      "  --vision-resident       Keep the 926 MiB vision tower loaded (default: load it per image request)\n"
       "  --kernels DIR           Kernel .hsaco directory (default: build)\n"
       "  --host ADDR             HTTP bind host (default: 0.0.0.0)\n"
       "  --port PORT             HTTP bind port (default: 8000)\n"
@@ -79,6 +80,9 @@ int main(int argc, char** argv) {
   std::string kv_cache_dir = default_kv_cache_dir();
   size_t kv_cache_gb = 32;
 
+  if (const char* e = std::getenv("DSV41_VISION_RESIDENT"); e && *e) {
+    opts.vision_resident = (std::atoi(e) != 0);
+  }
   if (const char* e = std::getenv("DSV41_THINK_BUDGET"); e && *e) {
     think_budget = std::atoi(e);
   }
@@ -117,6 +121,8 @@ int main(int argc, char** argv) {
     } else if (std::strcmp(argv[i], "--no-kv-cache") == 0) {
       kv_cache_gb = 0;
       kv_cache_dir.clear();
+    } else if (std::strcmp(argv[i], "--vision-resident") == 0) {
+      opts.vision_resident = true;
     } else if (arg("--kernels")) {
       opts.kernel_dir = argv[++i];
     } else if (arg("--host")) {

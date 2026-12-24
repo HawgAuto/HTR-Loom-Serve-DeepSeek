@@ -100,7 +100,9 @@ std::array<int64_t, 4> make_tail4(const std::vector<int64_t>& hist) {
   std::array<int64_t, 4> t{-1, -1, -1, -1};
   const size_t n = hist.size();
   for (size_t k = 0; k < 4 && k < n; ++k) {
-    t[k] = hist[n - 1 - k];
+    const int64_t v = hist[n - 1 - k];
+    if (v < 0) break;  // kEngramDeadToken (-1) on image spans blocks all earlier n-gram slots
+    t[k] = v;
   }
   return t;
 }
@@ -398,6 +400,11 @@ struct EngineAux {
   int next_engram_n = 0;
   bool moe_skipped_comb_pending = false;
 
+  // Active only during prefill_slot_vl() chunks (false on all text-only paths).
+  bool vl_active = false;
+  const int8_t* vl_token_types = nullptr;
+  const uint16_t* const* vl_row_ptrs = nullptr;
+  int vl_total_len = 0;
   // Deferred DSpark post-verify seeding + per-slot row offset in b_main_hiddens_ for verify_batch.
   bool defer_dspark_seed = false;
   std::vector<int> verify_batch_row_off;
@@ -612,6 +619,14 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
       if (candidate->init(ctx, opts_.kernel_dir, weights_, htr_, max_t_, npu_layers)) {
         npu_sh_ = std::move(candidate);
       }
+    }
+  }
+
+  vision_.reset();
+  if (weights_.has_image_delims()) {
+    auto vcand = std::make_unique<Dsv41Vision>();
+    if (vcand->init(ctx, opts_.model_dir, opts_.kernel_dir, opts_.vision_resident)) {
+      vision_ = std::move(vcand);
     }
   }
 
@@ -1406,7 +1421,48 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       }
       htr_.dense_linear(*ctx_, b_eng_kv_, 0, ein, 0, lw.eng_wkv,
                         b_htr_sx_, b_logits_, T, /*out_bf16=*/true);
-      ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, T, D, Config::RMS_EPS);
+      if (aux.vl_active && aux.vl_token_types) {
+        // Exact inference/model.py engram_mask = ~image_mask: preserve b_h_ unchanged on image rows.
+        constexpr size_t kRowBytes = static_cast<size_t>(Config::HC_DIM) * sizeof(uint16_t);
+        std::vector<std::pair<int, int>> img_runs;
+        int total_img = 0;
+        for (int t = 0; t < T; ) {
+          const int p = start_pos + t;
+          if (p >= 0 && p < aux.vl_total_len && aux.vl_token_types[p] >= 0) {
+            int t1 = t + 1;
+            while (t1 < T && (start_pos + t1) < aux.vl_total_len &&
+                   aux.vl_token_types[start_pos + t1] >= 0) {
+              ++t1;
+            }
+            img_runs.emplace_back(t, t1 - t);
+            total_img += (t1 - t);
+            t = t1;
+          } else {
+            ++t;
+          }
+        }
+        if (total_img > 0) {
+          auto b_saved = ctx_->alloc_buffer(static_cast<size_t>(total_img) * kRowBytes, false, false);
+          size_t off = 0;
+          for (const auto& [r0, rlen] : img_runs) {
+            const size_t nb = static_cast<size_t>(rlen) * kRowBytes;
+            ctx_->copy_d2d(b_h_, static_cast<size_t>(r0) * kRowBytes, b_saved, off, nb);
+            off += nb;
+          }
+          ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, T, D, Config::RMS_EPS);
+          off = 0;
+          for (const auto& [r0, rlen] : img_runs) {
+            const size_t nb = static_cast<size_t>(rlen) * kRowBytes;
+            ctx_->copy_d2d(b_saved, off, b_h_, static_cast<size_t>(r0) * kRowBytes, nb);
+            off += nb;
+          }
+          ctx_->sync();
+        } else {
+          ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, T, D, Config::RMS_EPS);
+        }
+      } else {
+        ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, T, D, Config::RMS_EPS);
+      }
       emit_hook("engram_out", b_h_, Config::HC_DIM, false);
     }
     if (do_prof) pr.engram += prof_ms(*ctx_, pt0);
@@ -1967,8 +2023,25 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       npu_sh_->launch_async(l, b_x_, T);
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
       ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, T, E, D, false);
-      ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
-                       T, E, K, 0, /*route_scale=*/1.0f);
+      if (aux.vl_active && aux.vl_token_types && lw.gate_bias_vl) {
+        int rt = 0;
+        while (rt < T) {
+          const bool img0 = (start_pos + rt < aux.vl_total_len && aux.vl_token_types[start_pos + rt] >= 0);
+          int rt1 = rt + 1;
+          while (rt1 < T && ((start_pos + rt1 < aux.vl_total_len && aux.vl_token_types[start_pos + rt1] >= 0) == img0)) ++rt1;
+          ops_.router_topk_off(*ctx_,
+                               b_topk_idx_, static_cast<size_t>(rt) * K * sizeof(int32_t),
+                               b_topk_w_,   static_cast<size_t>(rt) * K * sizeof(float),
+                               nullptr,
+                               b_rlogits_,  static_cast<size_t>(rt) * E * sizeof(float),
+                               img0 ? lw.gate_bias_vl : lw.gate_bias,
+                               rt1 - rt, E, K, 0, /*route_scale=*/1.0f);
+          rt = rt1;
+        }
+      } else {
+        ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
+                         T, E, K, 0, /*route_scale=*/1.0f);
+      }
       htr_.moe_routed_prefill(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                               b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
                               T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
@@ -1979,8 +2052,25 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       aux.moe_skipped_comb_pending = false;
     } else {
       ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, T, E, D, false);
-      ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
-                       T, E, K, 0, /*route_scale=*/1.0f);
+      if (aux.vl_active && aux.vl_token_types && lw.gate_bias_vl) {
+        int rt = 0;
+        while (rt < T) {
+          const bool img0 = (start_pos + rt < aux.vl_total_len && aux.vl_token_types[start_pos + rt] >= 0);
+          int rt1 = rt + 1;
+          while (rt1 < T && ((start_pos + rt1 < aux.vl_total_len && aux.vl_token_types[start_pos + rt1] >= 0) == img0)) ++rt1;
+          ops_.router_topk_off(*ctx_,
+                               b_topk_idx_, static_cast<size_t>(rt) * K * sizeof(int32_t),
+                               b_topk_w_,   static_cast<size_t>(rt) * K * sizeof(float),
+                               nullptr,
+                               b_rlogits_,  static_cast<size_t>(rt) * E * sizeof(float),
+                               img0 ? lw.gate_bias_vl : lw.gate_bias,
+                               rt1 - rt, E, K, 0, /*route_scale=*/1.0f);
+          rt = rt1;
+        }
+      } else {
+        ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
+                         T, E, K, 0, /*route_scale=*/1.0f);
+      }
 
       static const bool no_fused_sh = env_flag_enabled("DSV41_NO_FUSED_SH");
       const bool use_fused_sh = !no_fused_sh && !hook && T >= 128 && INTER <= 3072 &&
@@ -2134,13 +2224,29 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
   } else {
     ctx_->sync();
     weights_.embed().gather_hc_bf16(tokens, T, Config::HC_MULT, static_cast<uint16_t*>(b_h_.host_ptr()));
+    if (aux.vl_active && aux.vl_row_ptrs) {
+      auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
+      for (int t = 0; t < T; ++t) {
+        const int p = start_pos + t;
+        if (p >= 0 && p < aux.vl_total_len && aux.vl_row_ptrs[p] != nullptr) {
+          const uint16_t* row = aux.vl_row_ptrs[p];
+          for (int m = 0; m < Config::HC_MULT; ++m) {
+            std::memcpy(h_dst + (static_cast<size_t>(t) * Config::HC_MULT + m) * D,
+                        row, static_cast<size_t>(D) * sizeof(uint16_t));
+          }
+        }
+      }
+    }
   }
 
   if (engram_.ready()) {
     std::vector<std::array<int64_t, 4>> tails;
     tails.reserve(static_cast<size_t>(T));
     for (int t = 0; t < T; ++t) {
-      st.engram_hist.push_back(engram_.compress_token(tokens[t]));
+      const int p = start_pos + t;
+      const bool is_img = (aux.vl_active && aux.vl_token_types &&
+                           p >= 0 && p < aux.vl_total_len && aux.vl_token_types[p] >= 0);
+      st.engram_hist.push_back(is_img ? -1LL : engram_.compress_token(tokens[t]));
       tails.push_back(make_tail4(st.engram_hist));
     }
     engram_.start_read_batch_tails_async(tails.data(), T);
@@ -2171,7 +2277,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
   const int n_layers = weights_.loaded_layers();
   const bool graph_t1 = (T == 1);
   const bool graph_tv = (T >= 2 && T <= kMaxVerifyGraphT && all_logits && htr_.has_moe_dedup());
-  const bool use_graph_3seg = (opts_.use_graph && !hook && slot >= 0 &&
+  const bool use_graph_3seg = (opts_.use_graph && !hook && !aux.vl_active && slot >= 0 &&
                                compute_logits && weights_.head().valid() &&
                                !LayerProf::get().enabled &&
                                (graph_t1 || graph_tv));
@@ -5501,6 +5607,90 @@ int32_t Dsv41Engine::decode_step(int32_t token, float* out_logits,
 
 int32_t Dsv41Engine::argmax_logits() const {
   return *static_cast<const int32_t*>(b_argmax_.host_ptr());
+}
+
+std::vector<EncodedVisionImage> Dsv41Engine::encode_vision_patches(
+    const std::vector<PreparedVisionPatches>& patches) {
+  if (!vision_ || !vision_->ready()) {
+    throw std::runtime_error("Dsv41Engine: vision tower not initialized");
+  }
+  return vision_->encode_patches_batch(ops_, patches);
+}
+
+void Dsv41Engine::prefill_slot_vl(int slot,
+                                  const int32_t* tokens,
+                                  const int8_t* token_types,
+                                  const std::vector<EncodedVisionImage>& images,
+                                  int total_len,
+                                  float* out_logits,
+                                  std::atomic<bool>* cancelled) {
+  if (slot < 0 || slot >= max_seqs_) {
+    throw std::runtime_error("Dsv41Engine::prefill_slot_vl: slot out of range");
+  }
+  if (!tokens || !token_types || total_len <= 0) return;
+  if (total_len > opts_.max_seq_len) {
+    throw std::runtime_error("Dsv41Engine::prefill_slot_vl: sequence exceeds max_seq_len");
+  }
+  reset_slot(slot);
+
+  // Build exact per-position BF16[5120] override pointers matching inference/model.py merge_image_embeddings().
+  std::vector<const uint16_t*> row_ptrs(static_cast<size_t>(total_len), nullptr);
+  size_t img_idx = 0;
+  size_t img_row = 0;
+  const uint16_t* p_start = weights_.image_start();
+  const uint16_t* p_nl    = weights_.image_newline();
+  const uint16_t* p_end   = weights_.image_end();
+  for (int pos = 0; pos < total_len; ++pos) {
+    const int8_t tt = token_types[pos];
+    if (tt < 0) continue;
+    if (tt == static_cast<int8_t>(VlTokenType::ImageStart)) {
+      row_ptrs[static_cast<size_t>(pos)] = p_start;
+    } else if (tt == static_cast<int8_t>(VlTokenType::ImageNewLine)) {
+      row_ptrs[static_cast<size_t>(pos)] = p_nl;
+    } else if (tt == static_cast<int8_t>(VlTokenType::ImageEnd)) {
+      row_ptrs[static_cast<size_t>(pos)] = p_end;
+      if (img_idx < images.size()) {
+        ++img_idx;
+        img_row = 0;
+      }
+    } else if (tt == static_cast<int8_t>(VlTokenType::Image)) {
+      if (img_idx < images.size()) {
+        const auto& emb = images[img_idx].embeddings;
+        const size_t n_rows = emb.size() / static_cast<size_t>(Config::HIDDEN_SIZE);
+        if (img_row < n_rows) {
+          row_ptrs[static_cast<size_t>(pos)] =
+              emb.data() + img_row * static_cast<size_t>(Config::HIDDEN_SIZE);
+          ++img_row;
+        }
+      }
+    }
+  }
+
+  auto& aux = get_aux(this);
+  struct VlGuard {
+    EngineAux& a;
+    ~VlGuard() {
+      a.vl_active = false;
+      a.vl_token_types = nullptr;
+      a.vl_row_ptrs = nullptr;
+      a.vl_total_len = 0;
+    }
+  } guard{aux};
+  aux.vl_active = true;
+  aux.vl_token_types = token_types;
+  aux.vl_row_ptrs = row_ptrs.data();
+  aux.vl_total_len = total_len;
+
+  int done = 0;
+  while (done < total_len) {
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) break;
+    const int chunk = std::min(max_t_, total_len - done);
+    const bool is_last = (done + chunk == total_len);
+    forward_chunk_slot(slot, tokens + done, chunk, done,
+                       is_last, /*all_logits=*/false,
+                       is_last ? out_logits : nullptr, {});
+    done += chunk;
+  }
 }
 
 void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_t* parents,
