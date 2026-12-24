@@ -2,9 +2,12 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
-## 0.0.3 — unreleased
+## 0.0.3 — 2026-12-24
 
 - **Image input:** chat, Responses and Anthropic Messages requests accept pictures as base64 data, web links or local file paths. It runs DeepSeek's own vision model on the GPU, loaded only while a request needs it.
+- **Kernel generators:** `tools/kernelgen/` holds the Python scripts that write 13 of the 19 Loom kernels. `generate.py --check` reports any kernel that no longer matches its generator.
+- **Sampling fix:** GPU sampling ignored the temperature when a batch held a single sequence. The server samples a lone request on the CPU, so this could only affect a token when a batch shrank to one mid-step.
+- **Tests:** added `bench_decode` and `test_dsv41_vision`.
 
 ## 0.0.2 — 2026-12-24
 

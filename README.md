@@ -55,9 +55,9 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ### 2. Get the server
 
 ```bash
-curl -LO https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases/download/v0.0.2/HTR-Loom-Serve-DeepSeek-v0.0.2-linux-x86_64-gfx1151.tar.gz
-tar xf HTR-Loom-Serve-DeepSeek-v0.0.2-linux-x86_64-gfx1151.tar.gz
-cd HTR-Loom-Serve-DeepSeek-v0.0.2-linux-x86_64-gfx1151
+curl -LO https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases/download/v0.0.3/HTR-Loom-Serve-DeepSeek-v0.0.3-linux-x86_64-gfx1151.tar.gz
+tar xf HTR-Loom-Serve-DeepSeek-v0.0.3-linux-x86_64-gfx1151.tar.gz
+cd HTR-Loom-Serve-DeepSeek-v0.0.3-linux-x86_64-gfx1151
 ```
 
 The package contains the server, its one library, the GPU kernels and the Engram metadata. To compile it yourself, see [Build from source](#build-from-source).

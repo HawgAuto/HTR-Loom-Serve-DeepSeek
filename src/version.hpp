@@ -4,5 +4,5 @@
 // Keep in sync with the top-level VERSION file and the matching git tag (v<version>).
 #define HTR_LOOM_SERVE_DSV_VERSION_MAJOR 0
 #define HTR_LOOM_SERVE_DSV_VERSION_MINOR 0
-#define HTR_LOOM_SERVE_DSV_VERSION_PATCH 2
-#define HTR_LOOM_SERVE_DSV_VERSION "0.0.2"
+#define HTR_LOOM_SERVE_DSV_VERSION_PATCH 3
+#define HTR_LOOM_SERVE_DSV_VERSION "0.0.3"
