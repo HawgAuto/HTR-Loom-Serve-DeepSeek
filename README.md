@@ -31,7 +31,7 @@ Speculative decoding helps most on predictable text such as code. On creative pr
 | Checkpoint | Weights in memory | Fits in 128 GB |
 |---|---:|---|
 | [1.55 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW) | 108.6 GiB | Yes, with more room for caches |
-| [1.65 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-1.65BPW) | 114.5 GiB | Yes, with the smaller caches used below |
+| [1.65 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-1.65BPW) | 114.5 GiB | Yes |
 | [3.125 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-3.125BPW) | 208.1 GiB | No |
 
 Sizes include the draft model. The model cards have quality results.
