@@ -120,6 +120,8 @@ class Dsv41Engine {
   static constexpr int kMinPrefillSlice = 128;
   // Tokens to take now from a prompt with rem tokens left at pos0, given room in this step (0 = wait).
   int prefill_slice(int pos0, int rem, int room) const;
+  // Same, for callers that cannot wait: always takes at least one token.
+  int prefill_chunk(int pos0, int rem, int room) const;
   int max_prefill_t() const { return max_t_; }
 
   void prefill_batch_slots(const int* slots,

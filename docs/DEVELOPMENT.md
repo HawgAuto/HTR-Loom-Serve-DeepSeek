@@ -22,6 +22,7 @@ build/test_dsv41_server "$DSV41_MODEL_DIR"     # CPU only: tokenizer, tool-call 
 build/test_hrx_ops_abi                         # GPU kernel interface
 build/test_dsv41_vision "$DSV41_MODEL_DIR" build out.bin photo.jpg   # vision model on the GPU
 build/test_dsv41_batch_graph --no-engram --dspark-k 5
+build/test_dsv41_indexer                   # needs only the GPU kernels, no model
 build/bench_decode "$DSV41_MODEL_DIR" prompt.ids 256 1 greedy -   # token IDs in a text file; no draft model
 build/bench_prefill_depths --no-engram --depths 512,1024,2048,4096
 ```

@@ -2273,7 +2273,7 @@ void Dsv41Scheduler::worker_loop() {
         // Process 1 active chunked prefill job at a time (keeps CED stash at 5.0 MiB exact).
         auto& pf = pf_jobs[0];
         const int prompt_n = static_cast<int>(pf->req.prompt_ids.size());
-        const int take_t = std::min(chunk_t, prompt_n - pf->pf_pos);
+        const int take_t = eng_.prefill_chunk(pf->pf_pos, prompt_n - pf->pf_pos, chunk_t);
         const int is_last = (pf->pf_pos + take_t >= prompt_n) ? 1 : 0;
 
         const int n_dec = static_cast<int>(dec_jobs.size());

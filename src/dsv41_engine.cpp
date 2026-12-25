@@ -2592,11 +2592,11 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   if (!use_ced) {
     int done = prefix_len;
     while (done < T) {
-      const int chunk = std::min(max_t_, T - done);
+      const int chunk = prefill_chunk(done, T - done, max_t_);
       const bool is_last = (done + chunk == T);
       if (!comp_ids.empty() && !is_last) {
         const int next_pos = done + chunk;
-        const int next_tc = std::min(max_t_, T - next_pos);
+        const int next_tc = prefill_chunk(next_pos, T - next_pos, max_t_);
         build_tails(next_pos, next_tc, tails_next);
         aux.next_engram_tails = tails_next.data();
         aux.next_engram_n = next_tc;
@@ -2643,10 +2643,8 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
     return 2048;
   }();
   auto chunk_len_at = [&](int p0) -> int {
-    int rem = T - p0;
-    int c = (p0 == prefix_len && engram_.ready() && ramp0_t > 0 && ramp0_t < max_t_ && rem_total > max_t_)
-                ? std::min(ramp0_t, rem)
-                : std::min(max_t_, rem);
+    const bool ramp = p0 == prefix_len && engram_.ready() && ramp0_t > 0 && ramp0_t < max_t_ && rem_total > max_t_;
+    int c = prefill_chunk(p0, T - p0, ramp ? ramp0_t : max_t_);
     if (out_enc_win20 && enc_checkpoint_pos > p0 && enc_checkpoint_pos < p0 + c) {
       c = enc_checkpoint_pos - p0;
     }
@@ -3044,6 +3042,11 @@ int Dsv41Engine::prefill_slice(int pos0, int rem, int room) const {
   if (pos0 == 0 && rem <= prefill_tail_len()) n = 0;  // runs all layers in one pass: wait for a step with room
   if (n <= 0) return room >= max_t_ ? room : 0;       // no step will ever have more room than this one
   return n;
+}
+
+int Dsv41Engine::prefill_chunk(int pos0, int rem, int room) const {
+  const int n = prefill_slice(pos0, rem, room);
+  return n > 0 ? n : std::min(rem, room);
 }
 
 // Attention for one sequence's rows of a shared encoder batch (L00..L19), starting at any position.
@@ -5462,7 +5465,7 @@ void Dsv41Engine::prefill_slot_vl(int slot,
   int done = 0;
   while (done < total_len) {
     if (cancelled && cancelled->load(std::memory_order_relaxed)) break;
-    const int chunk = std::min(max_t_, total_len - done);
+    const int chunk = prefill_chunk(done, total_len - done, max_t_);
     const bool is_last = (done + chunk == total_len);
     forward_chunk_slot(slot, tokens + done, chunk, done,
                        is_last, /*all_logits=*/false,

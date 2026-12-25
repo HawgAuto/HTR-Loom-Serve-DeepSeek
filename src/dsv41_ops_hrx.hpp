@@ -505,7 +505,6 @@ class Dsv41OpsHrx {
   bool has_idx_wmma_ = false;
   htr::HrxModule mod_idx_loom_;
   bool has_loom_idx_scores_v2_ = false;
-  bool has_loom_idx_topk_ = false;
   mutable htr::HrxBuffer idx_k_bf16_buf_;
   bool has_idx_bmw_ = false;
   bool has_bf16_wmma128_ = false;

@@ -2,6 +2,17 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
+## 0.0.4 — 2026-12-24
+
+- **Repeatable prefill:** the same prompt could give different answers from run to run, on INT8 and FP16. Long prompts pick which earlier compressed entries each token reads, and two kernels in that step were wrong:
+  - `dsv41_indexer_scores_bf16_wmma_v2_loom` wrote scores four at a time and skipped a group that ran past the end. When the entry count was not a multiple of four, the newest one to three entries kept whatever was in memory. This could happen on any prompt over 1,024 tokens, in every earlier release.
+  - `dsv41_indexer_topk_causal_loom`, used above 8,192 entries, returned its picks in a different order on each run. The server now uses `k_indexer_topk_causal` at every length. It keeps a fixed order and was faster in the kernel test. The old kernel is gone.
+- **Results no longer depend on the chunk size:** chunks under 128 tokens use the FP16 kernels and larger ones INT8, so a short last chunk changed precision partway through a prompt. A longer prompt is no longer cut that way. This applies to single requests, batches, image prompts, and prompts that arrive while others are generating.
+- **Batched prefill:** `prefill_step` runs slices of several prompts in one pass, from any position, and prefilling prompts together gives the same first token and next-token odds as prefilling them alone. The server uses it when prompts arrive together and the prefix cache is off.
+- **INT8-off fix:** prefill with `DSV41_IU8_WMMA=0` works again, and MoE scratch buffers are sized for the whole prefill chunk.
+- **Tests:** added `test_dsv41_indexer`, which checks both kernels against the CPU.
+- **Known issue, not new:** with drafting on, temperature 0 does not always pick the model's top token, so wording can change when several requests run at once. For plain greedy output, use `--dspark-k 0` with `DSV41_DEEP_SAM=0`.
+
 ## 0.0.3 — 2026-12-24
 
 - **Image input:** chat, Responses and Anthropic Messages requests accept pictures as base64 data, web links or local file paths. It runs DeepSeek's own vision model on the GPU, loaded only while a request needs it.

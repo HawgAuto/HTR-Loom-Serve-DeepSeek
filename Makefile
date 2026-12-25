@@ -152,6 +152,7 @@ tools: $(BUILD)/convert_engram_fp8_to_lm4
 
 tests: \
 	$(BUILD)/test_hrx_ops_abi \
+	$(BUILD)/test_dsv41_indexer \
 	$(BUILD)/test_engram_lm4 \
 	$(BUILD)/test_engram_lru_bench \
 	$(BUILD)/test_htr_w11_fp64 \
@@ -167,6 +168,9 @@ $(BUILD)/dsv41-loom-serve: $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(SRV_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_hrx_ops_abi: tests/test_hrx_ops_abi.cpp $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_indexer: tests/test_dsv41_indexer.cpp $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/dsv41_ops_hrx.o $(LDFLAGS) -o $@
 
 $(BUILD)/test_engram_lm4: tests/test_engram_lm4.cpp $(BUILD)/engram.o $(BUILD)/safetensors.o | $(BUILD)

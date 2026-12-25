@@ -290,7 +290,6 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
   }
   has_idx_wmma_ = has_export(mod_, kSymIndexerScoresWmma);
   has_loom_idx_scores_v2_ = false;
-  has_loom_idx_topk_ = false;
   {
     const size_t sl = hsaco_path.rfind('/');
     const std::string idx_dir = (sl == std::string::npos) ? "." : hsaco_path.substr(0, sl);
@@ -299,8 +298,7 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
       mod_idx_loom_ = ctx.load_hsaco(idx_path);
       has_loom_idx_scores_v2_ = has_export(mod_idx_loom_, "dsv41_idx_k_unpack_bf16_loom") &&
                                 has_export(mod_idx_loom_, "dsv41_indexer_scores_bf16_wmma_v2_loom");
-      has_loom_idx_topk_ = has_export(mod_idx_loom_, "dsv41_indexer_topk_causal_loom");
-      std::fprintf(stderr, "[IDX_LOOM] scores_v2=%d topk=%d from %s\n", has_loom_idx_scores_v2_, has_loom_idx_topk_, idx_path.c_str());
+      std::fprintf(stderr, "[IDX_LOOM] scores_v2=%d from %s\n", has_loom_idx_scores_v2_, idx_path.c_str());
     } catch (...) {}
   }
   has_idx_bmw_ = has_export(mod_, kSymBuildIdxBmw) &&
@@ -1032,13 +1030,6 @@ void Dsv41OpsHrx::indexer_topk_causal(const htr::HrxContext& ctx,
   if (T <= 0 || comp_len <= 0 || K <= 0) return;
   hrx_buffer_ref_t refs[2] = {out_idxs_i32.ref(out_off), scores_f32.ref()};
   struct __attribute__((packed)) C { int32_t comp_len, K, start_pos, cr; } c{comp_len, K, start_pos, cr};
-  static const bool no_loom_idx_tk = env_flag_enabled("DSV41_NO_LOOM_IDX");
-  if (!no_loom_idx_tk && has_loom_idx_topk_ && comp_len > 8192) {
-    ctx.dispatch(mod_idx_loom_, "dsv41_indexer_topk_causal_loom",
-                 static_cast<uint32_t>(T), 1, 1,
-                 refs, 2, &c, sizeof(c), 256, 1, 1);
-    return;
-  }
   ctx.dispatch(mod_, kSymIndexerTopkCausal,
                static_cast<uint32_t>(T), 1, 1,
                refs, 2, &c, sizeof(c), 256, 1, 1);
