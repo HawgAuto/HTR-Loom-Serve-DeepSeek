@@ -372,6 +372,14 @@ struct EngineAux {
   };
   static constexpr size_t kMaxPrefillGraphLru = 4;
   std::vector<PrefillGraphEntry> prefill_graphs;
+  // Last encoder rows of each unfinished prompt, so several prompts can be in flight at once.
+  struct PrefillStash {
+    htr::HrxBuffer h, pre;
+    htr::HrxBuffer x, pre_next, post, comb;  // L20 inputs, kept only for whole prompts that fit in the tail
+    int len = 0;
+    int pos = -1;
+  };
+  std::vector<PrefillStash> pf_stash;
   // Chunked YOCO CED state for step_mixed_yoco (1 active chunked prefill job at a time).
   int mixed_ced_slot = -1;
   int mixed_ced_pos = 0;
@@ -3023,22 +3031,167 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   }
 }
 
-void Dsv41Engine::prefill_batch_slots(const int* slots,
-                                      const int32_t* const* tokens,
-                                      const int* lens,
-                                      int B,
-                                      float* out_logits_batch,
-                                      std::atomic<bool>* const* cancelled_batch) {
-  if (B <= 0) return;
-  if (!slots || !tokens || !lens) {
-    throw std::runtime_error("Dsv41Engine::prefill_batch_slots: null argument pointer");
-  }
-  if (B == 1) {
-    prefill_slot(slots[0], tokens[0], lens[0], out_logits_batch,
-                 cancelled_batch ? cancelled_batch[0] : nullptr);
-    return;
+int Dsv41Engine::prefill_tail_len() const {
+  return dspark_ready() ? std::max(ced_tail_, Config::SLIDING_WINDOW) : ced_tail_;
+}
+
+// Steps under kMinPrefillSlice tokens use the FP16 kernels, larger ones INT8. A prompt must not change precision
+// because of how busy the server is, so no slice, and no remainder it leaves behind, may be shorter than that.
+int Dsv41Engine::prefill_slice(int pos0, int rem, int room) const {
+  if (rem <= room) return rem;
+  int n = room & ~(kMinPrefillSlice - 1);
+  if (rem - n < kMinPrefillSlice) n -= kMinPrefillSlice;
+  if (pos0 == 0 && rem <= prefill_tail_len()) n = 0;  // runs all layers in one pass: wait for a step with room
+  if (n <= 0) return room >= max_t_ ? room : 0;       // no step will ever have more room than this one
+  return n;
+}
+
+// Attention for one sequence's rows of a shared encoder batch (L00..L19), starting at any position.
+void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr int H = Config::NUM_HEADS;
+  constexpr int QLR = Config::Q_LORA_RANK;
+  constexpr int WIN = Config::SLIDING_WINDOW;
+  constexpr size_t vec_bytes = static_cast<size_t>(HD) * sizeof(float);
+  const auto& lw = weights_.layer(l);
+  auto& aux = get_aux(this);
+  const int cr = Config::compress_ratio(l);
+  const int rope_idx = (cr == 0) ? 0 : 1;
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  const int T = q.len, pos0 = q.pos0;
+  const size_t slot = static_cast<size_t>(q.slot);
+  const size_t q_off = static_cast<size_t>(q.t_off) * H * HD * sizeof(uint16_t);
+  const size_t kv_off = static_cast<size_t>(q.t_off) * HD * sizeof(uint16_t);
+  const size_t x_off = static_cast<size_t>(q.t_off) * D * sizeof(uint16_t);
+  const size_t qr_off = static_cast<size_t>(q.t_off) * QLR * sizeof(uint16_t);
+  const size_t cidx_off = static_cast<size_t>(q.t_off) * Config::INDEX_TOPK * sizeof(int32_t);
+  const auto& win_pool = win_kv_pool_[static_cast<size_t>(l)];
+  const size_t win_off = slot * win_kv_slot_bytes();
+  const auto& rcos = aux.b_rope_cos_f32[rope_idx];
+  const auto& rsin = aux.b_rope_sin_f32[rope_idx];
+
+  // 1. Normalize + rotate this sequence's KV rows. Rows after position 0 also need the previous window,
+  //    which has to be read out of the ring before the new rows overwrite it.
+  auto kv = b_kv_.alias_slice(kv_off, static_cast<size_t>(T) * HD * sizeof(uint16_t));
+  ops_.kv_norm_rope_win_loom(*ctx_, kv, lw.kv_norm, rcos, rsin, win_pool, win_off,
+                             T, pos0, WIN, /*write_ring=*/pos0 == 0, Config::RMS_EPS);
+  const htr::HrxBuffer* win_buf = &b_kv_;
+  size_t win_buf_off = kv_off;
+  int win_base = 0;
+  if (pos0 > 0) {
+    const int hist = std::min(pos0, WIN - 1);
+    win_base = pos0 - hist;
+    ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_pool, win_off, b_kv_, kv_off, hist, T, HD, win_base, WIN);
+    ops_.write_window_kv(*ctx_, win_pool, kv, T, HD, pos0, WIN, win_off);
+    win_buf = &aux.b_win_hist;
+    win_buf_off = 0;
   }
 
+  // 2. Compressed KV: append this step's latents, then pick each token's entries.
+  const htr::HrxBuffer* comp_kv = nullptr;
+  const htr::HrxBuffer* comp_idx = nullptr;
+  size_t comp_off = 0;
+  int n_sel = 0, comp_len = 0;
+  if (cr > 0) {
+    const size_t src = static_cast<size_t>(Config::kv_source_idx(l));
+    comp_len = (pos0 + T) / cr;
+    comp_off = slot * comp_kv_slot_bytes(static_cast<int>(src));
+    const size_t idx_k_off = slot * idx_k_slot_bytes(static_cast<int>(src));
+    const size_t carry_off = slot * comp_carry_slot_bytes();
+    auto x = b_x_.alias_slice(x_off, static_cast<size_t>(T) * D * sizeof(uint16_t));
+
+    if (lw.has_compressor) {
+      if (cr != 2) throw std::runtime_error("encoder batch: unexpected compress ratio");
+      ops_.bf16_linear(*ctx_, b_comp_kv_f32_, 0, x, 0, lw.comp_wkv, 0, T, HD, D, false);
+      ops_.bf16_linear(*ctx_, b_comp_sc_f32_, 0, x, 0, lw.comp_wgate, 0, T, HD, D, false);
+      const int has_carry = pos0 & 1;
+      const int avail = has_carry + T;
+      const int lat = avail / 2, lat0 = pos0 / 2;
+      if (lat > 0) {
+        ops_.compressor_pool2_batch(*ctx_, b_comp_lat_, 0, b_comp_kv_f32_, b_comp_sc_f32_,
+                                    comp_carry_kv_pool_[src], comp_carry_sc_pool_[src],
+                                    lw.comp_norm, lat, has_carry, HD, Config::RMS_EPS, carry_off);
+      }
+      for (int t = std::max(0, T - 2 * kCarryRingSlots); t < T; ++t) {
+        const int p = pos0 + t;
+        if (p & 1) continue;
+        const size_t r = static_cast<size_t>((p >> 1) & (kCarryRingSlots - 1));
+        if (!ops_.has_snapshot_carry_ring()) {
+          ctx_->copy_d2d(b_comp_kv_f32_, static_cast<size_t>(t) * vec_bytes, aux.carry_kv_ring[slot][src], r * vec_bytes, vec_bytes);
+          ctx_->copy_d2d(b_comp_sc_f32_, static_cast<size_t>(t) * vec_bytes, aux.carry_sc_ring[slot][src], r * vec_bytes, vec_bytes);
+        }
+        aux.carry_ring_pos[slot][r] = p;
+      }
+      if (ops_.has_snapshot_carry_ring()) {
+        ops_.snapshot_carry_ring(*ctx_, aux.carry_kv_ring[slot][src], aux.carry_sc_ring[slot][src],
+                                 b_comp_kv_f32_, b_comp_sc_f32_, std::max(0, T - 2 * kCarryRingSlots),
+                                 T, pos0, HD, kCarryRingSlots - 1);
+      }
+      if (avail & 1) {
+        ctx_->copy_d2d(b_comp_kv_f32_, static_cast<size_t>(T - 1) * vec_bytes, comp_carry_kv_pool_[src], carry_off, vec_bytes);
+        ctx_->copy_d2d(b_comp_sc_f32_, static_cast<size_t>(T - 1) * vec_bytes, comp_carry_sc_pool_[src], carry_off, vec_bytes);
+      }
+      if (lat > 0) {
+        ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[src], comp_off + static_cast<size_t>(lat0) * Config::COMP_KV_SLOT_BYTES,
+                           b_comp_lat_, 0, b_cos_[1], lat, HD, lat0 * cr, cr);
+        if (lw.has_indexer_kv) {
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0, lat, Config::INDEX_HEAD_DIM, HD, true);
+          ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[src], idx_k_off + static_cast<size_t>(lat0) * Config::IDX_K_SLOT_BYTES,
+                                        b_idx_k_tmp_, 0, lw.idx_k_norm, b_cos_[1], lat, lat0 * cr, cr, Config::RMS_EPS);
+        }
+      }
+    }
+
+    if (comp_len > 0) {
+      comp_kv = &comp_kv_pool_[src];
+      n_sel = std::min(comp_len, Config::INDEX_TOPK);
+      comp_idx = (comp_len <= Config::INDEX_TOPK) ? &aux.b_prefill_cids_cr2 : &b_comp_idxs_;
+      if (comp_len > Config::INDEX_TOPK && lw.has_indexer) {
+        const int strip = std::max(1, idx_strip_);
+        const bool cm = comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE;
+        const bool use_cm = cm && l > Config::CANDIDATE_SOURCE_LAYER;
+        const bool make_cm = cm && l == Config::CANDIDATE_SOURCE_LAYER;
+        const size_t cb = static_cast<size_t>((max_comp_cap_ + 63) >> 6);
+        // Later layers reuse this mask, so every sequence keeps its own rows of it.
+        if (cm && !aux.b_cand_mask_full) {
+          aux.b_cand_mask_full = ctx_->alloc_buffer(std::max<size_t>(64, static_cast<size_t>(max_t_) * cb), true, true);
+        }
+        for (int t0 = 0; t0 < T; t0 += strip) {
+          const int ts = std::min(strip, T - t0);
+          const size_t cm_off = static_cast<size_t>(q.t_off + t0) * cb;
+          ops_.bf16_linear(*ctx_, b_idx_q_, 0, b_qr_, qr_off + static_cast<size_t>(t0) * QLR * sizeof(uint16_t),
+                           lw.idx_wq_b_bf16, 0, ts, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true);
+          ops_.bf16_linear(*ctx_, b_idx_w_, 0, x, static_cast<size_t>(t0) * D * sizeof(uint16_t),
+                           lw.idx_weights_proj, 0, ts, Config::INDEX_N_HEADS, D, false);
+          ops_.rope_inplace(*ctx_, b_idx_q_, 0, b_cos_[1], ts, Config::INDEX_N_HEADS, Config::INDEX_HEAD_DIM,
+                            Config::ROPE_DIM, pos0 + t0, 1, /*inverse=*/false);
+          if (use_cm) ctx_->copy_d2d(aux.b_cand_mask_full, cm_off, b_cand_mask_, 0, static_cast<size_t>(ts) * cb);
+          ops_.indexer_scores(*ctx_, b_idx_scores_, b_idx_q_, idx_k_pool_[src], b_idx_w_,
+                              use_cm ? &b_cand_mask_ : nullptr, ts, comp_len, pos0 + t0, cr, idx_k_off,
+                              /*unpack_k=*/t0 == 0);
+          if (make_cm) {
+            ops_.select_candidate_blocks(*ctx_, b_cand_mask_, b_idx_scores_, ts, comp_len, pos0 + t0, cr,
+                                         Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE);
+            ctx_->copy_d2d(b_cand_mask_, 0, aux.b_cand_mask_full, cm_off, static_cast<size_t>(ts) * cb);
+          }
+          ops_.indexer_topk_causal(*ctx_, b_comp_idxs_, b_idx_scores_, ts, comp_len, n_sel, pos0 + t0, cr,
+                                   cidx_off + static_cast<size_t>(t0) * static_cast<size_t>(n_sel) * sizeof(int32_t));
+        }
+      }
+    }
+  }
+
+  // 3. Attention (rotates the queries itself), then undo the rotation on the output.
+  ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, q_off, b_q_, q_off, *win_buf, WIN, /*win_is_ring=*/false, win_base,
+                               comp_kv, comp_idx, cidx_off, n_sel, lw.attn_sink, &rcos, &rsin,
+                               T, H, HD, /*rope_dim=*/-Config::ROPE_DIM, pos0, attn_scale, 0, 0,
+                               win_buf_off, comp_off, false, comp_len);
+  ops_.q_rope_inplace_loom(*ctx_, b_attn_o_, rcos, rsin, T, H, HD, pos0, /*inverse=*/true, q_off);
+}
+
+// L00..L19 over the concatenated rows of several sequences. Only attention looks at sequence boundaries.
+void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int total_T) {
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int HD = Config::HEAD_DIM;
   constexpr int H = Config::NUM_HEADS;
@@ -3046,907 +3199,525 @@ void Dsv41Engine::prefill_batch_slots(const int* slots,
   constexpr int INTER = Config::MOE_INTER_SIZE;
   constexpr int E = Config::N_ROUTED_EXPERTS;
   constexpr int K = Config::TOP_K;
-  constexpr int V = Config::VOCAB_SIZE;
-  constexpr int WIN = Config::SLIDING_WINDOW;
-
-  for (int b = 0; b < B; ++b) {
-    const int s = slots[b];
-    if (s < 0 || s >= max_seqs_) {
-      throw std::runtime_error("Dsv41Engine::prefill_batch_slots: slot out of range");
-    }
-    if (!tokens[b] || lens[b] <= 0 || lens[b] > opts_.max_seq_len) {
-      throw std::runtime_error("Dsv41Engine::prefill_batch_slots: invalid prompt tokens/length");
-    }
-    for (int prev = 0; prev < b; ++prev) {
-      if (slots[prev] == s) {
-        throw std::runtime_error("Dsv41Engine::prefill_batch_slots: duplicate slot in batch");
-      }
-    }
-  }
-
-  // 64 B host-mapped BatchSeqMeta[G] aligned with @attn-mhc-ragged.
-  struct alignas(16) BatchSeqMeta {
-    int32_t slot;
-    int32_t t_off;
-    int32_t Tg;
-    int32_t start_pos;
-    int32_t comp_len;
-    int32_t n_comp_sel;
-    int32_t tail_start;
-    int32_t tail_off;
-    uint64_t win_off;
-    uint64_t comp_off;
-    uint64_t idx_k_off;
-    uint64_t cidx_off;
-  };
-  static_assert(sizeof(BatchSeqMeta) == 64, "BatchSeqMeta must be 64 B");
-
-  // DeepInfer #6: YOCO-aware FLOPs-budgeted chunk packing (csrc/engine/flops_estimator.hpp).
-  auto estimate_yoco_flops = [](int len, int tail_keep) -> double {
-    const double q = static_cast<double>(len);
-    const double qt = static_cast<double>(std::min(len, std::max(1, tail_keep)));
-    // Linear per-token: dense attn + MoE (top-6 routed + 1 shared) + mHC for 20 producer & 20 consumer layers.
-    const double dense_moe_per_tok = 2.0 * (
-        5120.0 * 1280.0 + 1280.0 * 64.0 * 512.0 + 5120.0 * 512.0 +
-        64.0 * 512.0 * 1024.0 + 8192.0 * 5120.0 +
-        7.0 * 3.0 * 5120.0 * 2304.0);
-    const double attn_per_tok_p = 2.0 * 64.0 * 512.0 * (128.0 + std::min(q * 0.5, 512.0));
-    const double attn_per_tok_c = 2.0 * 64.0 * 512.0 * (128.0 + std::min(q, 512.0));
-    const double idx_per_tok_p  = 2.0 * 32.0 * 128.0 * (q * 0.25);
-    return 20.0 * q * (dense_moe_per_tok + attn_per_tok_p + idx_per_tok_p) +
-           20.0 * qt * (dense_moe_per_tok + attn_per_tok_c);
-  };
-  static const double flop_budget_env = []() {
-    const char* e = std::getenv("DSV41_PREFILL_FLOP_BUDGET");
-    return (e && *e) ? std::atof(e) : 0.0;
-  }();
-  const double flop_budget = (flop_budget_env > 0.0)
-      ? flop_budget_env
-      : estimate_yoco_flops(std::max(1, max_t_), ced_tail_ > 0 ? ced_tail_ : 256);
-
-  // Handle oversized prompts individually and greedily pack remaining prompts into chunks <= max_t_ & flop_budget.
-  std::vector<std::vector<int>> chunks;
-  std::vector<int> cur_chunk;
-  int cur_t = 0;
-  double cur_flops = 0.0;
-  for (int b = 0; b < B; ++b) {
-    const int len = lens[b];
-    if (len > max_t_) {
-      float* dst = out_logits_batch ? (out_logits_batch + static_cast<size_t>(b) * V) : nullptr;
-      prefill_slot(slots[b], tokens[b], len, dst,
-                   cancelled_batch ? cancelled_batch[b] : nullptr);
-      continue;
-    }
-    const double req_flops = estimate_yoco_flops(len, ced_tail_ > 0 ? ced_tail_ : 256);
-    if (!cur_chunk.empty() && (cur_t + len > max_t_ || cur_flops + req_flops > flop_budget)) {
-      chunks.push_back(std::move(cur_chunk));
-      cur_chunk.clear();
-      cur_t = 0;
-      cur_flops = 0.0;
-    }
-    cur_chunk.push_back(b);
-    cur_t += len;
-    cur_flops += req_flops;
-  }
-  if (!cur_chunk.empty()) {
-    chunks.push_back(std::move(cur_chunk));
-  }
-
   auto& aux = get_aux(this);
+  const int G = static_cast<int>(seqs.size());
   const int n_layers = weights_.loaded_layers();
   const bool eng_on = engram_.ready();
-  const bool dsp_on = dspark_ready();
-  const bool use_mqa_wmma =
-      ops_.has_mqa_wmma() && !mqa_wmma_disabled() && ((H % 64) == 0) && (HD == 512);
-  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-  const size_t vec_bytes = static_cast<size_t>(HD) * sizeof(float);
+  const bool use_fused_mhc = fused_mhc_enabled(ops_);
+  auto& pr = LayerProf::get();
+  const bool do_prof = pr.enabled;
+  std::chrono::steady_clock::time_point pt0;
+  if (do_prof) pr.reset(total_T);
 
-  for (const auto& chunk : chunks) {
-    const int G = static_cast<int>(chunk.size());
-    if (G == 1) {
-      const int b = chunk[0];
-      float* dst = out_logits_batch ? (out_logits_batch + static_cast<size_t>(b) * V) : nullptr;
-      prefill_slot(slots[b], tokens[b], lens[b], dst,
-                   cancelled_batch ? cancelled_batch[b] : nullptr);
-      continue;
+  auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
+  for (const auto& q : seqs) {
+    const int comp_len = (q.pos0 + q.len) / 2;
+    if (comp_len <= 0 || comp_len > Config::INDEX_TOPK) continue;
+    int32_t* base = cids + static_cast<size_t>(q.t_off) * Config::INDEX_TOPK;
+    for (int t = 0; t < q.len; ++t) {
+      const int clen = std::min(comp_len, (q.pos0 + t + 1) / 2);
+      int32_t* row = base + static_cast<size_t>(t) * comp_len;
+      for (int j = 0; j < comp_len; ++j) row[j] = (j < clen) ? j : -1;
     }
-    if (cancelled_batch) {
-      bool all_cancelled = true;
-      for (int g = 0; g < G; ++g) {
-        const int b = chunk[static_cast<size_t>(g)];
-        if (!cancelled_batch[b] || !cancelled_batch[b]->load(std::memory_order_relaxed)) {
-          all_cancelled = false;
-          break;
-        }
+  }
+
+  for (int l = 0; l < 20; ++l) {
+    const auto& lw = weights_.layer(l);
+    const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0);
+    const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
+
+    if (do_prof) {
+      ++pr.cur_layers;
+      ctx_->sync();
+      pt0 = std::chrono::steady_clock::now();
+    }
+
+    const int ei = Config::engram_idx(l);
+    if (ei >= 0 && lw.has_engram && eng_on) {
+      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
+      const auto& rows_bf16 = engram_.wait_and_get(ei);
+      const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
+      if (!engram_.last_used_direct(ei)) {
+        std::memcpy(ein.host_ptr(), rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t));
       }
-      if (all_cancelled) continue;
+      htr_.dense_linear(*ctx_, b_eng_kv_, 0, ein, 0, lw.eng_wkv,
+                        b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
+      ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, total_T, D, Config::RMS_EPS);
     }
+    if (do_prof) pr.engram += prof_ms(*ctx_, pt0);
 
-    std::vector<int> seq_slot(static_cast<size_t>(G));
-    std::vector<int> seq_off(static_cast<size_t>(G));
-    std::vector<int> seq_len(static_cast<size_t>(G));
-    int total_T = 0;
-    for (int g = 0; g < G; ++g) {
-      const int b = chunk[static_cast<size_t>(g)];
-      const int sg = slots[b];
-      reset_slot(sg);
-      seq_slot[static_cast<size_t>(g)] = sg;
-      seq_off[static_cast<size_t>(g)] = total_T;
-      seq_len[static_cast<size_t>(g)] = lens[b];
-      total_T += lens[b];
+    const bool attn_pre_ready =
+        attn_mhc_ready && ops_.can_mhc_post_mixes_pre_chunked(total_T, D, lw.hc_attn_fn);
+    if (!attn_mhc_ready) {
+      ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_attn_fn, total_T, D);
+      ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                               b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
+                               total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
     }
-
-    // 1. Gather concatenated BF16 embeddings directly into b_h_ BEFORE Engram io_uring flood.
-    ctx_->sync();
-    auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
-    for (int g = 0; g < G; ++g) {
-      const int b = chunk[static_cast<size_t>(g)];
-      const int t_off = seq_off[static_cast<size_t>(g)];
-      const int Tg = seq_len[static_cast<size_t>(g)];
-      weights_.embed().gather_hc_bf16(tokens[b], Tg, Config::HC_MULT,
-                                      h_dst + static_cast<size_t>(t_off) * Config::HC_DIM);
+    if (!attn_pre_ready) {
+      const auto& prev_pre_b = (l == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_b, lw.attn_norm, total_T, D, Config::RMS_EPS);
     }
+    if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
 
-    // 2. Populate Engram histories per sequence (fresh start_pos=0) & kick off single async read.
-    if (eng_on) {
-      std::vector<std::array<int64_t, 4>> all_tails;
-      all_tails.reserve(static_cast<size_t>(total_T));
-      for (int g = 0; g < G; ++g) {
-        const int b = chunk[static_cast<size_t>(g)];
-        const int sg = seq_slot[static_cast<size_t>(g)];
-        const int Tg = seq_len[static_cast<size_t>(g)];
-        auto& hist = slots_[static_cast<size_t>(sg)].engram_hist;
-        hist.reserve(static_cast<size_t>(Tg));
-        for (int t = 0; t < Tg; ++t) {
-          hist.push_back(engram_.compress_token(tokens[b][t]));
-          all_tails.push_back(make_tail4(hist));
-        }
-      }
-      engram_.start_read_batch_tails_async(all_tails.data(), total_T);
+    static const bool no_multi_su_b = env_flag_enabled("DSV41_NO_MULTI_SU");
+    static const bool no_fused_qr_b =
+        env_flag_enabled("DSV41_NO_FUSED_QR_I8") || env_flag_enabled("DSV41_NO_FUSED_QKV");
+    const bool use_msu2_b = !no_multi_su_b && total_T >= 128 && D == 5120 &&
+                            htr_.use_iu8_dense() && htr_.has_multi_su() &&
+                            (lw.wq_a.k4 == 16 || lw.wq_a.k4 == 20) &&
+                            (lw.wkv.k4 == 16 || lw.wkv.k4 == 20) &&
+                            b_htr_sx_.size() >= 2u * static_cast<size_t>(total_T) * static_cast<size_t>(D);
+    if (use_msu2_b) {
+      const size_t x_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D);
+      htr_.rht128_multi_su_2_i8(*ctx_, b_x_, 0,
+                                lw.wq_a.su, b_htr_sx_, 0,
+                                lw.wkv.su,  b_htr_sx_, x_stride,
+                                total_T, D);
+      htr_.dense_linear_prequant_slot(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, total_T, true, 0);
+      htr_.dense_linear_prequant_slot(*ctx_, b_kv_, 0, b_htr_sx_, x_stride, lw.wkv, total_T, true, 1);
     } else {
-      for (int g = 0; g < G; ++g) {
-        const int b = chunk[static_cast<size_t>(g)];
-        push_slot_engram_hist(seq_slot[static_cast<size_t>(g)], tokens[b],
-                              seq_len[static_cast<size_t>(g)]);
+      htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, total_T, true);
+      htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, total_T, true);
+    }
+    const bool use_fused_qr_b =
+        !no_fused_qr_b && total_T >= 128 && total_T <= 16384 &&
+        (lw.wq_b.k4 == 16 || lw.wq_b.k4 == 20) && QLR <= 1280 &&
+        ops_.has_loom_qkv_fused() && htr_.use_iu8_dense() &&
+        b_htr_sx_.size() >= static_cast<size_t>(1024) * static_cast<size_t>(QLR);
+    if (use_fused_qr_b) {
+      const int kWqBTc = (total_T >= 2048) ? 16384 : 1024;
+      for (int t0 = 0; t0 < total_T; t0 += kWqBTc) {
+        const int tc = std::min(total_T - t0, kWqBTc);
+        const size_t qr_off_c = static_cast<size_t>(t0) * static_cast<size_t>(QLR) * 2u;
+        const size_t q_off_c = static_cast<size_t>(t0) * static_cast<size_t>(H * HD) * 2u;
+        ops_.rmsnorm_rht128_bf16_to_i8(*ctx_, b_qr_, lw.q_norm, lw.wq_b.su, b_htr_sx_,
+                                       htr_.iu8_ascale(), htr_.iu8_abias(),
+                                       tc, QLR, Config::RMS_EPS, qr_off_c);
+        htr_.dense_linear_prequant(*ctx_, b_q_, q_off_c, b_htr_sx_, lw.wq_b, tc, true, H * HD);
+      }
+    } else {
+      ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, total_T, QLR, Config::RMS_EPS);
+      htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, total_T, true);
+    }
+    if (do_prof) pr.qkv += prof_ms(*ctx_, pt0);
+
+    for (int g = 0; g < G; ++g) {
+      encoder_batch_attention(l, seqs[static_cast<size_t>(g)]);
+    }
+
+    if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
+    dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, total_T);
+    if (do_prof) pr.woa += prof_ms(*ctx_, pt0);
+    htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, total_T, true);
+    if (do_prof) pr.wob += prof_ms(*ctx_, pt0);
+
+    if (use_fused_mhc && ops_.can_mhc_post_mixes_pre_chunked(total_T, D, lw.hc_ffn_fn)) {
+      ops_.mhc_post_mixes_pre_rmsnorm_chunked(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+                                              b_mhc_pmix_, b_mhc_pss_,
+                                              b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
+                                              lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                              b_x_, lw.ffn_norm,
+                                              total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                                              /*sub_is_f32=*/false, nullptr, nullptr, 1.5f, &b_mhc_pre_next_);
+    } else if (use_fused_mhc) {
+      ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+                             b_mhc_pmix_, b_mhc_pss_,
+                             b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
+                             lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                             total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                             /*sub_is_f32=*/false);
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, total_T, D, Config::RMS_EPS);
+    } else {
+      ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
+      ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, total_T, D);
+      ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+                               b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
+                               total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, total_T, D, Config::RMS_EPS);
+    }
+    if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
+
+    static const int npu_sh_min_t_b = []() {
+      const char* e = std::getenv("DSV41_NPU_SH_MIN_T");
+      return (e && *e) ? std::atoi(e) : 256;
+    }();
+    const bool use_npu_sh_b = npu_sh_ && npu_sh_->can_run(l, total_T) &&
+                              total_T >= npu_sh_min_t_b && htr_.use_iu8_moe_prefill() &&
+                              lw.moe.w13.shared_layer_su;
+    bool moe_skipped_comb_b = false;
+    bool sh_w2_bf16_b = false;
+    if (use_npu_sh_b) {
+      npu_sh_->launch_async(l, b_x_, total_T);
+      if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
+      ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, total_T, E, D, false);
+      ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
+                       total_T, E, K, 0, /*route_scale=*/1.0f);
+      htr_.moe_routed_prefill(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
+                              b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
+                              total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
+                              /*overwrite_y=*/true);
+      if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
+      npu_sh_->wait_and_add(l, b_ffn_acc_, total_T);
+      if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
+    } else {
+      ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, total_T, E, D, false);
+      ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
+                       total_T, E, K, 0, /*route_scale=*/1.0f);
+
+      static const bool no_fused_sh_b = env_flag_enabled("DSV41_NO_FUSED_SH");
+      static const bool no_msu3_b = env_flag_enabled("DSV41_NO_MULTI_SU");
+      static const bool no_comb6_b = []() {
+        if (env_flag_enabled("DSV41_NO_MHC_COMB6")) return true;
+        const char* e = std::getenv("DSV41_USE_MHC_COMB6");
+        if (e && *e) return std::atoi(e) == 0;
+        return false;
+      }();
+      static const bool no_comb6_bf16_b = env_flag_enabled("DSV41_NO_COMB6_BF16");
+      const int dedup_max_t_b = htr_.has_moe_dedup() ? (htr_.has_fused_wmma() ? 31 : 48) : 8;
+      const bool use_fused_sh_b = !no_fused_sh_b && total_T >= 128 && INTER <= 3072 &&
+                                  htr_.use_iu8_dense() && htr_.has_dense_swiglu_i8() &&
+                                  (lw.sh_w2.k4 == 16 || lw.sh_w2.k4 == 20) &&
+                                  b_htr_sx_.size() >= static_cast<size_t>(total_T) * static_cast<size_t>(INTER);
+      const bool use_msu3_b = !no_msu3_b && use_fused_sh_b && total_T > dedup_max_t_b && total_T <= 16384 &&
+                              D == 5120 && htr_.has_multi_su() && htr_.use_iu8_moe_prefill() &&
+                              lw.moe.w13.shared_layer_su &&
+                              (lw.sh_w1.k4 == 16 || lw.sh_w1.k4 == 20) &&
+                              (lw.sh_w3.k4 == 16 || lw.sh_w3.k4 == 20) &&
+                              b_htr_sx_.size() >= 2u * static_cast<size_t>(total_T) * static_cast<size_t>(D) &&
+                              b_moe_xrot_.size() >= static_cast<size_t>(total_T) * static_cast<size_t>(D);
+      const bool want_comb6_b =
+          !no_comb6_b && fuse_next_attn && ops_.has_mhc_post_comb6() && total_T > dedup_max_t_b &&
+          htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, total_T, K) &&
+          ops_.can_mhc_post_mixes_pre_chunked(total_T, D, weights_.layer(l + 1).hc_attn_fn);
+      sh_w2_bf16_b = want_comb6_b && !no_comb6_bf16_b && ops_.has_mhc_post_comb6_bf16();
+
+      if (use_msu3_b) {
+        const size_t x_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D);
+        htr_.rht128_multi_su_3_i8(*ctx_, b_x_, 0,
+                                  lw.sh_w1.su, b_htr_sx_, 0,
+                                  lw.sh_w3.su, b_htr_sx_, x_stride,
+                                  lw.moe.w13.su, b_moe_xrot_, 0,
+                                  total_T, D);
+        htr_.dense_linear_prequant_slot(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, total_T, /*out_bf16=*/true, 0);
+        htr_.dense_linear_prequant_slot(*ctx_, b_sh_up_, 0, b_htr_sx_, x_stride, lw.sh_w3, total_T, /*out_bf16=*/true, 1);
+        htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
+                                    total_T, INTER, Config::SWIGLU_LIMIT);
+        htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, total_T, /*out_bf16=*/sh_w2_bf16_b);
+      } else if (use_fused_sh_b) {
+        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
+        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
+        htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
+                                    total_T, INTER, Config::SWIGLU_LIMIT);
+        htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, total_T, /*out_bf16=*/sh_w2_bf16_b);
+      } else {
+        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, false);
+        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, false);
+        ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER,
+                         Config::SWIGLU_LIMIT);
+        htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_,
+                          total_T, sh_w2_bf16_b);
+      }
+
+      if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
+      if (total_T <= dedup_max_t_b) {
+        htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
+                               b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
+                               total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
+      } else {
+        moe_skipped_comb_b = htr_.moe_routed_prefill(
+            *ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
+            b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
+            total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
+            /*overwrite_y=*/false, /*skip_combine=*/want_comb6_b,
+            /*x_rot_ab_slot=*/use_msu3_b ? 2 : -1);
+      }
+      if (sh_w2_bf16_b && !moe_skipped_comb_b) {
+        throw std::runtime_error("batched prefill: shared expert wrote BF16 but the MoE step added FP32");
       }
     }
 
-    // 3. Pre-populate immutable causal compressed-KV index slices for comp_len <= INDEX_TOPK.
-    //    Zero mid-layer ctx_->sync() needed across all cr=2 (L2..19) and cr=1 (L20..39) layers.
+    if (fuse_next_attn) {
+      if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
+      const auto& nlw = weights_.layer(l + 1);
+      if (ops_.can_mhc_post_mixes_pre_chunked(total_T, D, nlw.hc_attn_fn)) {
+        ops_.mhc_post_mixes_pre_rmsnorm_chunked(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                                                b_mhc_pmix_, b_mhc_pss_,
+                                                b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
+                                                nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
+                                                b_x_, nlw.attn_norm,
+                                                total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                                                /*sub_is_f32=*/!(moe_skipped_comb_b && sh_w2_bf16_b),
+                                                moe_skipped_comb_b ? &b_moe_out_ : nullptr,
+                                                moe_skipped_comb_b ? &b_topk_w_ : nullptr,
+                                                Config::ROUTED_SCALING_FACTOR,
+                                                &b_mhc_pre_);
+      } else {
+        ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                               b_mhc_pmix_, b_mhc_pss_,
+                               b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
+                               nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
+                               total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                               /*sub_is_f32=*/true);
+      }
+    } else if (ops_.has_mhc_post_f32()) {
+      if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
+      ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
+    } else {
+      ops_.f32_to_bf16(*ctx_, b_sub_, b_ffn_acc_, static_cast<size_t>(total_T) * D);
+      if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
+      ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
+    }
+    if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
+  }
+
+  if (do_prof) pr.dump("enc_batch");
+}
+
+void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr int V = Config::VOCAB_SIZE;
+  constexpr size_t kRow = static_cast<size_t>(Config::HC_DIM) * sizeof(uint16_t);
+  constexpr size_t kPre = static_cast<size_t>(Config::HC_MULT) * sizeof(float);
+  auto& aux = get_aux(this);
+  const int n_layers = weights_.loaded_layers();
+  const int tail_cap = prefill_tail_len();
+  const bool split_ok = ced_tail_ > 0 && n_layers == Config::NUM_LAYERS && aux.has_batch_rope &&
+                        ops_.has_loom_qkv_fused() && ops_.has_attn_opt();
+
+  int total = 0;
+  std::vector<bool> seen(static_cast<size_t>(max_seqs_), false);
+  for (int i = 0; i < n; ++i) {
+    const auto& it = items[i];
+    if (it.slot < 0 || it.slot >= max_seqs_ || seen[static_cast<size_t>(it.slot)]) {
+      throw std::runtime_error("prefill_step: bad or repeated slot");
+    }
+    seen[static_cast<size_t>(it.slot)] = true;
+    if (!it.tokens || it.len <= 0 || it.pos0 != slots_[static_cast<size_t>(it.slot)].cur_pos ||
+        it.pos0 + it.len > opts_.max_seq_len) {
+      throw std::runtime_error("prefill_step: bad token range");
+    }
+    total += it.len;
+  }
+  if (total > max_t_) throw std::runtime_error("prefill_step: more tokens than max_prefill_t");
+
+  std::vector<PrefillItem> batch;
+  for (int i = 0; i < n; ++i) {
+    // Short remainders need real history in every layer's window, so they run all 40 layers on their own.
+    // The same goes for whole prompts under kMinPrefillSlice: sharing a step would move them to other kernels.
+    const bool whole_short = items[i].pos0 == 0 && items[i].last && items[i].len <= tail_cap;
+    if (!split_ok || items[i].all_layers || (whole_short && (n == 1 || items[i].len < kMinPrefillSlice))) {
+      const auto& it = items[i];
+      forward_chunk_slot(it.slot, it.tokens, it.len, it.pos0, it.last && it.out_logits, false,
+                         it.last ? it.out_logits : nullptr, {});
+    } else {
+      batch.push_back(items[i]);
+    }
+  }
+  if (batch.empty()) return;
+
+  std::vector<EncoderSeq> seqs;
+  int total_T = 0;
+  for (const auto& it : batch) {
+    seqs.push_back({it.slot, total_T, it.len, it.pos0});
+    total_T += it.len;
+  }
+
+  // Embeddings + Engram rows for every sequence.
+  ctx_->sync();
+  for (size_t g = 0; g < batch.size(); ++g) {
+    weights_.embed().gather_hc_bf16(batch[g].tokens, batch[g].len, Config::HC_MULT,
+                                    static_cast<uint16_t*>(b_h_.host_ptr()) + static_cast<size_t>(seqs[g].t_off) * Config::HC_DIM);
+  }
+  if (engram_.ready()) {
+    std::vector<std::array<int64_t, 4>> tails, next;
+    tails.reserve(static_cast<size_t>(total_T));
+    for (const auto& it : batch) {
+      auto& hist = slots_[static_cast<size_t>(it.slot)].engram_hist;
+      for (int t = 0; t < it.len; ++t) {
+        hist.push_back(engram_.compress_token(it.tokens[t]));
+        tails.push_back(make_tail4(hist));
+      }
+      std::vector<int64_t> peek(hist.end() - std::min<ptrdiff_t>(3, static_cast<ptrdiff_t>(hist.size())), hist.end());
+      for (int t = 0; t < it.lookahead && static_cast<int>(next.size()) < max_t_; ++t) {
+        peek.push_back(engram_.compress_token(it.tokens[it.len + t]));
+        next.push_back(make_tail4(peek));
+      }
+    }
+    engram_.set_direct_outputs(
+        static_cast<uint16_t*>(b_eng_in_.host_ptr()), b_eng_in_.size() / sizeof(uint16_t),
+        static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
+    engram_.start_read_batch_tails_async(tails.data(), total_T);
+    if (!next.empty()) engram_.queue_next_prefetch(next.data(), static_cast<int>(next.size()));
+  } else {
+    for (const auto& it : batch) push_slot_engram_hist(it.slot, it.tokens, it.len);
+  }
+
+  // L00..L19.
+  aux.prefill_cids_cr2_ready = false;
+  aux.prefill_cids_cr1_ready = false;
+  if (batch.size() == 1) {
+    const auto& it = batch[0];
+    const int comp_len = (it.pos0 + it.len) / 2;
+    if (it.len > 1 && comp_len > 0 && comp_len <= Config::INDEX_TOPK) {
+      auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
+      for (int t = 0; t < it.len; ++t) {
+        const int clen = std::min(comp_len, (it.pos0 + t + 1) / 2);
+        int32_t* row = cids + static_cast<size_t>(t) * comp_len;
+        for (int j = 0; j < comp_len; ++j) row[j] = (j < clen) ? j : -1;
+      }
+      aux.prefill_cids_cr2_ready = true;
+    }
+    forward_layer_range_slot(it.slot, 0, 20, it.len, it.pos0, false, {}, false);
+  } else {
+    forward_encoder_batch(seqs, total_T);
+  }
+  if (engram_.ready()) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
+
+  // A whole prompt that fits in the tail runs L20..L39 exactly as it would alone, so keep the L20 inputs that L19
+  // already produced (the compressor step below overwrites b_x_).
+  constexpr size_t kX = static_cast<size_t>(D) * sizeof(uint16_t);
+  constexpr size_t kComb = kPre * Config::HC_MULT;
+  if (aux.pf_stash.size() < static_cast<size_t>(max_seqs_)) aux.pf_stash.resize(static_cast<size_t>(max_seqs_));
+  std::vector<bool> whole(batch.size(), false);
+  for (size_t g = 0; g < batch.size(); ++g) {
+    const auto& it = batch[g];
+    whole[g] = it.pos0 == 0 && it.last && it.len <= tail_cap && fused_mhc_enabled(ops_) && Config::engram_idx(20) < 0 &&
+               ops_.can_mhc_post_mixes_pre_chunked(it.len, D, weights_.layer(20).hc_attn_fn);
+    if (!whole[g]) continue;
+    auto& st = aux.pf_stash[static_cast<size_t>(it.slot)];
+    const size_t cap = static_cast<size_t>(std::max(kMaxCedTail, tail_cap)), len = static_cast<size_t>(it.len);
+    const size_t off = static_cast<size_t>(seqs[g].t_off);
+    if (!st.x) {
+      st.x = ctx_->alloc_buffer(cap * kX, true, true);
+      st.pre_next = ctx_->alloc_buffer(cap * kPre, true, true);
+      st.post = ctx_->alloc_buffer(cap * kPre, true, true);
+      st.comb = ctx_->alloc_buffer(cap * kComb, true, true);
+    }
+    ctx_->copy_d2d(b_x_, off * kX, st.x, 0, len * kX);
+    ctx_->copy_d2d(b_mhc_pre_next_, off * kPre, st.pre_next, 0, len * kPre);
+    ctx_->copy_d2d(b_mhc_post_, off * kPre, st.post, 0, len * kPre);
+    ctx_->copy_d2d(b_mhc_comb_, off * kComb, st.comb, 0, len * kComb);
+  }
+
+  // L20 compressor for every token, then keep the last rows each prompt will need for L20..L39.
+  const auto& lw20 = weights_.layer(20);
+  const int src20 = Config::kv_source_idx(20);
+  ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_, lw20.attn_norm, total_T, D, Config::RMS_EPS);
+  for (const auto& q : seqs) {
+    const size_t pos = static_cast<size_t>(q.pos0);
+    ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, static_cast<size_t>(q.t_off) * D * sizeof(uint16_t),
+                     lw20.comp_wkv, 0, q.len, HD, D, true);
+    ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, q.len, HD, Config::RMS_EPS);
+    ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(src20)],
+                       static_cast<size_t>(q.slot) * comp_kv_slot_bytes(src20) + pos * Config::COMP_KV_SLOT_BYTES,
+                       b_comp_lat_, 0, b_cos_[1], q.len, HD, q.pos0, 1);
+    if (lw20.has_indexer_kv) {
+      ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw20.idx_wk, 0, q.len, Config::INDEX_HEAD_DIM, HD, true);
+      ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(src20)],
+                                    static_cast<size_t>(q.slot) * idx_k_slot_bytes(src20) + pos * Config::IDX_K_SLOT_BYTES,
+                                    b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1], q.len, q.pos0, 1, Config::RMS_EPS);
+    }
+    auto& st = aux.pf_stash[static_cast<size_t>(q.slot)];
+    if (!st.h) {
+      st.h = ctx_->alloc_buffer(static_cast<size_t>(std::max(kMaxCedTail, tail_cap)) * kRow, true, true);
+      st.pre = ctx_->alloc_buffer(static_cast<size_t>(std::max(kMaxCedTail, tail_cap)) * kPre, true, true);
+    }
+    if (st.pos != q.pos0 || q.pos0 == 0) st.len = 0;
+    const int add = std::min(q.len, tail_cap);
+    const int keep = std::min(st.len, tail_cap - add);
+    if (keep > 0 && keep < st.len) {
+      ctx_->sync();
+      auto* h = static_cast<uint8_t*>(st.h.host_ptr());
+      auto* pre = static_cast<uint8_t*>(st.pre.host_ptr());
+      std::memmove(h, h + static_cast<size_t>(st.len - keep) * kRow, static_cast<size_t>(keep) * kRow);
+      std::memmove(pre, pre + static_cast<size_t>(st.len - keep) * kPre, static_cast<size_t>(keep) * kPre);
+    }
+    const size_t from = static_cast<size_t>(q.t_off + q.len - add);
+    ctx_->copy_d2d(b_h_, from * kRow, st.h, static_cast<size_t>(keep) * kRow, static_cast<size_t>(add) * kRow);
+    ctx_->copy_d2d(b_mhc_pre_, from * kPre, st.pre, static_cast<size_t>(keep) * kPre, static_cast<size_t>(add) * kPre);
+    st.len = keep + add;
+    st.pos = q.pos0 + q.len;
+    slots_[static_cast<size_t>(q.slot)].cur_pos = st.pos;
+  }
+
+  // L20..L39 + logits for the prompts that end in this step.
+  for (size_t g = 0; g < batch.size(); ++g) {
+    const auto& it = batch[g];
+    if (!it.last) continue;
+    auto& st = aux.pf_stash[static_cast<size_t>(it.slot)];
+    const int end = it.pos0 + it.len, tl = st.len, ts = end - tl;
+    if (tl < std::min(end, tail_cap)) throw std::runtime_error("prefill_step: prompt tail is incomplete");
+    ctx_->sync();
+    ctx_->copy_d2d(st.h, 0, b_h_, 0, static_cast<size_t>(tl) * kRow);
+    ctx_->copy_d2d(st.pre, 0, b_mhc_pre_, 0, static_cast<size_t>(tl) * kPre);
+    if (whole[g]) {
+      ctx_->copy_d2d(st.x, 0, b_x_, 0, static_cast<size_t>(tl) * kX);
+      ctx_->copy_d2d(st.pre_next, 0, b_mhc_pre_next_, 0, static_cast<size_t>(tl) * kPre);
+      ctx_->copy_d2d(st.post, 0, b_mhc_post_, 0, static_cast<size_t>(tl) * kPre);
+      ctx_->copy_d2d(st.comb, 0, b_mhc_comb_, 0, static_cast<size_t>(tl) * kComb);
+    }
     aux.prefill_cids_cr2_ready = false;
     aux.prefill_cids_cr1_ready = false;
-    auto fill_cids = [&](const htr::HrxBuffer& buf, int cr) {
-      auto* base = static_cast<int32_t*>(buf.host_ptr());
-      for (int g = 0; g < G; ++g) {
-        const int Tg = seq_len[static_cast<size_t>(g)];
-        const int clen_max = Tg / cr;
-        if (clen_max <= 0 || clen_max > Config::INDEX_TOPK) continue;
-        int32_t* gbase = base + static_cast<size_t>(seq_off[static_cast<size_t>(g)]) * Config::INDEX_TOPK;
-        for (int t = 0; t < Tg; ++t) {
-          const int clen = std::min(clen_max, (t + 1) / cr);
-          int32_t* row = gbase + static_cast<size_t>(t) * clen_max;
-          for (int j = 0; j < clen_max; ++j) {
-            row[j] = (j < clen) ? j : -1;
-          }
-        }
+    if (tl > 1 && end <= Config::INDEX_TOPK) {
+      auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr1.host_ptr());
+      for (int t = 0; t < tl; ++t) {
+        int32_t* row = cids + static_cast<size_t>(t) * end;
+        for (int j = 0; j < end; ++j) row[j] = (j < ts + t + 1) ? j : -1;
       }
-    };
-    fill_cids(aux.b_prefill_cids_cr2, 2);
-    fill_cids(aux.b_prefill_cids_cr1, 1);
-
-    // DSpark b_main_hiddens_ holds at most SLIDING_WINDOW (128) rows: seed cleanly when total_T fits,
-    // otherwise leave each slot cleanly reset (reset_slot called above) to avoid cross-seq corruption.
-    const bool seed_dspark = dsp_on && (n_layers > Config::DSPARK_TARGET_LAYERS[2]) &&
-                             (total_T <= Config::SLIDING_WINDOW);
-
-    auto& pr = LayerProf::get();
-    const bool do_prof = pr.enabled;
-    std::chrono::steady_clock::time_point pt0;
-    if (do_prof) {
-      pr.reset(total_T);
+      aux.prefill_cids_cr1_ready = true;
     }
-
-    // 4. YOCO ced_enc (20L) / ced_tail (20L) + BatchSeqMeta[G] + bit-exact L39 last-token shortcut.
-    //    NOTE: prefill_slot() already runs L39 shortcut at src/dsv41_engine.cpp:2276-2312.
-    const bool use_fused_mhc = fused_mhc_enabled(ops_);
-    const int eff_ced_tail_b = (ced_tail_ > 0) ? ced_tail_ : 128;
-    const bool can_batch_yoco = !env_flag_enabled("DSV41_NO_BATCH_YOCO") &&
-                                (n_layers == Config::NUM_LAYERS) && !seed_dspark;
-    bool any_trimmed = false;
-    int total_tail_T = 0;
-    std::vector<int> seq_tail_start(static_cast<size_t>(G), 0);
-    std::vector<int> seq_tail_len(static_cast<size_t>(G), 0);
-    std::vector<int> seq_tail_off(static_cast<size_t>(G), 0);
-    std::vector<BatchSeqMeta> seq_meta(static_cast<size_t>(G));
-    for (int g = 0; g < G; ++g) {
-      const int Tg = seq_len[static_cast<size_t>(g)];
-      const int tl = can_batch_yoco ? std::min(Tg, eff_ced_tail_b) : Tg;
-      const int ts = Tg - tl;
-      seq_tail_start[static_cast<size_t>(g)] = ts;
-      seq_tail_len[static_cast<size_t>(g)] = tl;
-      seq_tail_off[static_cast<size_t>(g)] = total_tail_T;
-      total_tail_T += tl;
-      if (ts > 0) any_trimmed = true;
-      auto& m = seq_meta[static_cast<size_t>(g)];
-      m.slot = seq_slot[static_cast<size_t>(g)];
-      m.t_off = seq_off[static_cast<size_t>(g)];
-      m.Tg = Tg;
-      m.start_pos = 0;
-      m.comp_len = Tg / 2;
-      m.n_comp_sel = std::min(Tg / 2, Config::INDEX_TOPK);
-      m.tail_start = ts;
-      m.tail_off = seq_tail_off[static_cast<size_t>(g)];
-      m.win_off = static_cast<uint64_t>(seq_slot[static_cast<size_t>(g)]) * win_kv_slot_bytes();
-      m.comp_off = 0;
-      m.idx_k_off = 0;
-      m.cidx_off = static_cast<uint64_t>(m.t_off) * Config::INDEX_TOPK * sizeof(int32_t);
+    forward_layer_range_slot(it.slot, 20, n_layers, tl, ts, false, {}, /*skip_l20_comp_write=*/!whole[g]);
+    if (dspark_ready()) {
+      dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), it.slot, tl, ts, b_cos_[0], 0);
     }
-    // Enable +128 BF16 row pad when total_T >= 1024 to break 64 KiB LPDDR5X channel aliasing.
-    const bool use_batch_row_pad = (total_T >= 1024);
-    (void)use_batch_row_pad;
-    (void)any_trimmed;
-    // Numeric parity for short-sequence batches (min_seq_len < 128):
-    // serial prefill_slot uses F16 dense/woa8 + wmma64 bf16_linear (and non-chunked mHC for <64,
-    // fused RoPE + mqa_v2 for >kMaxVerifyGraphT). Mirror those kernel selections while staying
-    // fully batched across total_T; long-sequence batches (min_seq_len >= 128) keep full INT8 fast path.
-    int min_seq_len = 0x7fffffff;
-    for (int g = 0; g < G; ++g) min_seq_len = std::min(min_seq_len, seq_len[static_cast<size_t>(g)]);
-    const bool f16_parity = (min_seq_len < 128);
-    const bool allow_chunked_mhc_b = !f16_parity || (min_seq_len >= 64);
-    ForceF16Guard f16_guard(htr_, f16_parity);
-    ForceBf16Wmma64Guard bf16_wmma64_guard(ops_, f16_parity);
-    static const bool no_attn_opt_pf = env_flag_enabled("DSV41_NO_ATTN_OPT");
-    const bool parity_fused_avail =
-        !no_attn_opt_pf &&
-        !env_flag_enabled("DSV41_NO_FUSED_QKV") &&
-        ops_.has_loom_qkv_fused() && ops_.has_attn_opt() &&
-        aux.has_batch_rope && aux.b_rope_cos_f32[0] && aux.b_rope_sin_f32[0] &&
-        aux.b_rope_cos_f32[1] && aux.b_rope_sin_f32[1] &&
-        Config::ROPE_DIM == 64 && HD == 512 && (H % 64 == 0);
-    // Wire ragged attention exports from <kernel_dir>/dsv41_attn_b2_ragged.hsaco:
-    //   1) dsv41_kv_norm_rope_win_ragged_loom (V=34 S=24 LDS=0)
-    //      grid=(total_T,1,1) blk=32
-    //      refs=(kv_bf16, kv_norm, inv_freq_f64, win_kv_pool, meta_buf)
-    //      consts=(i32 G, i32 win_size, i32 write_ring, u32 eps_bits)
-    //   2) dsv41_q_rope_inplace_ragged_loom (V=18 S=24 LDS=0)
-    //      grid=((H+31)/32, total_T, 1) blk=256
-    //      refs=(q_bf16, inv_freq_f64, meta_buf)
-    //      consts=(i32 G, i32 H, i32 HD, i32 q_stride, i32 inverse, i32 use_tail)
-    //   3) dsv41_woa_8group_packed_inv_rope_ragged_loom (V=42 S=34 LDS=32)
-    //      grid=(1, total_T, 8) blk=256
-    //      refs=(x, su, out_i8, ascale, abias, inv_freq_f64, meta_buf)
-    //      consts=(i32 G, i32 N_g, i32 x_stride, i32 out_stride, i32 out_g_stride, i32 su_g_stride, i32 meta_g_stride, i32 use_tail)
-    //   4) dsv41_sparse_attn_mqa_wmma_v2_ragged_loom (V=192 S=46 LDS=65536)
-    //      grid=(H/64, total_T, 1) blk=512
-    //      refs=(out_bf16, q_bf16, win_kv, comp_kv, comp_idxs, attn_sink, inv_freq_f64, meta_buf)
-    //      consts=(i32 G, i32 win_size, i32 win_is_ring, i32 use_tail, i32 ced_clamp, i32 H, i32 D, i32 rope_dim, u32 scale_bits, i32 out_stride, i32 q_stride)
-    //   Pass seq_meta.data() in a 64B*G host-mapped HrxBuffer.
-    //   At l == 20, compact trailing tl=seq_tail_len[g] rows of b_h_ into contiguous [total_tail_T, HC_DIM].
-    //   At l == 39 (when !dsp_on && !env_flag_enabled("DSV41_NO_L39_SHORTCUT")):
-    //     run wkv+kv_norm+rope->win_kv_pool_[39] for all tail rows, then run full L39 only on the G final rows
-    for (int l = 0; l < n_layers; ++l) {
-      const auto& lw = weights_.layer(l);
-      const int cr = Config::compress_ratio(l);
-      const int rope_idx = (cr == 0) ? 0 : 1;
-      const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0);
-      const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
-
-      if (seed_dspark) {
-        const int ti = dspark_target_idx(l);
-        if (ti >= 0) {
-          dspark_->capture_main_h(*ctx_, b_h_, total_T, ti);
-        }
+    if (it.out_logits && weights_.head().valid()) {
+      if (tl > 1) {
+        ctx_->copy_d2d(b_h_, static_cast<size_t>(tl - 1) * kRow, b_h_, 0, kRow);
+        ctx_->copy_d2d(b_mhc_pre_, static_cast<size_t>(tl - 1) * kPre, b_mhc_pre_, 0, kPre);
       }
-
-      if (do_prof) {
-        ++pr.cur_layers;
-        ctx_->sync();
-        pt0 = std::chrono::steady_clock::now();
-      }
-
-      const int ei = Config::engram_idx(l);
-      if (ei >= 0 && lw.has_engram && eng_on) {
-        ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
-        const auto& rows_bf16 = engram_.wait_and_get(ei);
-        const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
-        if (!engram_.last_used_direct(ei)) {
-          std::memcpy(ein.host_ptr(), rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t));
-        }
-        htr_.dense_linear(*ctx_, b_eng_kv_, 0, ein, 0, lw.eng_wkv,
-                          b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
-        ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, total_T, D, Config::RMS_EPS);
-      }
-      if (do_prof) pr.engram += prof_ms(*ctx_, pt0);
-
-      const bool attn_pre_ready =
-          attn_mhc_ready && allow_chunked_mhc_b && ops_.can_mhc_post_mixes_pre_chunked(total_T, D, lw.hc_attn_fn);
-      if (!attn_mhc_ready) {
-        ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_attn_fn, total_T, D);
-        ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
-                                 b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
-                                 total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
-      }
-      if (!attn_pre_ready) {
-        const auto& prev_pre_b = (l == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
-        ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_b, lw.attn_norm, total_T, D, Config::RMS_EPS);
-      }
-      if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
-
-      static const bool no_multi_su_b = env_flag_enabled("DSV41_NO_MULTI_SU");
-      static const bool no_fused_qr_b =
-          env_flag_enabled("DSV41_NO_FUSED_QR_I8") || env_flag_enabled("DSV41_NO_FUSED_QKV");
-      const bool use_msu2_b = !no_multi_su_b && !f16_parity && total_T >= 128 && D == 5120 &&
-                              htr_.use_iu8_dense() && htr_.has_multi_su() &&
-                              (lw.wq_a.k4 == 16 || lw.wq_a.k4 == 20) &&
-                              (lw.wkv.k4 == 16 || lw.wkv.k4 == 20) &&
-                              b_htr_sx_.size() >= 2u * static_cast<size_t>(total_T) * static_cast<size_t>(D);
-      if (use_msu2_b) {
-        const size_t x_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D);
-        htr_.rht128_multi_su_2_i8(*ctx_, b_x_, 0,
-                                  lw.wq_a.su, b_htr_sx_, 0,
-                                  lw.wkv.su,  b_htr_sx_, x_stride,
-                                  total_T, D);
-        htr_.dense_linear_prequant_slot(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, total_T, true, 0);
-        htr_.dense_linear_prequant_slot(*ctx_, b_kv_, 0, b_htr_sx_, x_stride, lw.wkv, total_T, true, 1);
-      } else {
-        htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, total_T, true);
-        htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, total_T, true);
-      }
-      const bool use_fused_qr_b =
-          !no_fused_qr_b && !f16_parity && total_T >= 128 && total_T <= 16384 &&
-          (lw.wq_b.k4 == 16 || lw.wq_b.k4 == 20) && QLR <= 1280 &&
-          ops_.has_loom_qkv_fused() && htr_.use_iu8_dense() &&
-          b_htr_sx_.size() >= static_cast<size_t>(1024) * static_cast<size_t>(QLR);
-      if (use_fused_qr_b) {
-        const int kWqBTc = (total_T >= 2048) ? 16384 : 1024;
-        for (int t0 = 0; t0 < total_T; t0 += kWqBTc) {
-          const int tc = std::min(total_T - t0, kWqBTc);
-          const size_t qr_off_c = static_cast<size_t>(t0) * static_cast<size_t>(QLR) * 2u;
-          const size_t q_off_c = static_cast<size_t>(t0) * static_cast<size_t>(H * HD) * 2u;
-          ops_.rmsnorm_rht128_bf16_to_i8(*ctx_, b_qr_, lw.q_norm, lw.wq_b.su, b_htr_sx_,
-                                         htr_.iu8_ascale(), htr_.iu8_abias(),
-                                         tc, QLR, Config::RMS_EPS, qr_off_c);
-          htr_.dense_linear_prequant(*ctx_, b_q_, q_off_c, b_htr_sx_, lw.wq_b, tc, true, H * HD);
-        }
-      } else {
-        ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, total_T, QLR, Config::RMS_EPS);
-        htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, total_T, true);
-      }
-      if (!parity_fused_avail) {
-        ops_.rmsnorm(*ctx_, b_kv_, 0, b_kv_, 0, lw.kv_norm, total_T, HD, Config::RMS_EPS);
-      }
-      if (do_prof) pr.qkv += prof_ms(*ctx_, pt0);
-
-      // 4-kernel ragged BatchSeqMeta[G] dispatch (kills 4,800-launch serial G-loop).
-      // Loads <kernel_dir>/dsv41_attn_b2_ragged.hsaco once.
-      static bool s_rag_init = false, s_rag_ok = false;
-      static htr::HrxModule s_rag_mod;
-      static htr::HrxBuffer s_rag_meta, s_rag_invf[2];
-      static const bool no_batch_ragged = !env_flag_enabled("DSV41_BATCH_RAGGED");
-      if (!s_rag_init && !no_batch_ragged) {
-        s_rag_init = true;
-        std::string rpath = opts_.kernel_dir + "/dsv41_attn_b2_ragged.hsaco";
-        if (std::filesystem::exists(rpath)) {
-          try {
-            s_rag_mod = ctx_->load_hsaco(rpath);
-            (void)s_rag_mod.get_export("dsv41_kv_norm_rope_win_ragged_loom");
-            (void)s_rag_mod.get_export("dsv41_q_rope_inplace_ragged_loom");
-            (void)s_rag_mod.get_export("dsv41_woa_8group_packed_inv_rope_ragged_loom");
-            (void)s_rag_mod.get_export("dsv41_sparse_attn_mqa_wmma_v2_ragged_loom");
-            s_rag_meta = ctx_->alloc_buffer(64u * 64u, true, true);
-            for (int ri = 0; ri < 2; ++ri) {
-              s_rag_invf[ri] = ctx_->alloc_buffer(32u * sizeof(double), true, true);
-              auto* fp = static_cast<double*>(s_rag_invf[ri].host_ptr());
-              constexpr double kTwoPi = 6.283185307179586476925286766559;
-              const auto* src_f = static_cast<const double*>(b_cos_[ri].host_ptr());
-              for (int d = 0; d < Config::ROPE_DIM / 2; ++d) {
-                fp[d] = src_f[d] / kTwoPi;
-              }
-            }
-            s_rag_ok = true;
-          } catch (...) { s_rag_ok = false; }
-        }
-      }
-      // Fast ragged path fires when no compressor/indexer work is required (cr==0 layers: L0, L1, L21..39 w/o idx
-      // or cr>0 layers whose comp_kv_pool_ is populated). Zero per-seq RoPE/window/attention launches
-      const bool use_ragged_here = s_rag_ok && !no_batch_ragged && (G >= 2) && (G <= 64) && (Config::kv_source_idx(l) < 0);
-      if (use_ragged_here) {
-        std::vector<BatchSeqMeta> cur_meta = seq_meta;
-        for (int g = 0; g < G; ++g) { cur_meta[static_cast<size_t>(g)].comp_len = 0; cur_meta[static_cast<size_t>(g)].n_comp_sel = 0; }
-        std::memcpy(s_rag_meta.host_ptr(), cur_meta.data(), static_cast<size_t>(G) * sizeof(BatchSeqMeta));
-        uint32_t eps_bits = 0; const float eps_f = Config::RMS_EPS; std::memcpy(&eps_bits, &eps_f, 4);
-        uint32_t scale_bits = 0; std::memcpy(&scale_bits, &attn_scale, 4);
-        // 1) Ragged kv_norm + FP64-turns RoPE + win_kv_pool_[l] ring write (1 launch across total_T)
-        {
-          hrx_buffer_ref_t rf[5] = {b_kv_.ref(), lw.kv_norm.ref(), s_rag_invf[rope_idx].ref(),
-                                    win_kv_pool_[static_cast<size_t>(l)].ref(), s_rag_meta.ref()};
-          struct __attribute__((packed)) C { int32_t G, win_size, write_ring; uint32_t eps_bits; }
-              c{G, WIN, 1, eps_bits};
-          ctx_->dispatch(s_rag_mod, "dsv41_kv_norm_rope_win_ragged_loom",
-                         static_cast<uint32_t>(total_T), 1u, 1u, rf, 5, &c, sizeof(c), 32u, 1u, 1u);
-        }
-        // 2) Ragged q_rope_inplace (1 launch across total_T)
-        {
-          hrx_buffer_ref_t rf[3] = {b_q_.ref(), s_rag_invf[rope_idx].ref(), s_rag_meta.ref()};
-          struct __attribute__((packed)) C { int32_t G, H, HD, q_stride, inverse, use_tail; }
-              c{G, H, HD, H * HD, 0, 0};
-          ctx_->dispatch(s_rag_mod, "dsv41_q_rope_inplace_ragged_loom",
-                         static_cast<uint32_t>((H + 31) / 32), static_cast<uint32_t>(total_T), 1u,
-                         rf, 3, &c, sizeof(c), 256u, 1u, 1u);
-        }
-        // 3) Ragged sparse_attn_mqa_wmma_v2 (1 launch, grid=(H/64, total_T, 1), fills all 40 CUs)
-        {
-          hrx_buffer_ref_t rf[8] = {b_attn_o_.ref(), b_q_.ref(),
-                                    win_kv_pool_[static_cast<size_t>(l)].ref(),
-                                    win_kv_pool_[static_cast<size_t>(l)].ref(),
-                                    aux.b_prefill_cids_cr1.ref(), lw.attn_sink.ref(),
-                                    s_rag_invf[rope_idx].ref(), s_rag_meta.ref()};
-          struct __attribute__((packed)) C {
-            int32_t G, win_size, win_is_ring, use_tail, ced_clamp, H, D, rope_dim;
-            uint32_t scale_bits; int32_t out_stride, q_stride;
-          } c{G, WIN, 1, 0, 0, H, HD, 0, scale_bits, H * HD, H * HD};
-          ctx_->dispatch(s_rag_mod, "dsv41_sparse_attn_mqa_wmma_v2_ragged_loom",
-                         static_cast<uint32_t>(H / 64), static_cast<uint32_t>(total_T), 1u,
-                         rf, 8, &c, sizeof(c), 512u, 1u, 1u);
-        }
-        // 4) Ragged inverse RoPE on b_attn_o_ before wo_a8 (1 launch; F5 ragged woa8_inv_rope hooks right here)
-        {
-          hrx_buffer_ref_t rf[3] = {b_attn_o_.ref(), s_rag_invf[rope_idx].ref(), s_rag_meta.ref()};
-          struct __attribute__((packed)) C { int32_t G, H, HD, q_stride, inverse, use_tail; }
-              c{G, H, HD, H * HD, 1, 0};
-          ctx_->dispatch(s_rag_mod, "dsv41_q_rope_inplace_ragged_loom",
-                         static_cast<uint32_t>((H + 31) / 32), static_cast<uint32_t>(total_T), 1u,
-                         rf, 3, &c, sizeof(c), 256u, 1u, 1u);
-        }
-      } else
-      // Per-sequence attention bridge (start_pos = 0 for every prompt in batch).
-      for (int g = 0; g < G; ++g) {
-        const int sg = seq_slot[static_cast<size_t>(g)];
-        const int t_off = seq_off[static_cast<size_t>(g)];
-        const int Tg = seq_len[static_cast<size_t>(g)];
-        const size_t q_off = static_cast<size_t>(t_off) * H * HD * sizeof(uint16_t);
-        const size_t kv_off = static_cast<size_t>(t_off) * HD * sizeof(uint16_t);
-        const size_t x_off = static_cast<size_t>(t_off) * D * sizeof(uint16_t);
-        const size_t qr_off = static_cast<size_t>(t_off) * QLR * sizeof(uint16_t);
-
-        const size_t win_slot_off = static_cast<size_t>(sg) * win_kv_slot_bytes();
-        const bool parity_fused_g = parity_fused_avail && (Tg > kMaxVerifyGraphT);
-        if (parity_fused_g) {
-          auto kv_slice = b_kv_.alias_slice(kv_off, static_cast<size_t>(Tg) * HD * sizeof(uint16_t));
-          ops_.kv_norm_rope_win_loom(*ctx_, kv_slice, lw.kv_norm,
-                                     aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
-                                     win_kv_pool_[static_cast<size_t>(l)], win_slot_off,
-                                     Tg, /*start_pos=*/0, Config::SLIDING_WINDOW,
-                                     /*write_ring=*/true, Config::RMS_EPS);
-        } else {
-          if (parity_fused_avail) {
-            ops_.rmsnorm(*ctx_, b_kv_, kv_off, b_kv_, kv_off, lw.kv_norm, Tg, HD, Config::RMS_EPS);
-          }
-          ops_.rope_inplace(*ctx_, b_q_, q_off, b_cos_[rope_idx], Tg, H, HD, Config::ROPE_DIM,
-                            0, 1, /*inverse=*/false);
-          ops_.rope_inplace(*ctx_, b_kv_, kv_off, b_cos_[rope_idx], Tg, 1, HD, Config::ROPE_DIM,
-                            0, 1, /*inverse=*/false);
-          ctx_->copy_d2d(b_kv_, kv_off, aux.b_prefill_kv_stg, 0,
-                         static_cast<size_t>(Tg) * HD * sizeof(uint16_t));
-          ops_.write_window_kv(*ctx_, win_kv_pool_[static_cast<size_t>(l)],
-                               aux.b_prefill_kv_stg, Tg, HD, 0, WIN, win_slot_off);
-        }
-
-        const htr::HrxBuffer* comp_kv_ptr = nullptr;
-        const htr::HrxBuffer* comp_idx_ptr = nullptr;
-        size_t comp_slot_off = 0;
-        size_t cidx_off = 0;
-        int n_comp_sel = 0;
-
-        if (cr > 0) {
-          const int kv_src = Config::kv_source_idx(l);
-          const int comp_len = Tg / cr;
-          comp_slot_off = static_cast<size_t>(sg) * comp_kv_slot_bytes(kv_src);
-          const size_t idx_k_slot_off = static_cast<size_t>(sg) * idx_k_slot_bytes(kv_src);
-          const size_t carry_slot_off = static_cast<size_t>(sg) * comp_carry_slot_bytes();
-          bool x_stg_ready = false;
-
-          if (lw.has_compressor) {
-            ctx_->copy_d2d(b_x_, x_off, aux.b_prefill_x_stg, 0,
-                           static_cast<size_t>(Tg) * D * sizeof(uint16_t));
-            x_stg_ready = true;
-            int lat_count = 0;
-            if (cr == 1) {
-              ops_.bf16_linear(*ctx_, b_comp_lat_, 0, aux.b_prefill_x_stg, 0, lw.comp_wkv, 0,
-                               Tg, HD, D, true);
-              ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw.comp_norm,
-                           Tg, HD, Config::RMS_EPS);
-              lat_count = Tg;
-            } else {
-              ops_.bf16_linear(*ctx_, b_comp_kv_f32_, 0, aux.b_prefill_x_stg, 0, lw.comp_wkv, 0,
-                               Tg, HD, D, false);
-              ops_.bf16_linear(*ctx_, b_comp_sc_f32_, 0, aux.b_prefill_x_stg, 0, lw.comp_wgate, 0,
-                               Tg, HD, D, false);
-              lat_count = Tg / 2;
-              if (lat_count > 0) {
-                ops_.compressor_pool2_batch(*ctx_, b_comp_lat_, 0, b_comp_kv_f32_, b_comp_sc_f32_,
-                                            comp_carry_kv_pool_[static_cast<size_t>(kv_src)],
-                                            comp_carry_sc_pool_[static_cast<size_t>(kv_src)],
-                                            lw.comp_norm, lat_count, /*has_carry=*/0, HD,
-                                            Config::RMS_EPS, carry_slot_off);
-              }
-              // Snapshot trailing even positions (up to 64-pair rollback window) identically to forward_layer_slot.
-              const int t_begin = std::max(0, Tg - 2 * kCarryRingSlots);
-              for (int t = t_begin; t < Tg; ++t) {
-                if ((t & 1) == 0) {
-                  const int rslot = (t >> 1) & (kCarryRingSlots - 1);
-                  ctx_->copy_d2d(b_comp_kv_f32_, static_cast<size_t>(t) * vec_bytes,
-                                 aux.carry_kv_ring[static_cast<size_t>(sg)][static_cast<size_t>(kv_src)],
-                                 static_cast<size_t>(rslot) * vec_bytes, vec_bytes);
-                  ctx_->copy_d2d(b_comp_sc_f32_, static_cast<size_t>(t) * vec_bytes,
-                                 aux.carry_sc_ring[static_cast<size_t>(sg)][static_cast<size_t>(kv_src)],
-                                 static_cast<size_t>(rslot) * vec_bytes, vec_bytes);
-                  aux.carry_ring_pos[static_cast<size_t>(sg)][static_cast<size_t>(rslot)] = t;
-                }
-              }
-              if ((Tg & 1) == 1) {
-                ctx_->copy_d2d(b_comp_kv_f32_, static_cast<size_t>(Tg - 1) * vec_bytes,
-                               comp_carry_kv_pool_[static_cast<size_t>(kv_src)], carry_slot_off, vec_bytes);
-                ctx_->copy_d2d(b_comp_sc_f32_, static_cast<size_t>(Tg - 1) * vec_bytes,
-                               comp_carry_sc_pool_[static_cast<size_t>(kv_src)], carry_slot_off, vec_bytes);
-              }
-            }
-
-            if (lat_count > 0) {
-              ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src)], comp_slot_off,
-                                 b_comp_lat_, 0, b_cos_[1], lat_count, HD, 0, cr);
-              if (lw.has_indexer_kv) {
-                ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0,
-                                 lat_count, Config::INDEX_HEAD_DIM, HD, true);
-                ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src)],
-                                              idx_k_slot_off,
-                                              b_idx_k_tmp_, 0, lw.idx_k_norm, b_cos_[1],
-                                              lat_count, 0, cr, Config::RMS_EPS);
-              }
-            }
-          }
-
-          if (comp_len > 0) {
-            comp_kv_ptr = &comp_kv_pool_[static_cast<size_t>(kv_src)];
-            if (comp_len <= Config::INDEX_TOPK) {
-              n_comp_sel = comp_len;
-              comp_idx_ptr = (cr == 2) ? &aux.b_prefill_cids_cr2 : &aux.b_prefill_cids_cr1;
-              cidx_off = static_cast<size_t>(t_off) * Config::INDEX_TOPK * sizeof(int32_t);
-            } else {
-              n_comp_sel = Config::INDEX_TOPK;
-              comp_idx_ptr = &b_comp_idxs_;
-              // Store each sequence's top-K indices at its own t_off slice so downstream layers
-              // without lw.has_indexer (L21..23, L25..27, L29..31, L33..35, L37..39) read the
-              // right sequence's indices instead of sequence G-1's overwritten slice
-              cidx_off = static_cast<size_t>(t_off) * Config::INDEX_TOPK * sizeof(int32_t);
-              if (lw.has_indexer) {
-                if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
-                if (!x_stg_ready) {
-                  ctx_->copy_d2d(b_x_, x_off, aux.b_prefill_x_stg, 0,
-                                 static_cast<size_t>(Tg) * D * sizeof(uint16_t));
-                }
-                const int kIdxStrip = std::max(1, idx_strip_);
-                const bool cm_active =
-                    (comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
-                const bool use_cm = cm_active && (l > Config::CANDIDATE_SOURCE_LAYER);
-                const bool make_cm = cm_active && (l == Config::CANDIDATE_SOURCE_LAYER);
-                const bool need_full_cm = cm_active && (Tg > kIdxStrip);
-                const size_t cb_stride = static_cast<size_t>((max_comp_cap_ + 63) >> 6);
-                if (need_full_cm && !aux.b_cand_mask_full) {
-                  aux.b_cand_mask_full = ctx_->alloc_buffer(
-                      std::max<size_t>(64, static_cast<size_t>(max_t_) * cb_stride), true, true);
-                }
-                for (int t0 = 0; t0 < Tg; t0 += kIdxStrip) {
-                  const int ts = std::min(kIdxStrip, Tg - t0);
-                  ops_.bf16_linear(*ctx_, b_idx_q_, 0,
-                                   b_qr_, qr_off + static_cast<size_t>(t0) * QLR * sizeof(uint16_t),
-                                   lw.idx_wq_b_bf16, 0,
-                                   ts, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true);
-                  ops_.bf16_linear(*ctx_, b_idx_w_, 0,
-                                   aux.b_prefill_x_stg, static_cast<size_t>(t0) * D * sizeof(uint16_t),
-                                   lw.idx_weights_proj, 0,
-                                   ts, Config::INDEX_N_HEADS, D, false);
-                  ops_.rope_inplace(*ctx_, b_idx_q_, 0, b_cos_[1],
-                                    ts, Config::INDEX_N_HEADS, Config::INDEX_HEAD_DIM, Config::ROPE_DIM,
-                                    t0, 1, /*inverse=*/false);
-                  if (use_cm && need_full_cm) {
-                    ctx_->copy_d2d(aux.b_cand_mask_full, static_cast<size_t>(t0) * cb_stride,
-                                   b_cand_mask_, 0, static_cast<size_t>(ts) * cb_stride);
-                  }
-                  ops_.indexer_scores(*ctx_, b_idx_scores_, b_idx_q_,
-                                      idx_k_pool_[static_cast<size_t>(kv_src)], b_idx_w_,
-                                      use_cm ? &b_cand_mask_ : nullptr, ts, comp_len, t0, cr,
-                                      idx_k_slot_off);
-                  if (make_cm) {
-                    ops_.select_candidate_blocks(*ctx_, b_cand_mask_, b_idx_scores_,
-                                                 ts, comp_len, t0, cr,
-                                                 Config::CANDIDATE_TOPK_BLOCKS,
-                                                 Config::CANDIDATE_BLOCK_SIZE);
-                    if (need_full_cm) {
-                      ctx_->copy_d2d(b_cand_mask_, 0,
-                                     aux.b_cand_mask_full, static_cast<size_t>(t0) * cb_stride,
-                                     static_cast<size_t>(ts) * cb_stride);
-                    }
-                  }
-                  ops_.indexer_topk_causal(*ctx_, b_comp_idxs_, b_idx_scores_,
-                                           ts, comp_len, n_comp_sel, t0, cr,
-                                           cidx_off + static_cast<size_t>(t0) * static_cast<size_t>(n_comp_sel) * sizeof(int32_t));
-                }
-                if (do_prof) pr.idx += prof_ms(*ctx_, pt0);
-              }
-            }
-          }
-        }
-
-        const int comp_len_attn = (cr > 0) ? (Tg / cr) : 0;
-        if (parity_fused_g) {
-          static const bool attn_opt_bk16_p = env_flag_enabled("DSV41_ATTN_OPT_BK16");
-          ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, q_off, b_q_, q_off,
-                                       b_kv_, WIN, false, 0,
-                                       comp_kv_ptr, comp_idx_ptr, cidx_off, n_comp_sel,
-                                       lw.attn_sink,
-                                       &aux.b_rope_cos_f32[rope_idx], &aux.b_rope_sin_f32[rope_idx],
-                                       Tg, H, HD, /*rope_dim=*/-Config::ROPE_DIM, /*start_pos=*/0,
-                                       attn_scale, 0, 0, kv_off, comp_slot_off, attn_opt_bk16_p,
-                                       comp_len_attn);
-        } else if (use_mqa_wmma) {
-          // Linear aux.b_prefill_kv_stg avoids 128-slot ring overwrite on Tg > 128.
-          ops_.sparse_attn_mqa_wmma(*ctx_, b_attn_o_, q_off, b_q_, q_off,
-                                    aux.b_prefill_kv_stg, WIN, false, 0,
-                                    comp_kv_ptr, comp_idx_ptr, cidx_off, n_comp_sel,
-                                    lw.attn_sink, nullptr, nullptr,
-                                    Tg, H, HD, /*rope_dim=*/0, /*start_pos=*/0, attn_scale, 0, 0,
-                                    0, comp_slot_off);
-        } else {
-          if (!aux.b_prefill_q_stg) {
-            const size_t qbuf_bytes = static_cast<size_t>(max_t_) * H * HD * sizeof(uint16_t);
-            aux.b_prefill_q_stg = ctx_->alloc_buffer(qbuf_bytes, true, true);
-            aux.b_prefill_o_stg = ctx_->alloc_buffer(qbuf_bytes, true, true);
-          }
-          const size_t slice_bytes = static_cast<size_t>(Tg) * H * HD * sizeof(uint16_t);
-          ctx_->copy_d2d(b_q_, q_off, aux.b_prefill_q_stg, 0, slice_bytes);
-          const htr::HrxBuffer* fb_idx_ptr = comp_idx_ptr;
-          if (comp_idx_ptr && cidx_off != 0) {
-            ctx_->copy_d2d(*comp_idx_ptr, cidx_off, b_comp_idxs_, 0,
-                           static_cast<size_t>(Tg) * n_comp_sel * sizeof(int32_t));
-            fb_idx_ptr = &b_comp_idxs_;
-          }
-          ops_.sparse_attn_off(*ctx_, aux.b_prefill_o_stg, 0, aux.b_prefill_q_stg, 0,
-                               aux.b_prefill_kv_stg, WIN, false, 0,
-                               comp_kv_ptr, fb_idx_ptr, n_comp_sel,
-                               lw.attn_sink, Tg, H, HD, /*start_pos=*/0, attn_scale,
-                               0, comp_slot_off, 0);
-          ctx_->copy_d2d(aux.b_prefill_o_stg, 0, b_attn_o_, q_off, slice_bytes);
-        }
-        if (parity_fused_g) {
-          ops_.q_rope_inplace_loom(*ctx_, b_attn_o_,
-                                   aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
-                                   Tg, H, HD, /*start_pos=*/0, /*inverse=*/true, q_off);
-        } else {
-          ops_.rope_inplace(*ctx_, b_attn_o_, q_off, b_cos_[rope_idx], Tg, H, HD, Config::ROPE_DIM,
-                            0, 1, /*inverse=*/true);
-        }
-      }
-
-      if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
-      dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, total_T);
-      if (do_prof) pr.woa += prof_ms(*ctx_, pt0);
-      htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, total_T, true);
-      if (do_prof) pr.wob += prof_ms(*ctx_, pt0);
-
-      if (use_fused_mhc && allow_chunked_mhc_b && ops_.can_mhc_post_mixes_pre_chunked(total_T, D, lw.hc_ffn_fn)) {
-        ops_.mhc_post_mixes_pre_rmsnorm_chunked(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
-                                                b_mhc_pmix_, b_mhc_pss_,
-                                                b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
-                                                lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                                b_x_, lw.ffn_norm,
-                                                total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                                                /*sub_is_f32=*/false, nullptr, nullptr, 1.5f, &b_mhc_pre_next_);
-      } else if (use_fused_mhc) {
-        ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
-                               b_mhc_pmix_, b_mhc_pss_,
-                               b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
-                               lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                               total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                               /*sub_is_f32=*/false);
-        ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, total_T, D, Config::RMS_EPS);
-      } else {
-        ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
-        ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, total_T, D);
-        ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
-                                 b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                 total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
-        ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, total_T, D, Config::RMS_EPS);
-      }
-      if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
-
-      static const int npu_sh_min_t_b = []() {
-        const char* e = std::getenv("DSV41_NPU_SH_MIN_T");
-        return (e && *e) ? std::atoi(e) : 256;
-      }();
-      const bool use_npu_sh_b = npu_sh_ && npu_sh_->can_run(l, total_T) &&
-                                total_T >= npu_sh_min_t_b && htr_.use_iu8_moe_prefill() &&
-                                lw.moe.w13.shared_layer_su;
-      bool moe_skipped_comb_b = false;
-      bool sh_w2_bf16_b = false;
-      if (use_npu_sh_b) {
-        npu_sh_->launch_async(l, b_x_, total_T);
-        if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
-        ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, total_T, E, D, false);
-        ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
-                         total_T, E, K, 0, /*route_scale=*/1.0f);
-        htr_.moe_routed_prefill(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
-                                b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
-                                total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
-                                /*overwrite_y=*/true);
-        if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
-        npu_sh_->wait_and_add(l, b_ffn_acc_, total_T);
-        if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
-      } else {
-        ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, total_T, E, D, false);
-        ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
-                         total_T, E, K, 0, /*route_scale=*/1.0f);
-
-        static const bool no_fused_sh_b = env_flag_enabled("DSV41_NO_FUSED_SH");
-        static const bool no_msu3_b = env_flag_enabled("DSV41_NO_MULTI_SU");
-        static const bool no_comb6_b = []() {
-          if (env_flag_enabled("DSV41_NO_MHC_COMB6")) return true;
-          const char* e = std::getenv("DSV41_USE_MHC_COMB6");
-          if (e && *e) return std::atoi(e) == 0;
-          return false;
-        }();
-        static const bool no_comb6_bf16_b = env_flag_enabled("DSV41_NO_COMB6_BF16");
-        const int dedup_max_t_b = htr_.has_moe_dedup() ? (htr_.has_fused_wmma() ? 31 : 48) : 8;
-        const bool use_fused_sh_b = !no_fused_sh_b && !f16_parity && total_T >= 128 && INTER <= 3072 &&
-                                    htr_.use_iu8_dense() && htr_.has_dense_swiglu_i8() &&
-                                    (lw.sh_w2.k4 == 16 || lw.sh_w2.k4 == 20) &&
-                                    b_htr_sx_.size() >= static_cast<size_t>(total_T) * static_cast<size_t>(INTER);
-        const bool use_msu3_b = !no_msu3_b && use_fused_sh_b && total_T > dedup_max_t_b && total_T <= 16384 &&
-                                D == 5120 && htr_.has_multi_su() && htr_.use_iu8_moe_prefill() &&
-                                lw.moe.w13.shared_layer_su &&
-                                (lw.sh_w1.k4 == 16 || lw.sh_w1.k4 == 20) &&
-                                (lw.sh_w3.k4 == 16 || lw.sh_w3.k4 == 20) &&
-                                b_htr_sx_.size() >= 2u * static_cast<size_t>(total_T) * static_cast<size_t>(D) &&
-                                b_moe_xrot_.size() >= static_cast<size_t>(total_T) * static_cast<size_t>(D);
-        const bool want_comb6_b =
-            !no_comb6_b && fuse_next_attn && ops_.has_mhc_post_comb6() && total_T > dedup_max_t_b &&
-            htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, total_T, K) &&
-            allow_chunked_mhc_b && ops_.can_mhc_post_mixes_pre_chunked(total_T, D, weights_.layer(l + 1).hc_attn_fn);
-        sh_w2_bf16_b = !f16_parity && want_comb6_b && !no_comb6_bf16_b && ops_.has_mhc_post_comb6_bf16();
-
-        if (use_msu3_b) {
-          const size_t x_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D);
-          htr_.rht128_multi_su_3_i8(*ctx_, b_x_, 0,
-                                    lw.sh_w1.su, b_htr_sx_, 0,
-                                    lw.sh_w3.su, b_htr_sx_, x_stride,
-                                    lw.moe.w13.su, b_moe_xrot_, 0,
-                                    total_T, D);
-          htr_.dense_linear_prequant_slot(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, total_T, /*out_bf16=*/true, 0);
-          htr_.dense_linear_prequant_slot(*ctx_, b_sh_up_, 0, b_htr_sx_, x_stride, lw.sh_w3, total_T, /*out_bf16=*/true, 1);
-          htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
-                                      total_T, INTER, Config::SWIGLU_LIMIT);
-          htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, total_T, /*out_bf16=*/sh_w2_bf16_b);
-        } else if (use_fused_sh_b) {
-          htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
-          htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
-          htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
-                                      total_T, INTER, Config::SWIGLU_LIMIT);
-          htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, total_T, /*out_bf16=*/sh_w2_bf16_b);
-        } else {
-          htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, false);
-          htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, false);
-          ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER,
-                           Config::SWIGLU_LIMIT);
-          htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_,
-                            total_T, sh_w2_bf16_b);
-        }
-
-        if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
-        if (total_T <= dedup_max_t_b) {
-          htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
-                                 b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
-                                 total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
-        } else {
-          moe_skipped_comb_b = htr_.moe_routed_prefill(
-              *ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
-              b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
-              total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
-              /*overwrite_y=*/false, /*skip_combine=*/want_comb6_b,
-              /*x_rot_ab_slot=*/use_msu3_b ? 2 : -1);
-        }
-        if (sh_w2_bf16_b && !moe_skipped_comb_b) {
-          throw std::runtime_error("batched prefill: shared expert wrote BF16 but the MoE step added FP32");
-        }
-      }
-
-      if (fuse_next_attn) {
-        if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
-        const auto& nlw = weights_.layer(l + 1);
-        if (allow_chunked_mhc_b && ops_.can_mhc_post_mixes_pre_chunked(total_T, D, nlw.hc_attn_fn)) {
-          ops_.mhc_post_mixes_pre_rmsnorm_chunked(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
-                                                  b_mhc_pmix_, b_mhc_pss_,
-                                                  b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
-                                                  nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
-                                                  b_x_, nlw.attn_norm,
-                                                  total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                                                  /*sub_is_f32=*/!(moe_skipped_comb_b && sh_w2_bf16_b),
-                                                  moe_skipped_comb_b ? &b_moe_out_ : nullptr,
-                                                  moe_skipped_comb_b ? &b_topk_w_ : nullptr,
-                                                  Config::ROUTED_SCALING_FACTOR,
-                                                  &b_mhc_pre_);
-        } else {
-          ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
-                                 b_mhc_pmix_, b_mhc_pss_,
-                                 b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
-                                 nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
-                                 total_T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                                 /*sub_is_f32=*/true);
-        }
-      } else if (ops_.has_mhc_post_f32()) {
-        if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
-        ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
-      } else {
-        ops_.f32_to_bf16(*ctx_, b_sub_, b_ffn_acc_, static_cast<size_t>(total_T) * D);
-        if (do_prof) pr.moe += prof_ms(*ctx_, pt0);
-        ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, total_T, D);
-      }
-      if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
-    }
-
-    if (seed_dspark) {
-      for (int g = 0; g < G; ++g) {
-        dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(),
-                              seq_slot[static_cast<size_t>(g)], seq_len[static_cast<size_t>(g)],
-                              0, b_cos_[0], seq_off[static_cast<size_t>(g)]);
-      }
-    }
-
-    if (out_logits_batch && weights_.head().valid()) {
-      const size_t hc_row_bytes = static_cast<size_t>(Config::HC_DIM) * sizeof(uint16_t);
-      const size_t pre_row_bytes = static_cast<size_t>(Config::HC_MULT) * sizeof(float);
-      for (int g = 0; g < G; ++g) {
-        const size_t src_row = static_cast<size_t>(seq_off[static_cast<size_t>(g)] +
-                                                   seq_len[static_cast<size_t>(g)] - 1);
-        if (src_row != static_cast<size_t>(g)) {
-          // src_row > g strictly since every prior prompt has len >= 1; ascending g order is
-          // strictly non-overlapping and never overwrites a future src_row.
-          ctx_->copy_d2d(b_h_, src_row * hc_row_bytes,
-                         b_h_, static_cast<size_t>(g) * hc_row_bytes, hc_row_bytes);
-          ctx_->copy_d2d(b_mhc_pre_, src_row * pre_row_bytes,
-                         b_mhc_pre_, static_cast<size_t>(g) * pre_row_bytes, pre_row_bytes);
-        }
-      }
-      if (do_prof) { ctx_->sync(); pt0 = std::chrono::steady_clock::now(); }
-      ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(),
-                           G, D, Config::RMS_EPS);
-      htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
-                        b_htr_sx_, b_logits_, G, /*out_bf16=*/false);
-      if (do_prof) {
-        pr.head += prof_ms(*ctx_, pt0);
-      } else {
-        ctx_->sync();
-      }
-      const auto* lg = static_cast<const float*>(b_logits_.host_ptr());
-      for (int g = 0; g < G; ++g) {
-        const int b = chunk[static_cast<size_t>(g)];
-        std::memcpy(out_logits_batch + static_cast<size_t>(b) * V,
-                    lg + static_cast<size_t>(g) * V, static_cast<size_t>(V) * sizeof(float));
-      }
-    } else {
+      ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(), 1, D, Config::RMS_EPS);
+      htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(), b_htr_sx_, b_logits_, 1, /*out_bf16=*/false);
       ctx_->sync();
+      std::memcpy(it.out_logits, b_logits_.host_ptr(), static_cast<size_t>(V) * sizeof(float));
     }
+    st.len = 0;
+    st.pos = -1;
+  }
+  ctx_->sync();
+  aux.prefill_cids_cr2_ready = false;
+  aux.prefill_cids_cr1_ready = false;
+  if (aux.b_cand_mask_full) aux.b_cand_mask_full.reset();
+}
 
-    if (do_prof) pr.dump("batch_pf");
-
-    // Release transient prefill-only staging buffers after GPU sync (-32..-289 MiB idle GTT).
-    if (aux.b_cand_mask_full) aux.b_cand_mask_full.reset();
-    if (aux.b_prefill_q_stg) aux.b_prefill_q_stg.reset();
-    if (aux.b_prefill_o_stg) aux.b_prefill_o_stg.reset();
-
-    for (int g = 0; g < G; ++g) {
-      slots_[static_cast<size_t>(seq_slot[static_cast<size_t>(g)])].cur_pos =
-          seq_len[static_cast<size_t>(g)];
+void Dsv41Engine::prefill_batch_slots(const int* slots, const int32_t* const* tokens, const int* lens, int B,
+                                      float* out_logits_batch, std::atomic<bool>* const* cancelled_batch) {
+  std::vector<int> pos(static_cast<size_t>(std::max(0, B)), 0);
+  for (int b = 0; b < B; ++b) reset_slot(slots[b]);
+  while (true) {
+    std::vector<PrefillItem> step;
+    int room = max_t_;
+    for (int b = 0; b < B && room > 0; ++b) {
+      int& p = pos[static_cast<size_t>(b)];
+      const int rem = lens[b] - p;
+      if (rem <= 0 || (cancelled_batch && cancelled_batch[b] && cancelled_batch[b]->load(std::memory_order_relaxed))) continue;
+      const int len = prefill_slice(p, rem, room);
+      if (len <= 0) continue;
+      PrefillItem it;
+      it.slot = slots[b];
+      it.tokens = tokens[b] + p;
+      it.pos0 = p;
+      it.len = len;
+      it.last = len == rem;
+      it.lookahead = std::min(rem - len, max_t_);
+      it.out_logits = out_logits_batch ? out_logits_batch + static_cast<size_t>(b) * Config::VOCAB_SIZE : nullptr;
+      step.push_back(it);
+      p += len;
+      room -= len;
     }
+    if (step.empty()) break;
+    prefill_step(step.data(), static_cast<int>(step.size()));
   }
 }
 

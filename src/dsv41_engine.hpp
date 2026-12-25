@@ -104,6 +104,24 @@ class Dsv41Engine {
   // forward pass(es) (chunked at max_t_), running per-slot attention/KV/compressor per prompt.
   // Resets each slot[b] first, sets slot_pos(slots[b]) = lens[b], writes final-token logits
   // to out_logits_batch[b * VOCAB_SIZE] (if non-null).
+  // One prefill step over several prompts, each at its own position. Total tokens must fit max_prefill_t.
+  struct PrefillItem {
+    int slot = 0;
+    const int32_t* tokens = nullptr;  // first token of this step
+    int pos0 = 0;
+    int len = 0;
+    int lookahead = 0;                // tokens after len that the next step will need
+    bool last = false;                // this step ends the prompt
+    bool all_layers = false;          // short remainder after a full-window cache hit
+    float* out_logits = nullptr;      // written when last
+  };
+  void prefill_step(const PrefillItem* items, int n);
+  int prefill_tail_len() const;
+  static constexpr int kMinPrefillSlice = 128;
+  // Tokens to take now from a prompt with rem tokens left at pos0, given room in this step (0 = wait).
+  int prefill_slice(int pos0, int rem, int room) const;
+  int max_prefill_t() const { return max_t_; }
+
   void prefill_batch_slots(const int* slots,
                            const int32_t* const* tokens,
                            const int* lens,
@@ -235,6 +253,9 @@ class Dsv41Engine {
   void forward_layer_slot(int slot, int l, int T, int start_pos,
                           bool use_engram_stage, const StageDumpHook& hook,
                           bool skip_l20_comp_write = false);
+  struct EncoderSeq { int slot, t_off, len, pos0; };
+  void encoder_batch_attention(int l, const EncoderSeq& q);
+  void forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int total_T);
   void forward_layer_range_slot(int slot, int l0, int l1, int T, int start_pos,
                                 bool use_engram_l0, const StageDumpHook& hook,
                                 bool skip_l20_comp_write = false);
