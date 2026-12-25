@@ -23,6 +23,8 @@ build/test_hrx_ops_abi                         # GPU kernel interface
 build/test_dsv41_vision "$DSV41_MODEL_DIR" build out.bin photo.jpg   # vision model on the GPU
 build/test_dsv41_batch_graph --no-engram --dspark-k 5
 build/test_dsv41_indexer                   # needs only the GPU kernels, no model
+build/test_dsv41_verify_batch              # drafted tokens checked together and alone must agree
+DSV41_NO_FUSED_VERIFY_BATCH=1 build/test_dsv41_verify_batch   # same, for the path used above 16,384 tokens
 build/bench_decode "$DSV41_MODEL_DIR" prompt.ids 256 1 greedy -   # token IDs in a text file; no draft model
 build/bench_prefill_depths --no-engram --depths 512,1024,2048,4096
 ```

@@ -4,6 +4,7 @@
 #include "dsv41_tokenizer.hpp"
 #include "version.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -57,6 +58,7 @@ void print_usage(const char* prog) {
       "  --no-engram             Disable Engram memory tables\n"
       "  --think-budget N        Thinking token cap (<0 off, 0 auto, >0 explicit)\n"
       "  --load-threads N        Weight loader threads (default: 8)\n"
+      "  --keep-alive-sec S      Longest silence before a keep-alive is sent; 0 = off (default: 10)\n"
       "  --model-id ID           API model id (default: deepseek-v4.1-flash)\n"
       "  --version, -V           Print version and exit\n"
       "  --help                  Show this message\n",
@@ -79,6 +81,7 @@ int main(int argc, char** argv) {
   size_t prefix_cache_mib = 2048;
   std::string kv_cache_dir = default_kv_cache_dir();
   size_t kv_cache_gb = 32;
+  double keep_alive_sec = 10.0;
 
   if (const char* e = std::getenv("DSV41_VISION_RESIDENT"); e && *e) {
     opts.vision_resident = (std::atoi(e) != 0);
@@ -170,6 +173,8 @@ int main(int argc, char** argv) {
       think_budget = std::atoi(argv[++i]);
     } else if (arg("--load-threads")) {
       opts.load_threads = std::max(1, std::atoi(argv[++i]));
+    } else if (arg("--keep-alive-sec")) {
+      keep_alive_sec = std::clamp(std::atof(argv[++i]), 0.0, 3600.0);
     } else if (arg("--model-id")) {
       model_id = argv[++i];
     } else {
@@ -246,6 +251,7 @@ int main(int argc, char** argv) {
       [&]() { return scheduler.health(); });
   server.set_context_limit(opts.max_seq_len);
   server.set_think_budget(think_budget);
+  server.set_keepalive_ms(static_cast<int>(keep_alive_sec * 1000.0));
 
   if (!server.start(host, port)) {
     std::fprintf(stderr, "Failed to bind HTTP server on %s:%d\n", host.c_str(), port);

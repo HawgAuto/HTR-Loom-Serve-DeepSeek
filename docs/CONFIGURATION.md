@@ -26,6 +26,7 @@
 | `--vision-resident` | | Keep the 926 MiB vision model loaded. By default it loads for each request with images. `DSV41_VISION_RESIDENT=1` does the same |
 | `--no-graph` | | Disable captured decode graphs |
 | `--load-threads N` | `8` | Weight loader threads |
+| `--keep-alive-sec S` | `10` | Longest silence during a request before the server sends a keep-alive. `0` turns them off |
 | `--model-id ID` | `deepseek-v4.1-flash` | Model name reported by the API |
 
 Requests that set no sampling parameters use `temperature=1.0`, `top_p=1.0`, and no output limit other than the remaining context.

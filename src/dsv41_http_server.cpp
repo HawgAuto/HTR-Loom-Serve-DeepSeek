@@ -546,10 +546,8 @@ void send_http_response(int fd, int status, const char* reason,
   (void)send_str(fd, resp);
 }
 
-void send_json_error(int fd, int status, const char* reason,
-                     std::string_view msg, const char* err_type = "invalid_request_error",
-                     bool anthropic_style = false, const char* code = nullptr,
-                     bool keep_alive = false) {
+std::string json_error_body(std::string_view msg, const char* err_type,
+                            bool anthropic_style = false, const char* code = nullptr) {
   Json root = Json::make_object();
   if (anthropic_style) root.set("type", Json::make_string("error"));
   Json e = Json::make_object();
@@ -557,7 +555,15 @@ void send_json_error(int fd, int status, const char* reason,
   e.set("message", Json::make_string(std::string(msg)));
   if (code && *code) e.set("code", Json::make_string(code));
   root.set("error", std::move(e));
-  send_http_response(fd, status, reason, "application/json", json_dump(root), keep_alive);
+  return json_dump(root);
+}
+
+void send_json_error(int fd, int status, const char* reason,
+                     std::string_view msg, const char* err_type = "invalid_request_error",
+                     bool anthropic_style = false, const char* code = nullptr,
+                     bool keep_alive = false) {
+  send_http_response(fd, status, reason, "application/json",
+                     json_error_body(msg, err_type, anthropic_style, code), keep_alive);
 }
 
 inline unsigned char ascii_lower(char c) {
@@ -1597,6 +1603,7 @@ void Dsv41HttpServer::accept_loop() {
     }
     int one = 1;
     ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ::setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     timeval tv{};
     tv.tv_sec = kSocketTimeoutSec;
     tv.tv_usec = 0;
@@ -1662,78 +1669,82 @@ void Dsv41HttpServer::worker_loop() {
   }
 }
 
-std::shared_ptr<Dsv41HttpServer::PrefillWatchState>
-Dsv41HttpServer::add_prefill_watch(int fd, std::atomic<bool>* cancelled, bool ping_anthropic) {
-  auto st = std::make_shared<PrefillWatchState>();
-  st->fd = fd;
-  st->cancelled = cancelled;
-  st->ping_anthropic = ping_anthropic;
-  st->last_ping = std::chrono::steady_clock::now();
+Dsv41HttpServer::ClientLink::ClientLink(Dsv41HttpServer& srv, int fd, std::atomic<bool>& cancelled, Kind kind)
+    : srv_(srv), fd_(fd), cancelled_(cancelled), kind_(kind), last_send_(std::chrono::steady_clock::now()) {
   {
-    std::lock_guard<std::mutex> lk(watch_mu_);
-    prefill_watches_.push_back(st);
+    std::lock_guard<std::mutex> lk(srv_.watch_mu_);
+    srv_.links_.push_back(this);
   }
-  watch_cv_.notify_one();
-  return st;
+  srv_.watch_cv_.notify_one();
 }
 
-void Dsv41HttpServer::remove_prefill_watch(const std::shared_ptr<PrefillWatchState>& state) {
-  if (!state) return;
-  // Lock order: send_mu then watch_mu (watch loop drops watch_mu before try_lock(send_mu)).
-  state->active.store(false, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> slk(state->send_mu);
-    std::lock_guard<std::mutex> lk(watch_mu_);
-    for (size_t i = 0; i < prefill_watches_.size(); ++i) {
-      if (prefill_watches_[i] == state) {
-        prefill_watches_[i] = std::move(prefill_watches_.back());
-        prefill_watches_.pop_back();
-        return;
-      }
-    }
+void Dsv41HttpServer::ClientLink::close() {
+  if (!open_) return;
+  open_ = false;
+  std::lock_guard<std::mutex> lk(srv_.watch_mu_);
+  std::erase(srv_.links_, this);
+}
+
+bool Dsv41HttpServer::ClientLink::send(std::string_view data) {
+  std::lock_guard<std::mutex> lk(send_mu_);
+  last_send_ = std::chrono::steady_clock::now();
+  return send_str(fd_, data);
+}
+
+void Dsv41HttpServer::ClientLink::respond(int status, const char* reason, std::string_view json,
+                                          bool keep_alive, bool& must_close) {
+  close();
+  if (json_started_) {
+    must_close = true;
+    (void)send_str(fd_, json);
+  } else {
+    send_http_response(fd_, status, reason, "application/json", json, keep_alive);
+  }
+}
+
+void Dsv41HttpServer::ClientLink::send_keepalive(std::chrono::steady_clock::time_point now) {
+  // SSE clients skip comment lines, and JSON parsers skip leading blank lines.
+  static constexpr std::string_view kSseComment = ": keep-alive\n\n";
+  static constexpr std::string_view kAnthropicPing = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+  static constexpr std::string_view kJsonStart =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: application/json\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "Connection: close\r\n\r\n\n";
+  std::unique_lock<std::mutex> lk(send_mu_, std::try_to_lock);
+  if (!lk.owns_lock() || now - last_send_ < std::chrono::milliseconds(srv_.keepalive_ms_)) return;
+  std::string_view msg = kSseComment;
+  if (kind_ == Kind::AnthropicSse) msg = kAnthropicPing;
+  else if (kind_ == Kind::Json) msg = json_started_ ? std::string_view("\n") : kJsonStart;
+  // Never wait here: one slow client would hold up everyone's keep-alives. A full socket needs none anyway.
+  const ssize_t n = ::send(fd_, msg.data(), msg.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+  last_send_ = now;
+  if (n < 0) {
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) cancelled_.store(true, std::memory_order_release);
+    return;
+  }
+  if (kind_ == Kind::Json) json_started_ = true;
+  if (static_cast<size_t>(n) < msg.size() && !send_str(fd_, msg.substr(static_cast<size_t>(n)))) {
+    cancelled_.store(true, std::memory_order_release);
   }
 }
 
 void Dsv41HttpServer::disconnect_watch_loop() {
-  static constexpr std::string_view kAnthropicPing =
-      "event: ping\ndata: {\"type\":\"ping\"}\n\n";
-  constexpr auto kPingInterval = std::chrono::seconds(15);
-  std::vector<std::shared_ptr<PrefillWatchState>> snapshot;
+  std::unique_lock<std::mutex> lk(watch_mu_);
   while (true) {
-    {
-      std::unique_lock<std::mutex> lk(watch_mu_);
-      if (prefill_watches_.empty()) {
-        watch_cv_.wait(lk, [&]() {
-          return !prefill_watches_.empty() || !running_.load(std::memory_order_acquire);
-        });
-      } else {
-        watch_cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
-          return prefill_watches_.empty() || !running_.load(std::memory_order_acquire);
-        });
-      }
-      if (!running_.load(std::memory_order_acquire) && prefill_watches_.empty()) break;
-      snapshot = prefill_watches_;
+    if (links_.empty()) {
+      watch_cv_.wait(lk, [&]() { return !links_.empty() || !running_.load(std::memory_order_acquire); });
+    } else {
+      watch_cv_.wait_for(lk, std::chrono::milliseconds(50));
     }
+    if (!running_.load(std::memory_order_acquire) && links_.empty()) break;
+    // Links stay valid here: close() needs watch_mu_ before a handler can destroy one.
     const auto now = std::chrono::steady_clock::now();
-    for (const auto& w : snapshot) {
-      if (!w->active.load(std::memory_order_acquire)) continue;
-      if (w->cancelled && !w->cancelled->load(std::memory_order_relaxed)) {
-        if (client_socket_disconnected(w->fd)) {
-          w->cancelled->store(true, std::memory_order_release);
-          continue;
-        }
-      }
-      if (w->ping_anthropic && (now - w->last_ping) >= kPingInterval) {
-        std::unique_lock<std::mutex> slk(w->send_mu, std::try_to_lock);
-        if (slk.owns_lock() && w->active.load(std::memory_order_acquire)) {
-          w->last_ping = now;
-          if (!send_str(w->fd, kAnthropicPing)) {
-            if (w->cancelled) w->cancelled->store(true, std::memory_order_release);
-          }
-        }
-      }
+    for (ClientLink* link : links_) {
+      if (link->cancelled_.load(std::memory_order_relaxed)) continue;
+      if (client_socket_disconnected(link->fd_)) link->cancelled_.store(true, std::memory_order_release);
+      else if (keepalive_ms_ > 0) link->send_keepalive(now);
     }
-    snapshot.clear();
   }
 }
 
@@ -2006,23 +2017,9 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
   std::atomic<bool> cancelled{false};
   attach_cancel_flag(req.gen, &cancelled);
 
-  struct WatchGuard {
-    Dsv41HttpServer* srv;
-    std::shared_ptr<PrefillWatchState> state;
-    std::atomic<bool> armed{true};
-    WatchGuard(Dsv41HttpServer* s, int cfd, std::atomic<bool>* c)
-        : srv(s), state(s->add_prefill_watch(cfd, c, false)) {}
-    void disarm() {
-      if (armed.exchange(false, std::memory_order_relaxed)) {
-        srv->remove_prefill_watch(state);
-        state.reset();
-      }
-    }
-    ~WatchGuard() { disarm(); }
-  };
 
   if (!req.gen.stream) {
-    WatchGuard watch(this, fd, &cancelled);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
     std::string raw_out;
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2034,30 +2031,28 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
         return !cancelled.load(std::memory_order_relaxed);
       });
     } catch (const std::exception& e) {
-      watch.disarm();
       std::fprintf(stderr, "[dsv41-http] gen_fn exception on chat: %s\n", e.what());
-      send_json_error(fd, 500, "Internal Server Error", e.what(), "internal_server_error");
+      link.respond(500, "Internal Server Error", json_error_body(e.what(), "internal_server_error"), false, sse_started);
       return;
     } catch (...) {
-      watch.disarm();
       std::fprintf(stderr, "[dsv41-http] unknown gen_fn exception on chat\n");
-      send_json_error(fd, 500, "Internal Server Error", "generation failed", "internal_server_error");
+      link.respond(500, "Internal Server Error", json_error_body("generation failed", "internal_server_error"), false, sse_started);
       return;
     }
-    watch.disarm();
     if (cancelled.load(std::memory_order_relaxed)) return;
     if (!req.gen.stop_strings.empty() && stats.finish_reason == "stop") {
       (void)strip_matched_stop_string(raw_out, req.gen.stop_strings, last_tok_len);
     }
-    send_http_response(fd, 200, "OK", "application/json",
-                       format_openai_chat_response(id, created, req.model,
+    link.respond(200, "OK",
+                 format_openai_chat_response(id, created, req.model,
                                                    parse_assistant_output(raw_out, req.started_in_think), stats),
-                       keep_alive);
+                       keep_alive, sse_started);
     return;
   }
   std::string sse_prefix;
   sse_prefix.reserve(128 + id.size() + req.model.size());
   append_openai_sse_prefix(sse_prefix, id, created, req.model);
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + sse_prefix.size() + 256);
   auto append_delta_kv = [&](const char* key_json, size_t key_len, std::string_view val) {
@@ -2072,15 +2067,14 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
   sse_buf.append(kSseHeaders);
   sse_buf.append(sse_prefix);
   append_lit(sse_buf, "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
-  if (!send_str(fd, sse_buf)) return;
+  if (!link.send(sse_buf)) return;
 
   Utf8StreamDecoder utf8;
   StopStringHoldback stop_hb(req.gen.stop_strings);
   StreamingOutputParser parser(req.started_in_think);
-  int tc_idx = 0;
   auto emit_chunk = [&](StreamingOutputParser::Chunk ch) -> bool {
     trim_trailing_newlines_before_tool_calls(ch);
-    if (ch.reasoning_delta.empty() && ch.content_delta.empty() && ch.tool_calls.empty()) {
+    if (ch.empty()) {
       return true;
     }
     sse_buf.clear();
@@ -2093,37 +2087,37 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
       append_delta_kv(kKey, sizeof(kKey) - 1, ch.content_delta);
     }
     for (const auto& tc : ch.tool_calls) {
+      if (!tc.begin && tc.args.empty()) continue;
       sse_buf.append(sse_prefix);
       append_lit(sse_buf, "{\"tool_calls\":[{\"index\":");
-      append_i64_into(sse_buf, tc_idx++);
-      append_lit(sse_buf, ",\"id\":");
-      append_json_quoted_into(sse_buf, tc.id);
-      append_lit(sse_buf, ",\"type\":\"function\",\"function\":{\"name\":");
-      append_json_quoted_into(sse_buf, tc.name);
-      append_lit(sse_buf, ",\"arguments\":");
-      append_json_quoted_into(sse_buf, tc.arguments_json);
+      append_i64_into(sse_buf, tc.index);
+      if (tc.begin) {
+        append_lit(sse_buf, ",\"id\":");
+        append_json_quoted_into(sse_buf, tc.id);
+        append_lit(sse_buf, ",\"type\":\"function\",\"function\":{\"name\":");
+        append_json_quoted_into(sse_buf, tc.name);
+        append_lit(sse_buf, ",\"arguments\":");
+      } else {
+        append_lit(sse_buf, ",\"function\":{\"arguments\":");
+      }
+      append_json_quoted_into(sse_buf, tc.args);
       append_lit(sse_buf, "}}]},\"finish_reason\":null}]}\n\n");
     }
-    return send_str(fd, sse_buf);
+    return link.send(sse_buf);
   };
-  WatchGuard watch(this, fd, &cancelled);
   std::string emit_text;
   GenerationStats stats;
   try {
     stats = gen_fn_(req.gen, [&](int32_t tok_id) {
-      watch.disarm();
       return push_token_to_parser(parser, utf8, stop_hb, emit_text, tok_, tok_id, emit_chunk);
     });
   } catch (const std::exception& e) {
-    watch.disarm();
     std::fprintf(stderr, "[dsv41-http] gen_fn exception on chat SSE: %s\n", e.what());
     return;
   } catch (...) {
-    watch.disarm();
     std::fprintf(stderr, "[dsv41-http] unknown gen_fn exception on chat SSE\n");
     return;
   }
-  watch.disarm();
   if (cancelled.load(std::memory_order_relaxed)) return;
   if (!stop_hb.hit()) {
     if (std::string tail = utf8.flush(); !tail.empty()) {
@@ -2138,7 +2132,7 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
   }
   (void)emit_chunk(parser.finish());
   const bool is_len = !stop_hb.hit() && (stats.finish_reason == "length");
-  const char* fin = parser.saw_tool_calls() ? "tool_calls" : (is_len ? "length" : "stop");
+  const char* fin = parser.finished_tool_calls() ? "tool_calls" : (is_len ? "length" : "stop");
   sse_buf.clear();
   sse_buf.append(sse_prefix);
   append_lit(sse_buf, "{},\"finish_reason\":");
@@ -2157,7 +2151,7 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
     append_lit(sse_buf, "}\n\n");
   }
   append_lit(sse_buf, "data: [DONE]\n\n");
-  (void)send_str(fd, sse_buf);
+  (void)link.send(sse_buf);
 }
 
 void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body, bool keep_alive, bool& sse_started) {
@@ -2173,23 +2167,9 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
   std::atomic<bool> cancelled{false};
   attach_cancel_flag(req.gen, &cancelled);
 
-  struct WatchGuard {
-    Dsv41HttpServer* srv;
-    std::shared_ptr<PrefillWatchState> state;
-    std::atomic<bool> armed{true};
-    WatchGuard(Dsv41HttpServer* s, int cfd, std::atomic<bool>* c)
-        : srv(s), state(s->add_prefill_watch(cfd, c, false)) {}
-    void disarm() {
-      if (armed.exchange(false, std::memory_order_relaxed)) {
-        srv->remove_prefill_watch(state);
-        state.reset();
-      }
-    }
-    ~WatchGuard() { disarm(); }
-  };
 
   if (!req.gen.stream) {
-    WatchGuard watch(this, fd, &cancelled);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
     std::string raw_out = req.echo ? req.prompt_text : std::string{};
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2201,32 +2181,30 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
         return !cancelled.load(std::memory_order_relaxed);
       });
     } catch (const std::exception& e) {
-      watch.disarm();
       std::fprintf(stderr, "[dsv41-http] gen_fn exception on completions: %s\n", e.what());
-      send_json_error(fd, 500, "Internal Server Error", e.what(), "internal_server_error");
+      link.respond(500, "Internal Server Error", json_error_body(e.what(), "internal_server_error"), false, sse_started);
       return;
     } catch (...) {
-      watch.disarm();
       std::fprintf(stderr, "[dsv41-http] unknown gen_fn exception on completions\n");
-      send_json_error(fd, 500, "Internal Server Error", "generation failed", "internal_server_error");
+      link.respond(500, "Internal Server Error", json_error_body("generation failed", "internal_server_error"), false, sse_started);
       return;
     }
-    watch.disarm();
     if (cancelled.load(std::memory_order_relaxed)) return;
     if (!req.gen.stop_strings.empty() && stats.finish_reason == "stop") {
       (void)strip_matched_stop_string(raw_out, req.gen.stop_strings, last_tok_len);
     }
-    send_http_response(fd, 200, "OK", "application/json",
-                       format_openai_completion_response(id, created, req.model, raw_out, stats),
-                       keep_alive);
+    link.respond(200, "OK",
+                 format_openai_completion_response(id, created, req.model, raw_out, stats),
+                       keep_alive, sse_started);
     return;
   }
 
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + 256);
   sse_started = true;
   sse_buf.append(kSseHeaders);
-  if (!send_str(fd, sse_buf)) return;
+  if (!link.send(sse_buf)) return;
 
   auto emit_text_chunk = [&](std::string_view text, const char* fin) -> bool {
     sse_buf.clear();
@@ -2242,7 +2220,7 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
     if (fin) append_json_quoted_into(sse_buf, fin);
     else append_lit(sse_buf, "null");
     append_lit(sse_buf, "}]}\n\n");
-    return send_str(fd, sse_buf);
+    return link.send(sse_buf);
   };
   if (req.echo && !req.prompt_text.empty()) {
     if (!emit_text_chunk(req.prompt_text, nullptr)) return;
@@ -2251,11 +2229,9 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
   Utf8StreamDecoder utf8;
   StopStringHoldback stop_hb(req.gen.stop_strings);
   std::string emit_text;
-  WatchGuard watch(this, fd, &cancelled);
   GenerationStats stats;
   try {
     stats = gen_fn_(req.gen, [&](int32_t tok_id) {
-      watch.disarm();
       std::string valid = utf8.push(tok_.decode_token_bytes(tok_id, false));
       if (valid.empty()) return true;
       bool keep_going = stop_hb.push(valid, emit_text);
@@ -2263,15 +2239,12 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
       return keep_going;
     });
   } catch (const std::exception& e) {
-    watch.disarm();
     std::fprintf(stderr, "[dsv41-http] gen_fn exception on completions SSE: %s\n", e.what());
     return;
   } catch (...) {
-    watch.disarm();
     std::fprintf(stderr, "[dsv41-http] unknown gen_fn exception on completions SSE\n");
     return;
   }
-  watch.disarm();
   if (cancelled.load(std::memory_order_relaxed)) return;
   if (!stop_hb.hit()) {
     if (std::string tail = utf8.flush(); !tail.empty()) {
@@ -2299,7 +2272,7 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
     append_lit(sse_buf, "}\n\n");
   }
   append_lit(sse_buf, "data: [DONE]\n\n");
-  (void)send_str(fd, sse_buf);
+  (void)link.send(sse_buf);
 }
 
 void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, bool keep_alive, bool& sse_started) {
@@ -2394,20 +2367,6 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
   std::atomic<bool> cancelled{false};
   attach_cancel_flag(req.gen, &cancelled);
 
-  struct WatchGuard {
-    Dsv41HttpServer* srv;
-    std::shared_ptr<PrefillWatchState> state;
-    std::atomic<bool> armed{true};
-    WatchGuard(Dsv41HttpServer* s, int cfd, std::atomic<bool>* c)
-        : srv(s), state(s->add_prefill_watch(cfd, c, false)) {}
-    void disarm() {
-      if (armed.exchange(false, std::memory_order_relaxed)) {
-        srv->remove_prefill_watch(state);
-        state.reset();
-      }
-    }
-    ~WatchGuard() { disarm(); }
-  };
 
   auto build_usage = [](const GenerationStats& st) {
     Json usage = Json::make_object();
@@ -2424,7 +2383,7 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
   };
 
   if (!want_stream) {
-    WatchGuard watch(this, fd, &cancelled);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
     std::string raw_out;
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2436,15 +2395,12 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
         return !cancelled.load(std::memory_order_relaxed);
       });
     } catch (const std::exception& e) {
-      watch.disarm();
-      send_json_error(fd, 500, "Internal Server Error", e.what(), "internal_server_error");
+      link.respond(500, "Internal Server Error", json_error_body(e.what(), "internal_server_error"), false, sse_started);
       return;
     } catch (...) {
-      watch.disarm();
-      send_json_error(fd, 500, "Internal Server Error", "generation failed", "internal_server_error");
+      link.respond(500, "Internal Server Error", json_error_body("generation failed", "internal_server_error"), false, sse_started);
       return;
     }
-    watch.disarm();
     if (cancelled.load(std::memory_order_relaxed)) return;
     if (!req.gen.stop_strings.empty() && stats.finish_reason == "stop") {
       (void)strip_matched_stop_string(raw_out, req.gen.stop_strings, last_tok_len);
@@ -2480,10 +2436,11 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
     resp.set("model", Json::make_string(req.model));
     resp.set("output", std::move(output));
     resp.set("usage", build_usage(stats));
-    send_http_response(fd, 200, "OK", "application/json", json_dump(resp), keep_alive);
+    link.respond(200, "OK", json_dump(resp), keep_alive, sse_started);
     return;
   }
 
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + 256);
   sse_started = true;
@@ -2495,15 +2452,68 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
   append_lit(sse_buf, ",\"status\":\"in_progress\",\"model\":");
   append_json_quoted_into(sse_buf, req.model);
   append_lit(sse_buf, "}}\n\n");
-  if (!send_str(fd, sse_buf)) return;
+  if (!link.send(sse_buf)) return;
 
   Utf8StreamDecoder utf8;
   StopStringHoldback stop_hb(req.gen.stop_strings);
   StreamingOutputParser parser(req.started_in_think);
   std::string emit_text;
+  // Items finished so far, in the order they were streamed. response.completed repeats them.
+  Json output = Json::make_array();
+  bool msg_open = false;
+  std::string msg_text;
+  ParsedToolCall call;
+  auto str = [](std::string_view v) { return Json::make_string(std::string(v)); };
+  auto item_id = [&](const char* kind) { return kind + id + "_" + std::to_string(output.arr.size()); };
+  auto event = [&](const char* type, std::initializer_list<std::pair<const char*, Json>> fields) {
+    Json e = Json::make_object();
+    e.set("type", Json::make_string(type));
+    e.set("output_index", Json::make_int(static_cast<int64_t>(output.arr.size())));
+    for (const auto& f : fields) e.set(f.first, f.second);
+    sse_buf += format_anthropic_sse_event(type, e);
+  };
+  auto text_part = [&](const std::string& text) {
+    Json part = Json::make_object();
+    part.set("type", str("output_text"));
+    part.set("text", str(text));
+    part.set("annotations", Json::make_array());
+    return part;
+  };
+  auto message_item = [&](const char* status) {
+    Json m = Json::make_object();
+    m.set("type", str("message"));
+    m.set("id", str(item_id("msg_")));
+    m.set("role", str("assistant"));
+    m.set("status", str(status));
+    Json parts = Json::make_array();
+    if (!msg_text.empty()) parts.push(text_part(msg_text));
+    m.set("content", std::move(parts));
+    return m;
+  };
+  auto call_item = [&](const char* status) {
+    Json c = Json::make_object();
+    c.set("type", str("function_call"));
+    c.set("id", str(item_id("fc_")));
+    c.set("call_id", str(call.id));
+    c.set("name", str(call.name));
+    c.set("arguments", str(call.arguments_json));
+    c.set("status", str(status));
+    return c;
+  };
+  auto close_message = [&]() {
+    if (!msg_open) return;
+    const Json mid = str(item_id("msg_"));
+    event("response.output_text.done", {{"item_id", mid}, {"content_index", Json::make_int(0)}, {"text", str(msg_text)}});
+    event("response.content_part.done", {{"item_id", mid}, {"content_index", Json::make_int(0)}, {"part", text_part(msg_text)}});
+    Json item = message_item("completed");
+    event("response.output_item.done", {{"item", item}});
+    output.push(std::move(item));
+    msg_text.clear();
+    msg_open = false;
+  };
   auto emit_chunk = [&](StreamingOutputParser::Chunk ch) -> bool {
     trim_trailing_newlines_before_tool_calls(ch);
-    if (ch.reasoning_delta.empty() && ch.content_delta.empty() && ch.tool_calls.empty()) return true;
+    if (ch.empty()) return true;
     sse_buf.clear();
     if (!ch.reasoning_delta.empty()) {
       append_lit(sse_buf, "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":");
@@ -2511,28 +2521,46 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
       append_lit(sse_buf, "}\n\n");
     }
     if (!ch.content_delta.empty()) {
-      append_lit(sse_buf, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":");
-      append_json_quoted_into(sse_buf, ch.content_delta);
-      append_lit(sse_buf, "}\n\n");
+      const Json mid = str(item_id("msg_"));
+      if (!msg_open) {
+        event("response.output_item.added", {{"item", message_item("in_progress")}});
+        event("response.content_part.added", {{"item_id", mid}, {"content_index", Json::make_int(0)}, {"part", text_part("")}});
+        msg_open = true;
+      }
+      msg_text += ch.content_delta;
+      event("response.output_text.delta", {{"item_id", mid}, {"content_index", Json::make_int(0)}, {"delta", str(ch.content_delta)}});
     }
-    return sse_buf.empty() ? true : send_str(fd, sse_buf);
+    for (auto& tc : ch.tool_calls) {
+      if (tc.begin) {
+        close_message();
+        call = {std::move(tc.id), std::move(tc.name), ""};
+        event("response.output_item.added", {{"item", call_item("in_progress")}});
+      }
+      const Json cid = str(item_id("fc_"));
+      if (!tc.args.empty()) {
+        call.arguments_json += tc.args;
+        event("response.function_call_arguments.delta", {{"item_id", cid}, {"delta", str(tc.args)}});
+      }
+      if (tc.end) {
+        event("response.function_call_arguments.done", {{"item_id", cid}, {"arguments", str(call.arguments_json)}});
+        Json item = call_item(parser.cut_off() ? "incomplete" : "completed");
+        event("response.output_item.done", {{"item", item}});
+        output.push(std::move(item));
+      }
+    }
+    return sse_buf.empty() ? true : link.send(sse_buf);
   };
-  WatchGuard watch(this, fd, &cancelled);
   GenerationStats stats;
   try {
     stats = gen_fn_(req.gen, [&](int32_t tok_id) {
-      watch.disarm();
       return push_token_to_parser(parser, utf8, stop_hb, emit_text, tok_, tok_id, emit_chunk);
     });
   } catch (const std::exception& e) {
-    watch.disarm();
     std::fprintf(stderr, "[dsv41-http] gen_fn exception on responses SSE: %s\n", e.what());
     return;
   } catch (...) {
-    watch.disarm();
     return;
   }
-  watch.disarm();
   if (cancelled.load(std::memory_order_relaxed)) return;
   if (!stop_hb.hit()) {
     if (std::string tail = utf8.flush(); !tail.empty()) {
@@ -2544,6 +2572,8 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
     }
   }
   (void)emit_chunk(parser.finish());
+  sse_buf.clear();
+  close_message();
   Json done = Json::make_object();
   done.set("type", Json::make_string("response.completed"));
   Json r = Json::make_object();
@@ -2551,13 +2581,13 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
   r.set("object", Json::make_string("response"));
   r.set("status", Json::make_string("completed"));
   r.set("model", Json::make_string(req.model));
+  r.set("output", std::move(output));
   r.set("usage", build_usage(stats));
   done.set("response", std::move(r));
-  sse_buf.clear();
   append_lit(sse_buf, "event: response.completed\ndata: ");
   append_json_compact_into(sse_buf, done);
   append_lit(sse_buf, "\n\n");
-  (void)send_str(fd, sse_buf);
+  (void)link.send(sse_buf);
 }
 
 void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body, bool keep_alive, bool& sse_started) {
@@ -2577,23 +2607,9 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
   std::atomic<bool> cancelled{false};
   attach_cancel_flag(req.gen, &cancelled);
 
-  struct WatchGuard {
-    Dsv41HttpServer* srv;
-    std::shared_ptr<PrefillWatchState> state;
-    std::atomic<bool> armed{true};
-    WatchGuard(Dsv41HttpServer* s, int cfd, std::atomic<bool>* c, bool ping)
-        : srv(s), state(s->add_prefill_watch(cfd, c, ping)) {}
-    void disarm() {
-      if (armed.exchange(false, std::memory_order_relaxed)) {
-        srv->remove_prefill_watch(state);
-        state.reset();
-      }
-    }
-    ~WatchGuard() { disarm(); }
-  };
 
   if (!req.gen.stream) {
-    WatchGuard watch(this, fd, &cancelled, /*ping=*/false);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
     std::string raw_out;
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2605,27 +2621,25 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
         return !cancelled.load(std::memory_order_relaxed);
       });
     } catch (const std::exception& e) {
-      watch.disarm();
       std::fprintf(stderr, "[dsv41-http] gen_fn exception on anthropic: %s\n", e.what());
-      send_json_error(fd, 500, "Internal Server Error", e.what(), "api_error", true);
+      link.respond(500, "Internal Server Error", json_error_body(e.what(), "api_error", true), false, sse_started);
       return;
     } catch (...) {
-      watch.disarm();
       std::fprintf(stderr, "[dsv41-http] unknown gen_fn exception on anthropic\n");
-      send_json_error(fd, 500, "Internal Server Error", "generation failed", "api_error", true);
+      link.respond(500, "Internal Server Error", json_error_body("generation failed", "api_error", true), false, sse_started);
       return;
     }
-    watch.disarm();
     if (cancelled.load(std::memory_order_relaxed)) return;
     if (!req.gen.stop_strings.empty() && stats.finish_reason == "stop") {
       (void)strip_matched_stop_string(raw_out, req.gen.stop_strings, last_tok_len);
     }
-    send_http_response(fd, 200, "OK", "application/json",
-                       format_anthropic_messages_response(id, req.model,
+    link.respond(200, "OK",
+                 format_anthropic_messages_response(id, req.model,
                                                           parse_assistant_output(raw_out, req.started_in_think), stats),
-                       keep_alive);
+                       keep_alive, sse_started);
     return;
   }
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::AnthropicSse);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + 360 + id.size() + req.model.size());
   {
@@ -2639,7 +2653,7 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
     append_lit(sse_buf, ",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":");
     append_i64_into(sse_buf, static_cast<int64_t>(req.gen.prompt_ids.size()));
     append_lit(sse_buf, ",\"cache_read_input_tokens\":0,\"output_tokens\":0}}}\n\n");
-    if (!send_str(fd, sse_buf)) return;
+    if (!link.send(sse_buf)) return;
   }
   Utf8StreamDecoder utf8;
   StopStringHoldback stop_hb(req.gen.stop_strings);
@@ -2677,7 +2691,7 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
   };
   auto emit_chunk = [&](StreamingOutputParser::Chunk ch) -> bool {
     trim_trailing_newlines_before_tool_calls(ch);
-    if (ch.reasoning_delta.empty() && ch.content_delta.empty() && ch.tool_calls.empty()) {
+    if (ch.empty()) {
       return true;
     }
     sse_buf.clear();
@@ -2690,39 +2704,37 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
       append_block_delta(",\"delta\":{\"type\":\"text_delta\",\"text\":\"", ch.content_delta);
     }
     for (const auto& tc : ch.tool_calls) {
-      append_close_block();
-      append_lit(sse_buf, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
-      append_i64_into(sse_buf, block_idx);
-      append_lit(sse_buf, ",\"content_block\":{\"type\":\"tool_use\",\"id\":");
-      append_json_quoted_into(sse_buf, tc.id);
-      append_lit(sse_buf, ",\"name\":");
-      append_json_quoted_into(sse_buf, tc.name);
-      append_lit(sse_buf, ",\"input\":{}}}\n\n");
-      append_block_delta(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"", tc.arguments_json);
-      append_lit(sse_buf, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
-      append_i64_into(sse_buf, block_idx++);
-      append_lit(sse_buf, "}\n\n");
+      if (tc.begin) {
+        append_close_block();
+        append_lit(sse_buf, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+        append_i64_into(sse_buf, block_idx);
+        append_lit(sse_buf, ",\"content_block\":{\"type\":\"tool_use\",\"id\":");
+        append_json_quoted_into(sse_buf, tc.id);
+        append_lit(sse_buf, ",\"name\":");
+        append_json_quoted_into(sse_buf, tc.name);
+        append_lit(sse_buf, ",\"input\":{}}}\n\n");
+        open_type = "tool_use";
+      }
+      if (!tc.args.empty()) {
+        append_block_delta(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"", tc.args);
+      }
+      if (tc.end) append_close_block();
     }
-    return send_str(fd, sse_buf);
+    return link.send(sse_buf);
   };
-  WatchGuard watch(this, fd, &cancelled, /*ping=*/true);
   std::string emit_text;
   GenerationStats stats;
   try {
     stats = gen_fn_(req.gen, [&](int32_t tok_id) {
-      watch.disarm();
       return push_token_to_parser(parser, utf8, stop_hb, emit_text, tok_, tok_id, emit_chunk);
     });
   } catch (const std::exception& e) {
-    watch.disarm();
     std::fprintf(stderr, "[dsv41-http] gen_fn exception on anthropic SSE: %s\n", e.what());
     return;
   } catch (...) {
-    watch.disarm();
     std::fprintf(stderr, "[dsv41-http] unknown gen_fn exception on anthropic SSE\n");
     return;
   }
-  watch.disarm();
   if (cancelled.load(std::memory_order_relaxed)) return;
   if (!stop_hb.hit()) {
     if (std::string tail = utf8.flush(); !tail.empty()) {
@@ -2738,7 +2750,7 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
   (void)emit_chunk(parser.finish());
 
   const bool is_len = !stop_hb.hit() && (stats.finish_reason == "length");
-  const char* sr = parser.saw_tool_calls() ? "tool_use" : (is_len ? "max_tokens" : "end_turn");
+  const char* sr = parser.finished_tool_calls() ? "tool_use" : (is_len ? "max_tokens" : "end_turn");
   sse_buf.clear();
   append_close_block();
   append_lit(sse_buf, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":");
@@ -2748,7 +2760,7 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
   append_lit(sse_buf, ",\"cache_read_input_tokens\":");
   append_i64_into(sse_buf, get_cached_tokens(stats));
   append_lit(sse_buf, "}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
-  (void)send_str(fd, sse_buf);
+  (void)link.send(sse_buf);
 }
 
 }  // namespace dsv41

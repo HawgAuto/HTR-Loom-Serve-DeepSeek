@@ -153,13 +153,25 @@ ParsedAssistantOutput parse_assistant_output(std::string_view text, bool started
 // Parse tool call JSON blocks from raw DSML text.
 std::vector<ParsedToolCall> parse_dsml_tool_calls(std::string_view dsml_block);
 
+// One step of a streamed tool call. Joining every `args` with the same index gives the call's arguments as JSON.
+struct ToolCallDelta {
+  int index = 0;
+  bool begin = false;  // id and name are set
+  bool end = false;    // no more args for this call
+  std::string id;
+  std::string name;
+  std::string args;
+};
+
 // Streaming splitter for <think>...</think> and <｜DSML｜ calls>...</｜DSML｜ calls>.
+// String arguments are passed on as they arrive. Other types wait for their closing tag so they can be validated.
 class StreamingOutputParser {
  public:
   struct Chunk {
     std::string reasoning_delta;
     std::string content_delta;
-    std::vector<ParsedToolCall> tool_calls;
+    std::vector<ToolCallDelta> tool_calls;
+    bool empty() const { return reasoning_delta.empty() && content_delta.empty() && tool_calls.empty(); }
   };
 
   explicit StreamingOutputParser(bool started_in_think = false);
@@ -173,17 +185,30 @@ class StreamingOutputParser {
   Chunk finish();
 
   bool in_think() const { return in_think_; }
-  bool saw_tool_calls() const { return saw_tool_calls_; }
+  // True when the output ended with complete tool calls. False if generation stopped inside one.
+  bool cut_off() const { return cut_off_; }
+  bool finished_tool_calls() const { return next_tc_idx_ > 0 && !cut_off_; }
   bool at_start_outside_think() const { return at_start_ && !in_think_ && !in_dsml_; }
 
  private:
   bool in_think_ = false;
   bool in_dsml_ = false;
-  bool saw_tool_calls_ = false;
+  enum class Dsml : uint8_t { Block, Invoke, Param };
+  bool push_dsml(Chunk& out);
+  void add_args(Chunk& out, std::string_view text);
+  void end_call(Chunk& out);
+
   bool at_start_ = true;
-  int next_tc_id_ = 0;
+  bool cut_off_ = false;
+  int next_tc_idx_ = 0;
   std::string pending_;
-  std::string dsml_buf_;
+  std::string dsml_buf_;  // raw block text, returned as content if the block has no calls
+  Dsml dsml_state_ = Dsml::Block;
+  bool block_has_call_ = false;
+  bool first_param_ = true;
+  bool param_is_json_ = false;
+  std::string param_name_;
+  std::string param_buf_;
 };
 
 // DeepSeek-V4.1 Byte-Level BPE tokenizer loaded from tokenizer.json.

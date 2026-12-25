@@ -1081,11 +1081,122 @@ StreamingOutputParser::StreamingOutputParser(bool started_in_think) { reset(star
 void StreamingOutputParser::reset(bool started_in_think) {
   in_think_ = started_in_think;
   in_dsml_ = false;
-  saw_tool_calls_ = false;
   at_start_ = !started_in_think;
-  next_tc_id_ = 0;
+  cut_off_ = false;
+  next_tc_idx_ = 0;
   pending_.clear();
   dsml_buf_.clear();
+  dsml_state_ = Dsml::Block;
+  block_has_call_ = false;
+}
+
+void StreamingOutputParser::add_args(Chunk& out, std::string_view text) {
+  if (text.empty()) return;
+  const int idx = next_tc_idx_ - 1;
+  if (out.tool_calls.empty() || out.tool_calls.back().index != idx) {
+    out.tool_calls.emplace_back();
+    out.tool_calls.back().index = idx;
+  }
+  out.tool_calls.back().args.append(text);
+}
+
+void StreamingOutputParser::end_call(Chunk& out) {
+  add_args(out, first_param_ ? "{}" : "}");
+  out.tool_calls.back().end = true;
+  dsml_state_ = Dsml::Block;
+}
+
+// Handles one tag or piece of text inside a calls block. Returns false when it needs more input.
+bool StreamingOutputParser::push_dsml(Chunk& out) {
+  static constexpr std::string_view kCallsClose = "</｜DSML｜ calls>";
+  static constexpr std::string_view kInvokeOpen = "<｜DSML｜ invoke ";
+  static constexpr std::string_view kInvokeClose = "</｜DSML｜ invoke>";
+  static constexpr std::string_view kParamOpen = "<｜DSML｜ parameter ";
+  static constexpr std::string_view kParamClose = "</｜DSML｜ parameter>";
+  constexpr size_t npos = std::string::npos;
+
+  if (dsml_state_ == Dsml::Param) {
+    const size_t close = pending_.find(kParamClose);
+    const size_t n = (close != npos) ? close : pending_.size() - longest_suffix_prefix(pending_, kParamClose);
+    const std::string_view text = std::string_view(pending_).substr(0, n);
+    if (param_is_json_) param_buf_.append(text);
+    else if (!param_name_.empty()) add_args(out, json_escape_string(text));
+    if (close == npos) {
+      pending_.erase(0, n);
+      return false;
+    }
+    if (!param_name_.empty()) {
+      if (param_is_json_) {
+        Json v;
+        if (!json_parse(param_buf_, v)) v = Json::make_string(param_buf_);
+        add_args(out, (first_param_ ? "{\"" : ",\"") + json_escape_string(param_name_) + "\":" + json_dump(v));
+      } else {
+        add_args(out, "\"");
+      }
+      first_param_ = false;
+    }
+    pending_.erase(0, close + kParamClose.size());
+    dsml_state_ = Dsml::Invoke;
+    return true;
+  }
+
+  const bool in_invoke = (dsml_state_ == Dsml::Invoke);
+  const std::string_view open_tag = in_invoke ? kParamOpen : kInvokeOpen;
+  const size_t open = pending_.find(open_tag);
+  const size_t inv_close = in_invoke ? pending_.find(kInvokeClose) : npos;
+  const size_t calls_close = pending_.find(kCallsClose);
+  const size_t first = std::min({open, inv_close, calls_close});
+  auto drop = [&](size_t n) {
+    if (!block_has_call_) dsml_buf_.append(pending_, 0, n);
+    pending_.erase(0, n);
+  };
+
+  if (first == npos) {
+    const size_t hold = std::max({longest_suffix_prefix(pending_, open_tag),
+                                  longest_suffix_prefix(pending_, kInvokeClose),
+                                  longest_suffix_prefix(pending_, kCallsClose)});
+    drop(pending_.size() - hold);
+    return false;
+  }
+  if (first == inv_close) {
+    end_call(out);
+    drop(inv_close + kInvokeClose.size());
+    return true;
+  }
+  if (first == calls_close) {
+    if (in_invoke) end_call(out);
+    drop(calls_close + kCallsClose.size());
+    if (!block_has_call_) out.content_delta.append(dsml_buf_);
+    dsml_buf_.clear();
+    in_dsml_ = false;
+    return true;
+  }
+
+  const size_t gt = pending_.find('>', open + open_tag.size());
+  if (gt == npos) return false;
+  const std::string tag = pending_.substr(open, gt - open + 1);
+  std::string name = extract_xml_attr(tag, "name");
+  if (in_invoke) {
+    param_name_ = std::move(name);
+    param_is_json_ = (extract_xml_attr(tag, "string") == "false");
+    param_buf_.clear();
+    if (!param_is_json_ && !param_name_.empty()) {
+      add_args(out, (first_param_ ? "{\"" : ",\"") + json_escape_string(param_name_) + "\":\"");
+    }
+    dsml_state_ = Dsml::Param;
+  } else if (!name.empty()) {
+    ToolCallDelta d;
+    d.index = next_tc_idx_++;
+    d.begin = true;
+    d.id = make_unique_call_id();
+    d.name = std::move(name);
+    out.tool_calls.push_back(std::move(d));
+    block_has_call_ = true;
+    first_param_ = true;
+    dsml_state_ = Dsml::Invoke;
+  }
+  drop(gt + 1);
+  return true;
 }
 
 void StreamingOutputParser::enter_think_now() {
@@ -1127,7 +1238,6 @@ StreamingOutputParser::Chunk StreamingOutputParser::push(std::string_view text) 
   static constexpr std::string_view kThinkOpen = "<think>";
   static constexpr std::string_view kThinkClose = "</think>";
   static constexpr std::string_view kCallsOpen = "<｜DSML｜ calls>";
-  static constexpr std::string_view kCallsClose = "</｜DSML｜ calls>";
 
   Chunk out;
   pending_.append(text.data(), text.size());
@@ -1150,30 +1260,8 @@ StreamingOutputParser::Chunk StreamingOutputParser::push(std::string_view text) 
       break;
     }
     if (in_dsml_) {
-      size_t pos = pending_.find(kCallsClose);
-      if (pos != std::string::npos) {
-        dsml_buf_.append(pending_, 0, pos + kCallsClose.size());
-        pending_.erase(0, pos + kCallsClose.size());
-        auto calls = parse_dsml_tool_calls(dsml_buf_);
-        in_dsml_ = false;
-        if (calls.empty()) {
-          out.content_delta.append(dsml_buf_);
-        } else {
-          saw_tool_calls_ = true;
-          for (auto& tc : calls) {
-            tc.id = make_unique_call_id();
-            out.tool_calls.push_back(std::move(tc));
-          }
-        }
-        dsml_buf_.clear();
-        continue;
-      }
-      size_t hold = longest_suffix_prefix(pending_, kCallsClose);
-      if (pending_.size() > hold) {
-        dsml_buf_.append(pending_, 0, pending_.size() - hold);
-        pending_.erase(0, pending_.size() - hold);
-      }
-      break;
+      if (!push_dsml(out)) break;
+      continue;
     }
     if (at_start_) {
       if (pending_.size() < kThinkOpen.size()) {
@@ -1194,9 +1282,11 @@ StreamingOutputParser::Chunk StreamingOutputParser::push(std::string_view text) 
     size_t pos = pending_.find(kCallsOpen);
     if (pos != std::string::npos) {
       out.content_delta.append(pending_, 0, pos);
-      dsml_buf_.clear();
-      pending_.erase(0, pos);
+      dsml_buf_ = kCallsOpen;
+      pending_.erase(0, pos + kCallsOpen.size());
       in_dsml_ = true;
+      dsml_state_ = Dsml::Block;
+      block_has_call_ = false;
       continue;
     }
     size_t hold = longest_suffix_prefix(pending_, kCallsOpen);
@@ -1213,9 +1303,18 @@ StreamingOutputParser::Chunk StreamingOutputParser::finish() {
   Chunk out;
   if (in_think_) out.reasoning_delta.swap(pending_);
   else if (in_dsml_) {
-    dsml_buf_ += pending_;
+    if (!block_has_call_) {
+      out.content_delta = dsml_buf_ + pending_;
+    } else if (dsml_state_ != Dsml::Block) {
+      // Generation stopped inside a call. End it without completing the JSON.
+      cut_off_ = true;
+      ToolCallDelta d;
+      d.index = next_tc_idx_ - 1;
+      d.end = true;
+      out.tool_calls.push_back(std::move(d));
+    }
     pending_.clear();
-    out.content_delta.swap(dsml_buf_);
+    dsml_buf_.clear();
     in_dsml_ = false;
   } else {
     out.content_delta.swap(pending_);

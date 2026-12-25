@@ -16,6 +16,8 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -149,6 +151,65 @@ void test_tokenizer_vs_python(const dsv41::Dsv41Tokenizer& tok, const std::strin
   std::printf("  [INFO] Chat template exact match: %d/%d\n", c_exact, c_total);
 }
 
+struct Joined {
+  std::string text;
+  std::vector<dsv41::ParsedToolCall> calls;
+  int ended = 0;
+  size_t arg_pieces = 0;
+  bool finished = false;
+};
+
+// Streams `raw` in pieces of `step` bytes and joins the result.
+Joined stream_join(const std::string& raw, size_t step) {
+  Joined j;
+  dsv41::StreamingOutputParser sp(false);
+  dsv41::Utf8StreamDecoder u8;
+  auto take = [&](const dsv41::StreamingOutputParser::Chunk& ch) {
+    j.text += ch.content_delta;
+    for (const auto& d : ch.tool_calls) {
+      if (d.begin) j.calls.push_back({d.id, d.name, ""});
+      j.calls.at(static_cast<size_t>(d.index)).arguments_json += d.args;
+      j.arg_pieces += !d.args.empty();
+      j.ended += d.end;
+    }
+  };
+  for (size_t i = 0; i < raw.size(); i += step) take(sp.push(u8.push(std::string_view(raw).substr(i, step))));
+  take(sp.finish());
+  j.finished = sp.finished_tool_calls();
+  return j;
+}
+
+void test_tool_call_streaming() {
+  const std::string P = "<｜DSML｜ parameter name=", PC = "</｜DSML｜ parameter>\n";
+  const std::string I = "<｜DSML｜ invoke name=", IC = "</｜DSML｜ invoke>\n";
+  const std::string C = "<｜DSML｜ calls>\n", CC = "</｜DSML｜ calls>";
+  const std::string file = "int main() {\n\tputs(\"héllo </b> \\\\ 🚀 <｜DSML｜ x\");\n}\n";
+  const std::string calls =
+      C + I + "\"write\">\n" + P + "\"path\" string=\"true\">/tmp/a.c" + PC + P + "\"text\" string=\"true\">" + file + PC +
+      P + "\"empty\" string=\"true\">" + PC + P + "\"edits\" string=\"false\">[{\"a\": 1.5}, null, \"x\"]" + PC +
+      P + "\"bad\" string=\"false\">{oops" + PC + IC + I + "\"list\">\n" + IC +
+      I + "\"n\">" + P + "\"k\" string=\"false\"> 3 " + PC + IC + CC;
+  const auto want = dsv41::parse_assistant_output("Hi" + calls, false);
+  check(want.tool_calls.size() == 3, "tool_stream_reference");
+  bool same = true;
+  for (size_t step = 1; step <= calls.size() + 2; ++step) {
+    const Joined j = stream_join("Hi" + calls, step);
+    bool ok = j.text == "Hi" && j.finished && j.ended == 3 && j.calls.size() == want.tool_calls.size();
+    for (size_t c = 0; ok && c < j.calls.size(); ++c) {
+      ok = j.calls[c].name == want.tool_calls[c].name && j.calls[c].arguments_json == want.tool_calls[c].arguments_json;
+    }
+    if (!ok) { same = false; std::printf("  step %zu differs\n", step); break; }
+  }
+  check(same, "tool_stream_same_as_whole_at_every_split");
+  check(stream_join(calls, 4).arg_pieces > 15, "tool_stream_arrives_in_pieces");
+
+  const Joined cut = stream_join(C + I + "\"write\">" + P + "\"text\" string=\"true\">half a fi", 3);
+  check(cut.calls.size() == 1 && cut.ended == 1 && !cut.finished && cut.text.empty() &&
+            cut.calls[0].arguments_json == "{\"text\":\"half a fi", "tool_stream_cut_off");
+  const std::string junk = C + "nothing here " + CC + " after";
+  check(stream_join(junk, 2).text == junk && !stream_join(junk, 2).finished, "tool_stream_no_calls_is_text");
+}
+
 void test_think_dsml_utf8(const dsv41::Dsv41Tokenizer& tok) {
   std::string raw =
       "Let me check the weather.</think>Sure!\n\n"
@@ -177,7 +238,7 @@ void test_think_dsml_utf8(const dsv41::Dsv41Tokenizer& tok) {
   dsv41::StreamingOutputParser sp(/*started_in_think=*/true);
   dsv41::Utf8StreamDecoder u8;
   std::string sr, sc;
-  std::vector<dsv41::ParsedToolCall> stcs;
+  std::vector<dsv41::ToolCallDelta> stcs;
   std::string raw_utf8 = "思考中…你好</think>答复 🚀\n\n"
                          "<｜DSML｜ calls>\n"
                          "<｜DSML｜ invoke name=\"ping\">\n"
@@ -204,7 +265,11 @@ void test_think_dsml_utf8(const dsv41::Dsv41Tokenizer& tok) {
   stcs.insert(stcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
   check(sr == "思考中…你好", "stream_reasoning_utf8", "got=[" + sr + "]");
   check(sc == "答复 🚀\n\n", "stream_content_utf8", "got=[" + sc + "]");
-  check(stcs.size() == 1 && stcs[0].name == "ping", "stream_dsml_tool_call");
+  std::string sargs;
+  for (const auto& d : stcs) sargs += d.args;
+  check(!stcs.empty() && stcs[0].begin && stcs[0].name == "ping" && stcs.back().end &&
+            sargs == R"({"host":"localhost"})", "stream_dsml_tool_call", sargs);
+  test_tool_call_streaming();
 
   // DSML FSM spec builder sanity
   dsv41::Json tools;
@@ -212,6 +277,68 @@ void test_think_dsml_utf8(const dsv41::Dsv41Tokenizer& tok) {
   auto specs = tok.build_dsml_tool_specs(tools);
   check(specs.size() == 1 && specs[0].params.size() == 2 && specs[0].params[0].required && specs[0].params[0].is_string && !specs[0].params[1].is_string,
         "build_dsml_tool_specs");
+}
+
+size_t count_of(const std::string& s, const std::string& what) {
+  size_t n = 0;
+  for (size_t p = s.find(what); p != std::string::npos; p = s.find(what, p + what.size())) ++n;
+  return n;
+}
+
+// A slow mock engine: 350 ms of prefill, a tool call, and a 350 ms stall in the middle of it.
+void test_keepalive_and_tool_events(const dsv41::Dsv41Tokenizer& tok) {
+  const std::vector<int32_t> a = tok.encode(
+      "ok</think>On it.<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n"
+      "<｜DSML｜ parameter name=\"text\" string=\"true\">one two three", false);
+  const std::vector<int32_t> b = tok.encode(" four five</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", false);
+  dsv41::Dsv41HttpServer srv(tok, "m", [&](const dsv41::GenerationRequest& req, const dsv41::TokenEmitFn& emit) {
+    dsv41::GenerationStats s;
+    s.finish_reason = "stop";
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    if (req.max_tokens == 7) throw std::runtime_error("mock failure");
+    for (int32_t t : a) if (!emit(t)) return s;
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    for (int32_t t : b) if (!emit(t)) return s;
+    return s;
+  });
+  srv.set_keepalive_ms(100);
+  check(srv.start("127.0.0.1", 0), "keepalive_server_start");
+  const std::string msgs = R"("messages":[{"role":"user","content":"hi"}])";
+  auto post = [&](const char* path, const std::string& body) { return http_request(srv.port(), "POST", path, body); };
+
+  const std::string o = post("/v1/chat/completions", "{" + msgs + R"(,"stream":true})");
+  const size_t name_at = o.find("\"name\":\"write\"");
+  check(count_of(o, ": keep-alive\n\n") >= 4 && o.find(": keep-alive") < o.find("reasoning_content") &&
+            name_at != std::string::npos && o.find(": keep-alive", name_at) != std::string::npos,
+        "chat_keepalive_in_prefill_and_tool_call", o);
+  check(count_of(o, "\"function\":{\"arguments\":") >= 5 && count_of(o, "\"id\":\"call_") == 1 &&
+            o.find("\"finish_reason\":\"tool_calls\"") != std::string::npos, "chat_tool_call_pieces", o);
+
+  const std::string m = post("/v1/messages", "{\"max_tokens\":64," + msgs + R"(,"stream":true})");
+  check(count_of(m, "event: ping") >= 4 && count_of(m, "input_json_delta") >= 5 &&
+            count_of(m, "event: content_block_start") == 3 && count_of(m, "event: content_block_stop") == 3 &&
+            m.find("\"stop_reason\":\"tool_use\"") != std::string::npos, "anthropic_keepalive_and_tool_pieces", m);
+
+  const std::string r = post("/v1/responses", R"({"input":"hi","stream":true})");
+  check(count_of(r, ": keep-alive\n\n") >= 4 && count_of(r, "event: response.function_call_arguments.delta") >= 5 &&
+            count_of(r, "event: response.output_item.done") == 2 &&
+            r.find(R"("arguments":"{\"text\":\"one two three four five\"}")", r.find("event: response.completed")) != std::string::npos,
+        "responses_keepalive_and_tool_pieces", r);
+
+  for (const char* path : {"/v1/chat/completions", "/v1/messages"}) {
+    const std::string whole = post(path, "{\"max_tokens\":64," + msgs + "}");
+    dsv41::Json j;
+    check(count_of(whole, "HTTP/1.1") == 1 && whole.find("\r\n\r\n\n\n") != std::string::npos &&
+              dsv41::json_parse(http_body(whole), j) && whole.find("one two three four five") != std::string::npos,
+          path[4] == 'c' ? "json_reply_keepalive_openai" : "json_reply_keepalive_anthropic", whole);
+  }
+  const std::string failed = post("/v1/chat/completions", "{\"max_tokens\":7," + msgs + "}");
+  check(count_of(failed, "HTTP/1.1") == 1 && http_body(failed).find("mock failure") != std::string::npos,
+        "json_error_after_keepalive", failed);
+
+  srv.set_keepalive_ms(0);
+  check(count_of(post("/v1/chat/completions", "{" + msgs + R"(,"stream":true})"), "keep-alive") == 0, "keepalive_off");
+  srv.stop();
 }
 
 void test_openai_anthropic_http(const dsv41::Dsv41Tokenizer& tok) {
@@ -333,6 +460,7 @@ void test_openai_anthropic_http(const dsv41::Dsv41Tokenizer& tok) {
   check(prom.find("loom_serve_server_requests_total") != std::string::npos, "http_get_metrics", prom);
 
   srv.stop();
+  test_keepalive_and_tool_events(tok);
 
   // 5. Think budget & SuffixDraftMatcher (Deep-SAM) CPU sanity
   check(dsv41::compute_think_budget_limit(true, 0, 512) == 0, "think_budget_auto_unlimited");

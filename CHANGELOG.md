@@ -2,6 +2,17 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
+## 0.0.5 — 2026-12-24
+
+- **Chats running together no longer mix up their context:** with drafting on and two to four requests generating at once, many layers used the last request's choice of which earlier context to read for every request. Prompts over about 512 tokens could get wrong facts or numbers, at any temperature. Versions 0.0.2 to 0.0.4 have this bug. 0.0.4 listed it as a wording change at temperature 0, which understated it.
+- **Better drafts for long chats running together:** when one of them is past 16,384 tokens, the draft model was fed another request's data. This only cost speed.
+- **Keep-alives:** the server now sends one after 10 seconds of silence, for the whole request: in the queue, during prefill, and while generating. Streams get an SSE comment, or a `ping` event on `/v1/messages`. Replies that are not streamed get blank lines before the JSON. Before, only `/v1/messages` streams had them, and only until the first token. Change the interval with `--keep-alive-sec`.
+  - Once a keep-alive has gone out on a reply that is not streamed, the status is already 200, so a later failure is reported as an `error` object in the body.
+- **Streamed tool calls:** the call's name is sent as soon as it is known, and text arguments follow as they are written. Numbers, lists and objects are sent when complete. Before, the whole call arrived at the end.
+- **`/v1/responses` streaming** now includes tool calls, which were missing, and the output items in `response.completed`.
+- **Cut-off tool calls** now report `length` or `max_tokens` when the token limit stops generation inside a call.
+- **Tests:** added `test_dsv41_verify_batch`, and keep-alive and tool-call streaming tests in `test_dsv41_server`.
+
 ## 0.0.4 — 2026-12-24
 
 - **Repeatable prefill:** the same prompt could give different answers from run to run, on INT8 and FP16. Long prompts pick which earlier compressed entries each token reads, and two kernels in that step were wrong:

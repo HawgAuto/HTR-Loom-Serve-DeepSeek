@@ -4719,11 +4719,21 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
   static const bool no_fused_vb = env_flag_enabled("DSV41_NO_FUSED_VERIFY_BATCH");
   const int n_layers = weights_.loaded_layers();
   if (no_fused_vb || total_T > 48 || total_T > max_t_ || any_cm_active || !weights_.head().valid()) {
-    int roff = 0;
-    for (int b = 0; b < B; ++b) {
+    // Each verify_slot() leaves its draft-model inputs in rows [0, len). When seeding is deferred, move them to
+    // the sequence's own rows. Going backwards keeps the next call from overwriting rows already moved.
+    constexpr size_t kMhRow = static_cast<size_t>(3 * Config::HIDDEN_SIZE) * sizeof(uint16_t);
+    const bool keep_mh = defer_dspark_seed && dspark_ready() &&
+                         static_cast<size_t>(total_T) * kMhRow <= dspark_->main_hiddens_buf_mut().size();
+    for (int b = B - 1; b >= 0; --b) {
+      const int roff = row_off[static_cast<size_t>(b)];
       float* dst = out_logits ? (out_logits + static_cast<size_t>(roff) * V) : nullptr;
       verify_slot(slots[b], toks[b], lens[b], dst, defer_dspark_seed);
-      roff += lens[b];
+      if (keep_mh && roff > 0) {
+        ctx_->sync();
+        auto* mh = static_cast<uint8_t*>(dspark_->main_hiddens_buf_mut().host_ptr());
+        std::memmove(mh + static_cast<size_t>(roff) * kMhRow, mh, static_cast<size_t>(lens[b]) * kMhRow);
+        get_aux(this).verify_batch_row_off[static_cast<size_t>(slots[b])] = roff;
+      }
     }
     return;
   }
@@ -5052,7 +5062,8 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
           } else {
             n_comp_sel = Config::INDEX_TOPK;
             comp_idx_ptr = &b_comp_idxs_;
-            cidx_off = 0;
+            // Later layers reuse these picks, so each sequence needs its own rows.
+            cidx_off = static_cast<size_t>(off) * Config::INDEX_TOPK * sizeof(int32_t);
             if (lw.has_indexer) {
               const int kIdxStrip = std::max(1, idx_strip_);
               for (int t0 = 0; t0 < Tb; t0 += kIdxStrip) {
@@ -5075,7 +5086,7 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
                                     idx_k_slot_off, /*unpack_k=*/(t0 == 0));
                 ops_.indexer_topk_causal(*ctx_, b_comp_idxs_, b_idx_scores_,
                                          ts, comp_len, n_comp_sel, sp_t, cr,
-                                         static_cast<size_t>(t0) * static_cast<size_t>(n_comp_sel) * sizeof(int32_t));
+                                         cidx_off + static_cast<size_t>(t0) * static_cast<size_t>(n_comp_sel) * sizeof(int32_t));
               }
             }
           }

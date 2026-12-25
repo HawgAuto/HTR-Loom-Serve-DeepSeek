@@ -55,9 +55,9 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ### 2. Get the server
 
 ```bash
-curl -LO https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases/download/v0.0.4/HTR-Loom-Serve-DeepSeek-v0.0.4-linux-x86_64-gfx1151.tar.gz
-tar xf HTR-Loom-Serve-DeepSeek-v0.0.4-linux-x86_64-gfx1151.tar.gz
-cd HTR-Loom-Serve-DeepSeek-v0.0.4-linux-x86_64-gfx1151
+curl -LO https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases/download/v0.0.5/HTR-Loom-Serve-DeepSeek-v0.0.5-linux-x86_64-gfx1151.tar.gz
+tar xf HTR-Loom-Serve-DeepSeek-v0.0.5-linux-x86_64-gfx1151.tar.gz
+cd HTR-Loom-Serve-DeepSeek-v0.0.5-linux-x86_64-gfx1151
 ```
 
 The package contains the server, its one library, the GPU kernels and the Engram metadata. To compile it yourself, see [Build from source](#build-from-source).
@@ -126,6 +126,10 @@ python3 -m venv .venv && .venv/bin/pip install "tokenizers<1" numpy
 | `POST /v1/messages` | Anthropic Messages |
 | `GET /v1/models` | Model list |
 | `GET /health`, `GET /metrics` | Status and Prometheus metrics |
+
+### Streaming
+
+Streamed tool calls arrive as they are written. The server sends a keep-alive after 10 seconds of silence, so clients do not time out on long prompts; change that with `--keep-alive-sec`.
 
 ### Images
 

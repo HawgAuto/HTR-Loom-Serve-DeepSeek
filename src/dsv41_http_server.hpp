@@ -166,6 +166,8 @@ class Dsv41HttpServer {
 
   void set_context_limit(int64_t tokens) { context_limit_ = tokens; }
   void set_think_budget(int budget) { default_think_budget_ = budget; }
+  // Longest silence during a request before the server sends a keep-alive. 0 turns them off.
+  void set_keepalive_ms(int ms) { keepalive_ms_ = ms; }
   void set_max_connections(size_t max_conns) { max_conns_ = (max_conns > 0) ? max_conns : 1; }
 
   bool start(const std::string& host, int port);
@@ -174,22 +176,39 @@ class Dsv41HttpServer {
   bool is_running() const { return running_.load(); }
 
  private:
-  struct PrefillWatchState {
-    int fd = -1;
-    std::atomic<bool>* cancelled = nullptr;
-    bool ping_anthropic = false;
-    std::chrono::steady_clock::time_point last_ping{};
-    std::mutex send_mu;
-    std::atomic<bool> active{true};
+  // One request being generated. The watch thread cancels it if the client leaves and sends keep-alives while it
+  // is quiet. Handlers must send through send() or respond() so the two threads never mix their output.
+  class ClientLink {
+   public:
+    enum class Kind : uint8_t { Json, OpenAiSse, AnthropicSse };
+    ClientLink(Dsv41HttpServer& srv, int fd, std::atomic<bool>& cancelled, Kind kind);
+    ~ClientLink() { close(); }
+    ClientLink(const ClientLink&) = delete;
+    ClientLink& operator=(const ClientLink&) = delete;
+
+    bool send(std::string_view data);
+    // Sends a whole JSON reply. If keep-alives already started a 200 response, only the body can still be sent;
+    // `must_close` is then set because the connection close marks its end.
+    void respond(int status, const char* reason, std::string_view json, bool keep_alive, bool& must_close);
+    void close();  // stops watching
+
+   private:
+    friend class Dsv41HttpServer;
+    void send_keepalive(std::chrono::steady_clock::time_point now);
+
+    Dsv41HttpServer& srv_;
+    const int fd_;
+    std::atomic<bool>& cancelled_;
+    const Kind kind_;
+    std::mutex send_mu_;
+    std::chrono::steady_clock::time_point last_send_;
+    bool json_started_ = false;
+    bool open_ = true;
   };
 
   void accept_loop();
   void worker_loop();
   void disconnect_watch_loop();
-  std::shared_ptr<PrefillWatchState> add_prefill_watch(int fd,
-                                                       std::atomic<bool>* cancelled,
-                                                       bool ping_anthropic = false);
-  void remove_prefill_watch(const std::shared_ptr<PrefillWatchState>& state);
   void handle_client(int fd);
   void handle_openai_chat(int fd, const std::string& body, bool keep_alive, bool& sse_started);
   void handle_openai_completions(int fd, const std::string& body, bool keep_alive, bool& sse_started);
@@ -212,6 +231,7 @@ class Dsv41HttpServer {
   int64_t context_limit_ = 0;
   int default_think_budget_ = 0;
   size_t max_conns_ = kMaxActiveConns;
+  int keepalive_ms_ = 10000;
 
   std::atomic<int> listen_fd_{-1};
   int bound_port_ = 0;
@@ -228,7 +248,7 @@ class Dsv41HttpServer {
 
   std::mutex watch_mu_;
   std::condition_variable watch_cv_;
-  std::vector<std::shared_ptr<PrefillWatchState>> prefill_watches_;
+  std::vector<ClientLink*> links_;  // guarded by watch_mu_
   std::thread watch_thread_;
 
   std::atomic<uint64_t> req_seq_{1};

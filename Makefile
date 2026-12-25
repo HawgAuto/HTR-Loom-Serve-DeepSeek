@@ -159,6 +159,7 @@ tests: \
 	$(BUILD)/test_htr_w11_perf \
 	$(BUILD)/test_dsv41_e2e_phase1 \
 	$(BUILD)/test_dsv41_batch_graph \
+	$(BUILD)/test_dsv41_verify_batch \
 	$(BUILD)/test_dsv41_server \
 	$(BUILD)/test_dsv41_vision \
 	$(BUILD)/bench_prefill_depths \
@@ -189,6 +190,9 @@ $(BUILD)/test_dsv41_e2e_phase1: tests/test_dsv41_e2e_phase1.cpp $(RT_OBJS) | $(B
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_dsv41_batch_graph: tests/test_dsv41_batch_graph.cpp $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_verify_batch: tests/test_dsv41_verify_batch.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_dsv41_server: tests/test_dsv41_server.cpp $(SRV_OBJS) $(RT_OBJS) | $(BUILD)
