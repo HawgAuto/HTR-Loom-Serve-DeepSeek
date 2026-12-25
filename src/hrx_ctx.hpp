@@ -216,6 +216,8 @@ class HrxContext {
   void graph_fork_join() const { if (capture_graph_) capture_graph_->fork_join(); }
   void barrier() const;
   void flush() const;
+  // Submits queued work every n dispatches (0 = only when asked), so the GPU starts while the CPU still queues the rest.
+  void set_flush_every(int n) const { flush_every_ = n; since_flush_ = 0; }
   void sync() const;
 
   // Hardware GPU event timing (milliseconds between record_start and record_stop).
@@ -249,6 +251,8 @@ class HrxContext {
   uint32_t compute_units_ = 0;
   uint64_t total_mem_bytes_ = 0;
   mutable HrxGraph* capture_graph_ = nullptr;
+  mutable int flush_every_ = 0;
+  mutable int since_flush_ = 0;
   struct XrayRec {
     std::string name;
     uint32_t gx, gy, gz;

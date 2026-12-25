@@ -33,7 +33,9 @@ loom_prepare = $(if $(LOOM_SED),@sed $(LOOM_SED) $< > $@.loom,@:)
 LOOM_SRCS := \
 	kernels/htr_w11_rht128.loom \
 	kernels/htr_w11_dense.loom \
+	kernels/htr_w11_dense_f16.loom \
 	kernels/htr_w11_moe.loom \
+	kernels/htr_w11_moe_f16.loom \
 	kernels/dsv41_prefill.loom \
 	kernels/dsv41_fullbox_sh.loom \
 	kernels/dsv41_idx_loom.loom \
@@ -44,12 +46,10 @@ LOOM_SRCS := \
 	kernels/dsv41_dspark_fast.loom \
 	kernels/dsv41_mqa_short_t1k.loom \
 	kernels/dsv41_w6_graph_utils.loom \
-	kernels/f2_w6.loom \
 	kernels/htr_w11_gumbel_argmax.loom \
 	kernels/plan_split_4tier.loom \
 	kernels/router_topk_packed.loom \
-	kernels/t64_soa.loom \
-	kernels/w13_c64_i8epi.loom
+	kernels/t64_soa.loom
 
 LOOM_HSACOS := $(patsubst kernels/%.loom,$(BUILD)/%.hsaco,$(LOOM_SRCS))
 HIP_HSACOS  := $(BUILD)/dsv41_ops.hsaco $(BUILD)/dsv41_attn_opt.hsaco $(BUILD)/dsv41_tree_attn.hsaco \

@@ -165,13 +165,6 @@ inline bool loom_attn_cr2_enabled() {
   return v;
 }
 
-inline bool fused_attn_woa_cr2_enabled() {
-  static const bool v = []() {
-    const char* e = std::getenv("DSV41_FUSED_ATTN_WOA_CR2");
-    return (e && *e && std::atoi(e) != 0);
-  }();
-  return v;
-}
 
 inline void dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& ctx,
                                  const htr::HrxBuffer& out_bf16,
@@ -278,6 +271,14 @@ inline void dispatch_win_kv_scatter_batch(const htr::HrxContext& ctx,
                static_cast<uint32_t>(B), 1u, 1u,
                refs, 3, &c, sizeof(c), 256u, 1u, 1u);
 }
+
+// Prefill queues thousands of dispatches per chunk; submitting them in small groups is about 10% faster than all at once.
+struct PrefillSubmit {
+  const htr::HrxContext& ctx;
+  const bool on;
+  PrefillSubmit(const htr::HrxContext& c, int T) : ctx(c), on(T >= 64) { if (on) ctx.set_flush_every(16); }
+  ~PrefillSubmit() { if (on) ctx.set_flush_every(0); }
+};
 
 inline void dispatch_sparse_attn_batch(const htr::HrxContext& ctx,
                                        const htr::HrxModule& mod,
@@ -778,24 +779,18 @@ void Dsv41Engine::alloc_runtime_buffers() {
   const size_t idx_t = std::min(T, strip_cap);
   idx_strip_ = static_cast<int>(std::max<size_t>(1, idx_t));
   const size_t cb_stride = static_cast<size_t>((max_comp_cap_ + 63) >> 6);
-  const bool lean_sh = htr_.use_iu8_dense() && htr_.has_dense_swiglu_i8() &&
-                       (std::getenv("DSV41_NO_FUSED_SH") == nullptr || std::atoi(std::getenv("DSV41_NO_FUSED_SH")) == 0);
-  const size_t sh_bytes = lean_sh ? std::max<size_t>(128u * INTER * sizeof(float), T * INTER * sizeof(uint16_t))
-                                  : (T * INTER * sizeof(float));
-  const bool lean_moe = htr_.use_iu8_moe_prefill();
-  // INT8 MoE runs a whole prefill chunk in one pass (up to 16384 tokens), so its scratch must hold all of T.
-  // The FP16 path splits into passes of at most 2048 tokens.
+  const bool lean_moe = htr_.moe_one_pass(weights_.layer(0).moe);
+  // MoE on the packed weights runs a whole prefill chunk in one pass (up to 16384 tokens), so its scratch must hold
+  // all of T. The unpacked path splits into passes of at most 2048 tokens.
   const size_t moe_t = std::min(T, static_cast<size_t>(lean_moe ? 16384 : 4096));
   const size_t moe_mid_b = lean_moe ? std::max<size_t>(48u * K * (2 * INTER) * sizeof(float), moe_t * K * (2 * INTER) * sizeof(uint16_t))
                                     : (moe_t * K * (2 * INTER) * sizeof(float));
-  const size_t moe_h_b   = lean_moe ? std::max<size_t>(48u * K * INTER * sizeof(uint16_t), moe_t * K * INTER)
+  const size_t moe_h_b   = lean_moe ? std::max<size_t>(48u * K * INTER * sizeof(uint16_t), moe_t * K * INTER * sizeof(uint16_t))
                                     : (moe_t * K * INTER * sizeof(uint16_t));
   const size_t moe_out_b = lean_moe ? std::max<size_t>(48u * K * D * sizeof(float), moe_t * K * D * sizeof(uint16_t))
                                     : (moe_t * K * D * sizeof(float));
-  // Fix 2x over-allocation on b_htr_sx_: IU8 path uses INT8 (8*4352 B/tok), F16 multi_su only runs for B<=48.
-  const size_t sx_bytes = htr_.use_iu8_dense()
-      ? std::max(T * 8u * 4352u, max_logits_t * 2u * static_cast<size_t>(D) * sizeof(uint16_t))
-      : std::max(T * static_cast<size_t>(D), T * static_cast<size_t>(H) * HD) * sizeof(uint16_t);
+  // Rotated input: one INT8 pass over all 8 attention-output groups, or two FP16 passes of half the tokens.
+  const size_t sx_bytes = std::max(T * 8u * 4352u, max_logits_t * 2u * static_cast<size_t>(D) * sizeof(uint16_t));
   const size_t idx_scores_bytes = idx_t * static_cast<size_t>(max_comp_cap_) * sizeof(float);
   if (idx_strip_ < 512) {
     std::printf("[IDX_STRIP] max_comp_cap=%d idx_strip=%d b_idx_scores=%.1f MiB\n",
@@ -889,8 +884,8 @@ void Dsv41Engine::alloc_runtime_buffers() {
   add_item(b_topk_idx_,    T * K * sizeof(int32_t), 17, 25);
   add_item(b_topk_w_,      T * K * sizeof(float), 17, 25);
   const size_t sh_f32_bytes = T * INTER * sizeof(float);
-  add_item(b_sh_gate_,     std::max(sh_bytes, sh_f32_bytes), 19, 20);
-  add_item(b_sh_up_,       std::max(sh_bytes, sh_f32_bytes), 19, 20);
+  add_item(b_sh_gate_,     sh_f32_bytes, 19, 20);
+  add_item(b_sh_up_,       sh_f32_bytes, 19, 20);
   add_item(b_sh_mid_,      T * INTER * sizeof(uint16_t), 20, 21);
   add_item(b_ffn_acc_,     T * D * sizeof(float), 21, 25);
   add_item(b_moe_xrot_,    T * D * sizeof(uint16_t), 18, 22);
@@ -1410,8 +1405,6 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     ctx_->sync();
     pt0 = std::chrono::steady_clock::now();
   }
-  bool q_rope_done = false;
-  int aux_q_ldy = H * HD;
   if (use_g) {
     aux.verify_graphs[static_cast<size_t>(T)].pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
   } else {
@@ -1496,89 +1489,10 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     emit_hook("mhc_pre", b_x_, D, false);
     if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
 
-    static const bool no_fused_qr_i8 = []() {
-      const char* e = std::getenv("DSV41_NO_FUSED_QR_I8");
-      const char* q = std::getenv("DSV41_NO_FUSED_QKV");
-      return (e && *e && std::atoi(e) != 0) || (q && *q && std::atoi(q) != 0);
-    }();
-    const bool use_fused_q_norm_i8 =
-        !no_fused_qr_i8 && !hook && T >= 128 && T <= 16384 &&
-        (lw.wq_b.k4 == 16 || lw.wq_b.k4 == 20) && QLR <= 1280 &&
-        ops_.has_loom_qkv_fused() && htr_.use_iu8_dense() &&
-        b_htr_sx_.size() >= static_cast<size_t>(1024) * static_cast<size_t>(QLR);
-
-    static const bool no_fused_qkv_rope_top = env_flag_enabled("DSV41_NO_FUSED_QKV");
-    static const bool no_attn_opt_top = env_flag_enabled("DSV41_NO_ATTN_OPT");
-    const bool will_use_ced_clamp =
-        (ced_tail_ > 0 && l >= 20 && start_pos > 0);
-    const bool will_use_attn_opt_qrope =
-        !no_attn_opt_top && !no_fused_qkv_rope_top && !hook && !use_g &&
-        T > kMaxVerifyGraphT && T >= 16 && !skip_l20_comp_write && !will_use_ced_clamp && ops_.has_attn_opt() &&
-        aux.has_batch_rope && aux.b_rope_cos_f32[rope_idx] && aux.b_rope_sin_f32[rope_idx] &&
-        Config::ROPE_DIM == 64 && HD == 512 && (H % 64 == 0);
-    const bool can_rope_in_wqb =
-        !will_use_attn_opt_qrope &&
-        !no_fused_qkv_rope_top && !hook && !use_g &&
-        ops_.has_loom_qkv_fused() &&
-        aux.has_batch_rope && aux.b_rope_cos_f32[rope_idx] && aux.b_rope_sin_f32[rope_idx] &&
-        Config::ROPE_DIM == 64 && HD == 512 && (H % 2 == 0);
-
-    static const bool no_multi_su = env_flag_enabled("DSV41_NO_MULTI_SU");
-    const bool use_msu2_attn = !no_multi_su && !hook && T >= 128 && D == 5120 &&
-                               htr_.use_iu8_dense() && htr_.has_multi_su() &&
-                               (lw.wq_a.k4 == 16 || lw.wq_a.k4 == 20) &&
-                               (lw.wkv.k4 == 16 || lw.wkv.k4 == 20) &&
-                               b_htr_sx_.size() >= 2u * static_cast<size_t>(T) * static_cast<size_t>(D);
-    if (use_msu2_attn) {
-      const size_t x_stride = static_cast<size_t>(T) * static_cast<size_t>(D);
-      htr_.rht128_multi_su_2_i8(*ctx_, b_x_, 0,
-                                lw.wq_a.su, b_htr_sx_, 0,
-                                lw.wkv.su,  b_htr_sx_, x_stride,
-                                T, D);
-      static const bool no_f2_t128 = env_flag_enabled("DSV41_NO_F2_T128");
-      if (!no_f2_t128 && T == 128 && htr_.has_f2_w6() &&
-          lw.wq_a.is_soa && lw.wkv.is_soa && lw.wq_a.k4 == 20 && lw.wkv.k4 == 20) {
-        auto sx_k = b_htr_sx_.alias_slice(x_stride, x_stride);
-        htr_.f2_wqa_wkv_t64_sk(*ctx_, b_qr_, b_kv_, b_htr_sx_, sx_k, lw.wq_a, lw.wkv, T, 0, 1, 4);
-      } else {
-        htr_.dense_linear_prequant_slot(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, T, true, 0);
-        htr_.dense_linear_prequant_slot(*ctx_, b_kv_, 0, b_htr_sx_, x_stride, lw.wkv, T, true, 1);
-      }
-    } else {
-      htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, T, true);
-      htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, T, true);
-    }
-    static const bool no_q_pad = env_flag_enabled("DSV41_NO_Q_PAD");
-    const bool use_q_pad =
-        !no_q_pad && use_fused_q_norm_i8 && will_use_attn_opt_qrope && T >= 512 && lw.wq_b.M == H * HD &&
-        b_q_.size() >= static_cast<size_t>(T) * static_cast<size_t>(H * HD + 128) * 2u &&
-        !env_flag_enabled("DSV41_USE_HIP_ATTN_OPT") &&
-        (ops_.has_loom_mqa_v5_bk16() || ops_.has_loom_mqa_v4_dual());
-    const int q_ldy_active = use_q_pad ? (H * HD + 128) : (H * HD);
-    aux_q_ldy = q_ldy_active;
-    if (use_fused_q_norm_i8) {
-      // Pad q_b ldy 32768 -> 32896 (+256 B) to break 65536 B (2^16) LPDDR5X channel collision + single-pass wq_b
-      const int kWqBTc = (use_q_pad && b_htr_sx_.size() >= static_cast<size_t>(T) * static_cast<size_t>(QLR)) ? T : 1024;
-      for (int t0 = 0; t0 < T; t0 += kWqBTc) {
-        const int tc = std::min(T - t0, kWqBTc);
-        const size_t qr_off = static_cast<size_t>(t0) * static_cast<size_t>(QLR) * 2u;
-        const size_t q_off = static_cast<size_t>(t0) * static_cast<size_t>(q_ldy_active) * 2u;
-        ops_.rmsnorm_rht128_bf16_to_i8(*ctx_, b_qr_, lw.q_norm, lw.wq_b.su, b_htr_sx_,
-                                       htr_.iu8_ascale(), htr_.iu8_abias(),
-                                       tc, QLR, Config::RMS_EPS, qr_off);
-        htr_.dense_linear_prequant(*ctx_, b_q_, q_off, b_htr_sx_, lw.wq_b, tc, true, q_ldy_active);
-        if (can_rope_in_wqb) {
-          ops_.q_rope_inplace_loom(*ctx_, b_q_,
-                                   aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
-                                   tc, H, HD, start_pos + t0, /*inverse=*/false, q_off);
-          q_rope_done = true;
-        }
-      }
-      if (will_use_attn_opt_qrope) q_rope_done = true;
-    } else {
-      ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, T, QLR, Config::RMS_EPS);
-      htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, T, true);
-    }
+    htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, T, true);
+    htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, T, true);
+    ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, T, QLR, Config::RMS_EPS);
+    htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, T, true);
     // wkv moved right after wq_a to keep b_x_ L0/GL1-hot
     if (do_prof) pr.qkv += prof_ms(*ctx_, pt0);
   }
@@ -1605,7 +1519,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       aux.has_batch_rope && aux.b_rope_cos_f32[rope_idx] && aux.b_rope_sin_f32[rope_idx] &&
       Config::ROPE_DIM == 64 && HD == 512 && (H % 64 == 0);
   if (can_fused_rope) {
-    if (!q_rope_done && !use_attn_opt_qrope) {
+    if (!use_attn_opt_qrope) {
       ops_.q_rope_inplace_loom(*ctx_, b_q_,
                                aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
                                T, H, HD, start_pos, /*inverse=*/false);
@@ -1889,49 +1803,13 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     }
   }
 
-  static const bool no_fused_attn_woa = []() {
-    const char* e = std::getenv("DSV41_NO_FUSED_ATTN_WOA");
-    return (e && *e && std::atoi(e) != 0);
-  }();
-  // Empirical Step 1B: for !attn_ced_clamp at T>=512, mqa_wmma + single-pass woa8(tc=4096)
-  // beats sparse_attn_woa8_i8_prefill_loom by -62.5 ms at 4K (-53.9 ms at 16K).
-  // For attn_ced_clamp (ced_tail=256), sparse_attn_woa8_i8_prefill_loom WINS (-4.1 ms).
-  const bool use_fused_attn_woa =
-      !no_fused_attn_woa && !hook && !use_g &&
-      (attn_ced_clamp || (fused_attn_woa_cr2_enabled() && comp_kv_ptr != nullptr && n_comp_sel > 0)) &&
-      T >= 128 && T <= 8192 &&
-      lw.wo_a_packed.valid() && lw.wo_a_packed.k4 == 16 &&
-      aux.has_batch_rope && aux.b_rope_cos_f32[rope_idx] && aux.b_rope_sin_f32[rope_idx] &&
-      ops_.has_loom_sparse_attn_woa8() &&
-      htr_.use_iu8_dense() &&
-      b_attn_o_.size() >= size_t(8) * static_cast<size_t>(T) * 4352u &&
-      !ced_swa_clamp_disabled() &&
-      (aux_q_ldy == H * HD) && (H % 32 == 0) && HD == 512;
-
-  if (use_fused_attn_woa) {
-    ops_.sparse_attn_woa8_i8_prefill_loom(
-        *ctx_, b_attn_o_, 0, lw.wo_a_packed.su,
-        aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
-        htr_.iu8_ascale(), htr_.iu8_abias(),
-        b_q_, 0,
-        *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
-        comp_kv_ptr, comp_idx_ptr, 0, n_comp_sel,
-        lw.attn_sink, T, H, HD, start_pos, attn_scale,
-        static_cast<int>(lw.wo_a_packed.group_su_bytes),
-        attn_win_off, comp_slot_off);
-    if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
-    htr_.woa_8group_packed_prequant(*ctx_, b_oa_, b_attn_o_, lw.wo_a_packed, T);
-    if (do_prof) pr.woa += prof_ms(*ctx_, pt0);
-  }
   static const bool no_fused_inv_rope_woa = env_flag_enabled("DSV41_NO_FUSED_INV_ROPE_WOA");
   const bool fuse_inv_rope_woa =
-      !use_fused_attn_woa && !no_fused_inv_rope_woa && !hook && !use_g &&
-      can_fused_rope && lw.wo_a_packed.valid() && lw.wo_a_packed.k4 == 16 &&
-      htr_.has_woa8_inv_rope() && htr_.use_iu8_dense() && T >= 128 &&
-      (lw.wo_a_packed.N_g & 511) == 0;
+      !no_fused_inv_rope_woa && !hook && !use_g &&
+      can_fused_rope && lw.wo_a_packed.valid() && htr_.can_fuse_inv_rope(lw.wo_a_packed, T);
   static const bool no_ao_pad = env_flag_enabled("DSV41_NO_AO_PAD");
   const bool use_ao_pad =
-      !no_ao_pad && !use_fused_attn_woa && use_attn_opt_qrope && !attn_ced_clamp &&
+      !no_ao_pad && use_attn_opt_qrope && !attn_ced_clamp &&
       fuse_inv_rope_woa && T >= 512 && H * HD == 32768 &&
       !env_flag_enabled("DSV41_USE_HIP_ATTN_OPT") &&
       (ops_.has_loom_mqa_v5_bk16() || ops_.has_loom_mqa_v4_dual()) &&
@@ -1939,58 +1817,54 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   const int attn_o_stride = use_ao_pad ? (H * HD + 128) : (H * HD);
   static const bool no_oa_pad = env_flag_enabled("DSV41_NO_OA_PAD");
   const bool use_oa_pad =
-      !no_oa_pad && !use_fused_attn_woa && fuse_inv_rope_woa && T >= 512 &&
+      !no_oa_pad && fuse_inv_rope_woa && T >= 512 &&
       lw.wo_b.N == Config::O_GROUPS * Config::O_LORA_RANK && lw.wo_b.N == 8192 &&
-      htr_.use_iu8_dense() && (lw.wo_b.k4 == 16 || lw.wo_b.k4 == 20) &&
+      (lw.wo_b.k4 == 16 || lw.wo_b.k4 == 20) &&
       b_oa_.size() >= static_cast<size_t>(T) * static_cast<size_t>(Config::O_GROUPS * Config::O_LORA_RANK + 128) * 2u;
   const int oa_stride = use_oa_pad ? (Config::O_GROUPS * Config::O_LORA_RANK + 128) : (Config::O_GROUPS * Config::O_LORA_RANK);
-  if (!use_fused_attn_woa) {
-    static const bool attn_opt_bk16 = env_flag_enabled("DSV41_ATTN_OPT_BK16");
-    if (use_attn_opt_qrope && !attn_ced_clamp &&
-        (attn_opt_bk16 ? ops_.has_attn_opt_bk16() : ops_.has_attn_opt())) {
-      ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, 0, b_q_, 0,
-                                   *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
-                                   comp_kv_ptr, comp_idx_ptr, 0, n_comp_sel,
-                                   lw.attn_sink,
-                                   &aux.b_rope_cos_f32[rope_idx], &aux.b_rope_sin_f32[rope_idx],
-                                   T, H, HD, /*rope_dim=*/-Config::ROPE_DIM, start_pos, attn_scale,
-                                   attn_o_stride, aux_q_ldy, attn_win_off, comp_slot_off, attn_opt_bk16, comp_len_for_attn);
+  static const bool attn_opt_bk16 = env_flag_enabled("DSV41_ATTN_OPT_BK16");
+  if (use_attn_opt_qrope && !attn_ced_clamp &&
+      (attn_opt_bk16 ? ops_.has_attn_opt_bk16() : ops_.has_attn_opt())) {
+    ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, 0, b_q_, 0,
+                                 *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
+                                 comp_kv_ptr, comp_idx_ptr, 0, n_comp_sel,
+                                 lw.attn_sink,
+                                 &aux.b_rope_cos_f32[rope_idx], &aux.b_rope_sin_f32[rope_idx],
+                                 T, H, HD, /*rope_dim=*/-Config::ROPE_DIM, start_pos, attn_scale,
+                                 attn_o_stride, H * HD, attn_win_off, comp_slot_off, attn_opt_bk16, comp_len_for_attn);
+  } else {
+    dispatch_sparse_attn(ops_, *ctx_, b_attn_o_, b_q_,
+                         *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
+                         comp_kv_ptr, comp_idx_ptr, n_comp_sel,
+                         lw.attn_sink, T, H, HD, start_pos, attn_scale,
+                         attn_win_off, comp_slot_off, 0, attn_ced_clamp);
+  }
+  if (!fuse_inv_rope_woa) {
+    if (can_fused_rope) {
+      ops_.q_rope_inplace_loom(*ctx_, b_attn_o_,
+                               aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
+                               T, H, HD, start_pos, /*inverse=*/true);
     } else {
-      dispatch_sparse_attn(ops_, *ctx_, b_attn_o_, b_q_,
-                           *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
-                           comp_kv_ptr, comp_idx_ptr, n_comp_sel,
-                           lw.attn_sink, T, H, HD, start_pos, attn_scale,
-                           attn_win_off, comp_slot_off, 0, attn_ced_clamp);
-    }
-    if (!fuse_inv_rope_woa) {
-      if (can_fused_rope) {
-        ops_.q_rope_inplace_loom(*ctx_, b_attn_o_,
-                                 aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
-                                 T, H, HD, start_pos, /*inverse=*/true);
-      } else {
-        ops_.rope_inplace(*ctx_, b_attn_o_, 0, b_cos_[rope_idx], T, H, HD, Config::ROPE_DIM,
-                          start_pos, 1, /*inverse=*/true);
-      }
+      ops_.rope_inplace(*ctx_, b_attn_o_, 0, b_cos_[rope_idx], T, H, HD, Config::ROPE_DIM,
+                        start_pos, 1, /*inverse=*/true);
     }
   }
 
   if (use_g) {
     aux.verify_graphs[static_cast<size_t>(T)].post_g[static_cast<size_t>(l)].launch(ctx_->stream());
   } else {
-    if (!use_fused_attn_woa) {
-      if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
-      if (fuse_inv_rope_woa) {
-        htr_.woa_8group_packed_inv_rope(*ctx_, b_oa_, b_attn_o_, lw.wo_a_packed,
-                                        b_htr_sx_, b_logits_,
-                                        aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
-                                        T, start_pos, attn_o_stride, oa_stride);
-      } else {
-        dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, T);
-      }
-      if (do_prof) pr.woa += prof_ms(*ctx_, pt0);
+    if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
+    if (fuse_inv_rope_woa) {
+      htr_.woa_8group_packed_inv_rope(*ctx_, b_oa_, b_attn_o_, lw.wo_a_packed,
+                                      b_htr_sx_, b_logits_,
+                                      aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
+                                      T, start_pos, attn_o_stride, oa_stride);
+    } else {
+      dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, T);
     }
+    if (do_prof) pr.woa += prof_ms(*ctx_, pt0);
     htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, T, true,
-                      use_fused_attn_woa ? 0 : oa_stride);
+                      oa_stride);
     emit_hook("attn_out", b_sub_, D, false);
     if (do_prof) pr.wob += prof_ms(*ctx_, pt0);
 
@@ -2027,7 +1901,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       return (e && *e) ? std::atoi(e) : 512;
     }();
     const bool use_npu_sh = !hook && npu_sh_ && npu_sh_->can_run(l, T) &&
-                            T >= npu_sh_min_t && htr_.use_iu8_moe_prefill() &&
+                            T >= npu_sh_min_t && htr_.moe_one_pass(lw.moe) &&
                             lw.moe.w13.shared_layer_su;
     if (use_npu_sh) {
       npu_sh_->launch_async(l, b_x_, T);
@@ -2082,20 +1956,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                          T, E, K, 0, /*route_scale=*/1.0f);
       }
 
-      static const bool no_fused_sh = env_flag_enabled("DSV41_NO_FUSED_SH");
-      const bool use_fused_sh = !no_fused_sh && !hook && T >= 128 && INTER <= 3072 &&
-                                htr_.use_iu8_dense() && htr_.has_dense_swiglu_i8() &&
-                                (lw.sh_w2.k4 == 16 || lw.sh_w2.k4 == 20) &&
-                                b_htr_sx_.size() >= static_cast<size_t>(T) * static_cast<size_t>(INTER);
-      static const bool no_multi_su_ffn = env_flag_enabled("DSV41_NO_MULTI_SU");
       const int dedup_max_t = htr_.has_moe_dedup() ? (htr_.has_fused_wmma() ? 31 : 48) : 8;
-      const bool use_msu3_ffn = !no_multi_su_ffn && use_fused_sh && T > dedup_max_t && T <= 16384 &&
-                                D == 5120 && htr_.has_multi_su() && htr_.use_iu8_moe_prefill() &&
-                                lw.moe.w13.shared_layer_su &&
-                                (lw.sh_w1.k4 == 16 || lw.sh_w1.k4 == 20) &&
-                                (lw.sh_w3.k4 == 16 || lw.sh_w3.k4 == 20) &&
-                                b_htr_sx_.size() >= 2u * static_cast<size_t>(T) * static_cast<size_t>(D) &&
-                                b_moe_xrot_.size() >= static_cast<size_t>(T) * static_cast<size_t>(D);
       const bool fuse_next_attn_pre =
           use_fused_mhc && !hook && (l + 1 < weights_.loaded_layers()) && (Config::engram_idx(l + 1) < 0);
       static const bool no_mhc_comb6 = []() {
@@ -2112,30 +1973,10 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       // Keep FP32 sh_w2 accumulation for short sequences (T < 128) so serial and mixed-length
       // batched prefills match bit-for-bit; full comb6_bf16 stays active for all T >= 128.
       sh_w2_bf16 = want_mhc_comb6 && !no_sh_w2_bf16 && ops_.has_mhc_post_comb6_bf16() && (T >= 128);
-      if (use_msu3_ffn) {
-        const size_t x_stride = static_cast<size_t>(T) * static_cast<size_t>(D);
-        htr_.rht128_multi_su_3_i8(*ctx_, b_x_, 0,
-                                  lw.sh_w1.su, b_htr_sx_, 0,
-                                  lw.sh_w3.su, b_htr_sx_, x_stride,
-                                  lw.moe.w13.su, b_moe_xrot_, 0,
-                                  T, D);
-        htr_.dense_linear_prequant_slot(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, /*out_bf16=*/true, 0);
-        htr_.dense_linear_prequant_slot(*ctx_, b_sh_up_, 0, b_htr_sx_, x_stride, lw.sh_w3, T, /*out_bf16=*/true, 1);
-        htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
-                                    T, INTER, Config::SWIGLU_LIMIT);
-        htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, T, /*out_bf16=*/sh_w2_bf16);
-      } else if (use_fused_sh) {
-        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, /*out_bf16=*/true);
-        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, /*out_bf16=*/true);
-        htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
-                                    T, INTER, Config::SWIGLU_LIMIT);
-        htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, T, /*out_bf16=*/sh_w2_bf16);
-      } else {
-        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
-        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
-        ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
-        htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, sh_w2_bf16);
-      }
+      htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
+      htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
+      ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
+      htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, sh_w2_bf16);
 
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
       bool moe_skipped_comb = false;
@@ -2148,8 +1989,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
             *ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
             b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
             T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
-            /*overwrite_y=*/false, /*skip_combine=*/want_mhc_comb6,
-            /*x_rot_ab_slot=*/use_msu3_ffn ? 2 : -1);
+            /*overwrite_y=*/false, /*skip_combine=*/want_mhc_comb6);
       }
       if (sh_w2_bf16 && !moe_skipped_comb) {
         throw std::runtime_error("prefill: shared expert wrote BF16 but the MoE step added FP32");
@@ -2202,6 +2042,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
 void Dsv41Engine::forward_layer_range_slot(int slot, int l0, int l1, int T, int start_pos,
                                            bool use_engram_l0, const StageDumpHook& hook,
                                            bool skip_l20_comp_write) {
+  const PrefillSubmit submit(*ctx_, T);
   for (int l = l0; l < l1; ++l) {
     forward_layer_slot(slot, l, T, start_pos, use_engram_l0, hook, skip_l20_comp_write);
   }
@@ -3195,9 +3036,8 @@ void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
 
 // L00..L19 over the concatenated rows of several sequences. Only attention looks at sequence boundaries.
 void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int total_T) {
+  const PrefillSubmit submit(*ctx_, total_T);
   constexpr int D = Config::HIDDEN_SIZE;
-  constexpr int HD = Config::HEAD_DIM;
-  constexpr int H = Config::NUM_HEADS;
   constexpr int QLR = Config::Q_LORA_RANK;
   constexpr int INTER = Config::MOE_INTER_SIZE;
   constexpr int E = Config::N_ROUTED_EXPERTS;
@@ -3263,46 +3103,10 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
     }
     if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
 
-    static const bool no_multi_su_b = env_flag_enabled("DSV41_NO_MULTI_SU");
-    static const bool no_fused_qr_b =
-        env_flag_enabled("DSV41_NO_FUSED_QR_I8") || env_flag_enabled("DSV41_NO_FUSED_QKV");
-    const bool use_msu2_b = !no_multi_su_b && total_T >= 128 && D == 5120 &&
-                            htr_.use_iu8_dense() && htr_.has_multi_su() &&
-                            (lw.wq_a.k4 == 16 || lw.wq_a.k4 == 20) &&
-                            (lw.wkv.k4 == 16 || lw.wkv.k4 == 20) &&
-                            b_htr_sx_.size() >= 2u * static_cast<size_t>(total_T) * static_cast<size_t>(D);
-    if (use_msu2_b) {
-      const size_t x_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D);
-      htr_.rht128_multi_su_2_i8(*ctx_, b_x_, 0,
-                                lw.wq_a.su, b_htr_sx_, 0,
-                                lw.wkv.su,  b_htr_sx_, x_stride,
-                                total_T, D);
-      htr_.dense_linear_prequant_slot(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, total_T, true, 0);
-      htr_.dense_linear_prequant_slot(*ctx_, b_kv_, 0, b_htr_sx_, x_stride, lw.wkv, total_T, true, 1);
-    } else {
-      htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, total_T, true);
-      htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, total_T, true);
-    }
-    const bool use_fused_qr_b =
-        !no_fused_qr_b && total_T >= 128 && total_T <= 16384 &&
-        (lw.wq_b.k4 == 16 || lw.wq_b.k4 == 20) && QLR <= 1280 &&
-        ops_.has_loom_qkv_fused() && htr_.use_iu8_dense() &&
-        b_htr_sx_.size() >= static_cast<size_t>(1024) * static_cast<size_t>(QLR);
-    if (use_fused_qr_b) {
-      const int kWqBTc = (total_T >= 2048) ? 16384 : 1024;
-      for (int t0 = 0; t0 < total_T; t0 += kWqBTc) {
-        const int tc = std::min(total_T - t0, kWqBTc);
-        const size_t qr_off_c = static_cast<size_t>(t0) * static_cast<size_t>(QLR) * 2u;
-        const size_t q_off_c = static_cast<size_t>(t0) * static_cast<size_t>(H * HD) * 2u;
-        ops_.rmsnorm_rht128_bf16_to_i8(*ctx_, b_qr_, lw.q_norm, lw.wq_b.su, b_htr_sx_,
-                                       htr_.iu8_ascale(), htr_.iu8_abias(),
-                                       tc, QLR, Config::RMS_EPS, qr_off_c);
-        htr_.dense_linear_prequant(*ctx_, b_q_, q_off_c, b_htr_sx_, lw.wq_b, tc, true, H * HD);
-      }
-    } else {
-      ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, total_T, QLR, Config::RMS_EPS);
-      htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, total_T, true);
-    }
+    htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, total_T, true);
+    htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, total_T, true);
+    ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, total_T, QLR, Config::RMS_EPS);
+    htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, total_T, true);
     if (do_prof) pr.qkv += prof_ms(*ctx_, pt0);
 
     for (int g = 0; g < G; ++g) {
@@ -3346,7 +3150,7 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
       return (e && *e) ? std::atoi(e) : 256;
     }();
     const bool use_npu_sh_b = npu_sh_ && npu_sh_->can_run(l, total_T) &&
-                              total_T >= npu_sh_min_t_b && htr_.use_iu8_moe_prefill() &&
+                              total_T >= npu_sh_min_t_b && htr_.moe_one_pass(lw.moe) &&
                               lw.moe.w13.shared_layer_su;
     bool moe_skipped_comb_b = false;
     bool sh_w2_bf16_b = false;
@@ -3368,8 +3172,6 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
       ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
                        total_T, E, K, 0, /*route_scale=*/1.0f);
 
-      static const bool no_fused_sh_b = env_flag_enabled("DSV41_NO_FUSED_SH");
-      static const bool no_msu3_b = env_flag_enabled("DSV41_NO_MULTI_SU");
       static const bool no_comb6_b = []() {
         if (env_flag_enabled("DSV41_NO_MHC_COMB6")) return true;
         const char* e = std::getenv("DSV41_USE_MHC_COMB6");
@@ -3378,49 +3180,18 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
       }();
       static const bool no_comb6_bf16_b = env_flag_enabled("DSV41_NO_COMB6_BF16");
       const int dedup_max_t_b = htr_.has_moe_dedup() ? (htr_.has_fused_wmma() ? 31 : 48) : 8;
-      const bool use_fused_sh_b = !no_fused_sh_b && total_T >= 128 && INTER <= 3072 &&
-                                  htr_.use_iu8_dense() && htr_.has_dense_swiglu_i8() &&
-                                  (lw.sh_w2.k4 == 16 || lw.sh_w2.k4 == 20) &&
-                                  b_htr_sx_.size() >= static_cast<size_t>(total_T) * static_cast<size_t>(INTER);
-      const bool use_msu3_b = !no_msu3_b && use_fused_sh_b && total_T > dedup_max_t_b && total_T <= 16384 &&
-                              D == 5120 && htr_.has_multi_su() && htr_.use_iu8_moe_prefill() &&
-                              lw.moe.w13.shared_layer_su &&
-                              (lw.sh_w1.k4 == 16 || lw.sh_w1.k4 == 20) &&
-                              (lw.sh_w3.k4 == 16 || lw.sh_w3.k4 == 20) &&
-                              b_htr_sx_.size() >= 2u * static_cast<size_t>(total_T) * static_cast<size_t>(D) &&
-                              b_moe_xrot_.size() >= static_cast<size_t>(total_T) * static_cast<size_t>(D);
       const bool want_comb6_b =
           !no_comb6_b && fuse_next_attn && ops_.has_mhc_post_comb6() && total_T > dedup_max_t_b &&
           htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, total_T, K) &&
           ops_.can_mhc_post_mixes_pre_chunked(total_T, D, weights_.layer(l + 1).hc_attn_fn);
       sh_w2_bf16_b = want_comb6_b && !no_comb6_bf16_b && ops_.has_mhc_post_comb6_bf16();
 
-      if (use_msu3_b) {
-        const size_t x_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D);
-        htr_.rht128_multi_su_3_i8(*ctx_, b_x_, 0,
-                                  lw.sh_w1.su, b_htr_sx_, 0,
-                                  lw.sh_w3.su, b_htr_sx_, x_stride,
-                                  lw.moe.w13.su, b_moe_xrot_, 0,
-                                  total_T, D);
-        htr_.dense_linear_prequant_slot(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, total_T, /*out_bf16=*/true, 0);
-        htr_.dense_linear_prequant_slot(*ctx_, b_sh_up_, 0, b_htr_sx_, x_stride, lw.sh_w3, total_T, /*out_bf16=*/true, 1);
-        htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
-                                    total_T, INTER, Config::SWIGLU_LIMIT);
-        htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, total_T, /*out_bf16=*/sh_w2_bf16_b);
-      } else if (use_fused_sh_b) {
-        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
-        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, /*out_bf16=*/true);
-        htr_.dense_swiglu_rht128_i8(*ctx_, b_htr_sx_, b_sh_gate_, b_sh_up_, lw.sh_w2.su,
-                                    total_T, INTER, Config::SWIGLU_LIMIT);
-        htr_.dense_linear_prequant(*ctx_, b_ffn_acc_, 0, b_htr_sx_, lw.sh_w2, total_T, /*out_bf16=*/sh_w2_bf16_b);
-      } else {
-        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, false);
-        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, false);
-        ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER,
-                         Config::SWIGLU_LIMIT);
-        htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_,
-                          total_T, sh_w2_bf16_b);
-      }
+      htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, false);
+      htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, false);
+      ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER,
+                       Config::SWIGLU_LIMIT);
+      htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_,
+                        total_T, sh_w2_bf16_b);
 
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
       if (total_T <= dedup_max_t_b) {
@@ -3432,8 +3203,7 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
             *ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
             b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
             total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
-            /*overwrite_y=*/false, /*skip_combine=*/want_comb6_b,
-            /*x_rot_ab_slot=*/use_msu3_b ? 2 : -1);
+            /*overwrite_y=*/false, /*skip_combine=*/want_comb6_b);
       }
       if (sh_w2_bf16_b && !moe_skipped_comb_b) {
         throw std::runtime_error("batched prefill: shared expert wrote BF16 but the MoE step added FP32");

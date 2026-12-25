@@ -25,7 +25,8 @@ GENERATORS = {
     "gen_dspark_fast_loom.py": ["dsv41_dspark_fast"],
     "gen_dsv41_fullbox_sh_loom.py": ["dsv41_fullbox_sh"],
     "gen_dsv41_prefill_loom.py": ["dsv41_prefill"],
-    "gen_f2_w6.py": ["f2_w6"],
+    "gen_moe_f16.py": ["htr_w11_moe_f16"],
+    "gen_dense_f16.py": ["htr_w11_dense_f16"],
     "gen_gumbel_argmax_loom.py": ["htr_w11_gumbel_argmax"],
     "gen_htr_w11_loom.py": ["htr_w11_rht128", "htr_w11_dense", "htr_w11_moe"],
     "gen_router_topk_packed.py": ["router_topk_packed"],
@@ -36,7 +37,7 @@ GENERATORS = {
 # Written or tuned by hand; edit these directly.
 HAND_WRITTEN = {
     "b1_fusions_w6", "b1_ring4_stream", "dsv41_idx_loom",
-    "dsv41_mqa_short_t1k", "dsv41_w6_graph_utils", "w13_c64_i8epi",
+    "dsv41_mqa_short_t1k", "dsv41_w6_graph_utils",
 }
 
 

@@ -50,7 +50,7 @@ void print_usage(const char* prog) {
       "  --port PORT             HTTP bind port (default: 8000)\n"
       "  --max-seqs N            Max concurrent sequences 1..48 (default: 2)\n"
       "  --max-seq-len N         Max context length (default: 1048576)\n"
-      "  --max-prefill-t N       Max prefill chunk size (default: 2048)\n"
+      "  --max-prefill-t N       Max prefill chunk size (default: 11264)\n"
       "  --dspark-k K            DSpark draft length 0..5 (default: 5)\n"
       "  --dspark-conf-thresh F  DSpark confidence prune threshold (default: -1e9 = off)\n"
       "  --dspark-max-batch N    Max batch size using DSpark 0..48 (default: 4; 0=off)\n"
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   dsv41::Dsv41EngineOptions opts;
   opts.max_seqs = 2;
   opts.max_seq_len = 1048576;
-  opts.max_prefill_t = 2048;
+  opts.max_prefill_t = 11264;
   opts.engram_lru_mib = 2048;
   opts.dspark_k = 5;
   std::string host = "0.0.0.0";

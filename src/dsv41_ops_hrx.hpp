@@ -285,7 +285,6 @@ class Dsv41OpsHrx {
   bool has_loom_sparse_attn() const { return has_loom_sparse_attn_; }
   bool has_loom_mqa_v5_bk16() const { return has_loom_mqa_v5_bk16_; }
   bool has_loom_mqa_v6_bk32() const { return has_loom_mqa_v6_bk32_; }
-  bool has_loom_sparse_attn_woa8() const { return has_loom_sparse_attn_woa8_; }
   bool has_loom_qkv_fused() const { return has_loom_qkv_fused_; }
 
   // Loom Wave32 WMMA BF16 sparse attention (H%32==0, D==512, rope_dim==0).
@@ -303,32 +302,7 @@ class Dsv41OpsHrx {
                                 int out_stride = 0, int q_stride = 0,
                                 size_t win_kv_off = 0, size_t comp_kv_off = 0) const;
 
-  void sparse_attn_woa8_i8_prefill_loom(const htr::HrxContext& ctx,
-                                        const htr::HrxBuffer& out_i8, size_t out_off,
-                                        const htr::HrxBuffer& su_base,
-                                        const htr::HrxBuffer& rope_cos_f32,
-                                        const htr::HrxBuffer& rope_sin_f32,
-                                        const htr::HrxBuffer& ascale_f32,
-                                        const htr::HrxBuffer& abias_f32,
-                                        const htr::HrxBuffer& q_bf16, size_t q_off,
-                                        const htr::HrxBuffer& win_kv_bf16, int win_size,
-                                        bool win_is_ring, int win_base_pos,
-                                        const htr::HrxBuffer* comp_kv_nvfp4,
-                                        const htr::HrxBuffer* comp_idxs_i32,
-                                        size_t cidx_off, int n_comp_sel,
-                                        const htr::HrxBuffer& attn_sink_f32,
-                                        int T, int H, int D, int start_pos, float scale,
-                                        int su_g_stride,
-                                        size_t win_kv_off = 0, size_t comp_kv_off = 0) const;
 
-  void rmsnorm_rht128_bf16_to_i8(const htr::HrxContext& ctx,
-                                 const htr::HrxBuffer& x_bf16_inout,
-                                 const htr::HrxBuffer& norm_w_bf16,
-                                 const htr::HrxBuffer& su_u8,
-                                 const htr::HrxBuffer& out_i8,
-                                 const htr::HrxBuffer& ascale_f32,
-                                 const htr::HrxBuffer& abias_f32,
-                                 int T, int N, float eps, size_t x_off = 0) const;
 
   void kv_norm_rope_win_loom(const htr::HrxContext& ctx,
                              const htr::HrxBuffer& kv_bf16_inout,
@@ -500,7 +474,6 @@ class Dsv41OpsHrx {
   bool has_loom_comp_unpack_ = false;
   mutable htr::HrxBuffer comp_kv_bf16_buf_;
   bool has_loom_snapshot_carry_ring_ = false;
-  bool has_loom_sparse_attn_woa8_ = false;
   bool has_loom_qkv_fused_ = false;
   bool has_idx_wmma_ = false;
   htr::HrxModule mod_idx_loom_;

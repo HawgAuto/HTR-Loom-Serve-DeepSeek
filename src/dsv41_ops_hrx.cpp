@@ -126,8 +126,6 @@ inline constexpr const char* kSymLoomMqaV6Bk32 = "dsv41_mqa_v6_bk32_pipe_loom";
 inline constexpr const char* kSymLoomMqaV6Bf16 = "dsv41_mqa_v6_bk32_bf16_loom";
 inline constexpr const char* kSymLoomCompUnpackBf16 = "dsv41_comp_kv_unpack_bf16_loom";
 inline constexpr const char* kSymLoomSnapshotCarryRing = "dsv41_snapshot_carry_ring_loom";
-inline constexpr const char* kSymLoomSparseAttnWoa8 = "dsv41_sparse_attn_woa8_i8_prefill_loom";
-inline constexpr const char* kSymLoomRmsnormRht128I8 = "dsv41_rmsnorm_rht128_bf16_to_i8";
 inline constexpr const char* kSymLoomKvNormRopeWin = "dsv41_kv_norm_rope_win_loom";
 inline constexpr const char* kSymLoomQRopeInplace = "dsv41_q_rope_inplace_loom";
 inline constexpr const char* kSymIndexerScoresWmma         = "k_indexer_scores_wmma";
@@ -196,7 +194,6 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
   has_loom_sparse_attn_ = false;
   has_loom_decode_attn_ = false;
   has_loom_decode_attn_2h_ = false;
-  has_loom_sparse_attn_woa8_ = false;
   has_loom_qkv_fused_ = false;
   if (!env_flag_enabled("DSV41_NO_LOOM_PREFILL")) {
     const auto pf_path = std::filesystem::path(hsaco_path).parent_path() / "dsv41_prefill.hsaco";
@@ -229,9 +226,7 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
       has_loom_mqa_v6_bf16_ = has_export(mod_prefill_, kSymLoomMqaV6Bf16);
       has_loom_comp_unpack_ = has_export(mod_prefill_, kSymLoomCompUnpackBf16);
       has_loom_snapshot_carry_ring_ = has_export(mod_prefill_, kSymLoomSnapshotCarryRing);
-      has_loom_sparse_attn_woa8_ = has_export(mod_prefill_, kSymLoomSparseAttnWoa8);
-      has_loom_qkv_fused_ = has_export(mod_prefill_, kSymLoomRmsnormRht128I8) &&
-                            has_export(mod_prefill_, kSymLoomKvNormRopeWin) &&
+      has_loom_qkv_fused_ = has_export(mod_prefill_, kSymLoomKvNormRopeWin) &&
                             has_export(mod_prefill_, kSymLoomQRopeInplace);
     }
   }
@@ -1221,93 +1216,6 @@ void Dsv41OpsHrx::sparse_attn_prefill_loom(const htr::HrxContext& ctx,
                refs, 6, &c, sizeof(c), 512u, 1u, 1u);
 }
 
-void Dsv41OpsHrx::sparse_attn_woa8_i8_prefill_loom(const htr::HrxContext& ctx,
-                                                   const htr::HrxBuffer& out_i8, size_t out_off,
-                                                   const htr::HrxBuffer& su_base,
-                                                   const htr::HrxBuffer& rope_cos_f32,
-                                                   const htr::HrxBuffer& rope_sin_f32,
-                                                   const htr::HrxBuffer& ascale_f32,
-                                                   const htr::HrxBuffer& abias_f32,
-                                                   const htr::HrxBuffer& q_bf16, size_t q_off,
-                                                   const htr::HrxBuffer& win_kv_bf16, int win_size,
-                                                   bool win_is_ring, int win_base_pos,
-                                                   const htr::HrxBuffer* comp_kv_nvfp4,
-                                                   const htr::HrxBuffer* comp_idxs_i32,
-                                                   size_t cidx_off, int n_comp_sel,
-                                                   const htr::HrxBuffer& attn_sink_f32,
-                                                   int T, int H, int D, int start_pos, float scale,
-                                                   int su_g_stride,
-                                                   size_t win_kv_off, size_t comp_kv_off) const {
-  if (T <= 0 || H <= 0) return;
-  if (!has_loom_sparse_attn_woa8_) {
-    throw std::runtime_error("Dsv41OpsHrx::sparse_attn_woa8_i8_prefill_loom: symbol not loaded");
-  }
-  if ((H & 31) != 0 || D != 512) {
-    throw std::runtime_error("Dsv41OpsHrx::sparse_attn_woa8_i8_prefill_loom: requires H%32==0 and D==512");
-  }
-  const bool has_comp = (comp_kv_nvfp4 && *comp_kv_nvfp4 &&
-                         comp_idxs_i32 && *comp_idxs_i32 && n_comp_sel > 0);
-  const int eff_comp_sel = has_comp ? n_comp_sel : 0;
-  constexpr int32_t kI8Stride = 4352;
-  hrx_buffer_ref_t refs[11] = {
-      out_i8.ref(out_off),
-      su_base.ref(),
-      rope_cos_f32.ref(),
-      rope_sin_f32.ref(),
-      ascale_f32.ref(),
-      abias_f32.ref(),
-      q_bf16.ref(q_off),
-      win_kv_bf16.ref(win_kv_off),
-      has_comp ? comp_kv_nvfp4->ref(comp_kv_off) : dummy_buf_.ref(),
-      has_comp ? comp_idxs_i32->ref(cidx_off) : dummy_buf_.ref(),
-      attn_sink_f32.ref(),
-  };
-  struct __attribute__((packed)) C {
-    int32_t win_size, win_is_ring, win_base_pos, n_comp_sel, H, start_pos;
-    float   scale;
-    int32_t out_stride, q_stride, su_g_stride, out_g_stride, T_tok;
-  } c{win_size,
-      win_is_ring ? 1 : 0,
-      win_base_pos,
-      eff_comp_sel,
-      H,
-      start_pos,
-      scale,
-      kI8Stride,
-      H * D,
-      su_g_stride,
-      T * kI8Stride,
-      T};
-  ctx.dispatch(mod_prefill_, kSymLoomSparseAttnWoa8,
-               static_cast<uint32_t>(H / 32), static_cast<uint32_t>(T), 1u,
-               refs, 11, &c, sizeof(c), 512u, 1u, 1u);
-}
-
-void Dsv41OpsHrx::rmsnorm_rht128_bf16_to_i8(const htr::HrxContext& ctx,
-                                            const htr::HrxBuffer& x_bf16_inout,
-                                            const htr::HrxBuffer& norm_w_bf16,
-                                            const htr::HrxBuffer& su_u8,
-                                            const htr::HrxBuffer& out_i8,
-                                            const htr::HrxBuffer& ascale_f32,
-                                            const htr::HrxBuffer& abias_f32,
-                                            int T, int N, float eps, size_t x_off) const {
-  if (T <= 0) return;
-  if (!has_loom_qkv_fused_) {
-    throw std::runtime_error("Dsv41OpsHrx::rmsnorm_rht128_bf16_to_i8: symbol not loaded");
-  }
-  if (N <= 0 || N > 1280 || (N & 127) != 0) {
-    throw std::runtime_error("Dsv41OpsHrx::rmsnorm_rht128_bf16_to_i8: requires 0 < N <= 1280, N%128==0");
-  }
-  hrx_buffer_ref_t refs[6] = {
-      x_bf16_inout.ref(x_off), norm_w_bf16.ref(), su_u8.ref(),
-      out_i8.ref(), ascale_f32.ref(), abias_f32.ref(),
-  };
-  struct __attribute__((packed)) C { int32_t N; float eps; } c{N, eps};
-  ctx.dispatch(mod_prefill_, kSymLoomRmsnormRht128I8,
-               1u, static_cast<uint32_t>(T), 1u,
-               refs, 6, &c, sizeof(c), 256u, 1u, 1u);
-}
-
 void Dsv41OpsHrx::kv_norm_rope_win_loom(const htr::HrxContext& ctx,
                                         const htr::HrxBuffer& kv_bf16_inout,
                                         const htr::HrxBuffer& kv_norm_bf16,
@@ -1436,7 +1344,7 @@ void Dsv41OpsHrx::sparse_attn_mqa_wmma_v2(const htr::HrxContext& ctx,
   static const bool use_hip_attn = env_flag_enabled("DSV41_USE_HIP_ATTN_OPT");
   static const bool no_mqa_v5 = env_flag_enabled("DSV41_NO_MQA_V5");
   static const bool no_mqa_v6 = env_flag_enabled("DSV41_NO_MQA_V6");
-  static const bool no_comp_bf16 = !env_flag_enabled("DSV41_USE_COMP_BF16");
+  static const bool no_comp_bf16 = env_flag_enabled("DSV41_NO_COMP_BF16");
   const bool use_loom_mqa = (has_loom_mqa_v6_bk32_ || has_loom_mqa_v5_bk16_ || has_loom_mqa_v4_dual_) && !use_hip_attn && !use_bk16 && (D == 512) && ((H % 64) == 0);
   const bool has_comp = (comp_kv_nvfp4 && *comp_kv_nvfp4 &&
                          comp_idxs_i32 && *comp_idxs_i32 && n_comp_sel > 0);
@@ -1458,26 +1366,15 @@ void Dsv41OpsHrx::sparse_attn_mqa_wmma_v2(const htr::HrxContext& ctx,
     throw std::runtime_error(std::string("Dsv41OpsHrx::sparse_attn_mqa_wmma_v2: missing ") + sym);
   }
   if (use_comp_bf16) {
-    // Hoist NVFP4->BF16 unpack across YOCO shared comp_kv_pool_[0..2] (3x instead of 18x).
-    static const void* s_last_comp_buf = nullptr;
-    static size_t      s_last_comp_off = ~size_t(0);
-    static int         s_last_comp_ns  = -1;
-    const void* cur_buf = static_cast<const void*>(comp_kv_nvfp4->handle());
+    // Unpacked on every call: the same buffer and entry count can hold another prompt's history, and the copy is cheap.
     const size_t need = size_t(n_comp_slots) * 1024u;
-    if (!comp_kv_bf16_buf_ || comp_kv_bf16_buf_.size() < need) {
+    if (!comp_kv_bf16_buf_ || comp_kv_bf16_buf_.size() < need)
       comp_kv_bf16_buf_ = const_cast<htr::HrxContext&>(ctx).alloc_buffer(need, false, false);
-      s_last_comp_ns = -1;
-    }
-    if (cur_buf != s_last_comp_buf || comp_kv_off != s_last_comp_off || n_comp_slots != s_last_comp_ns) {
-      hrx_buffer_ref_t urefs[2] = {comp_kv_nvfp4->ref(comp_kv_off), comp_kv_bf16_buf_.ref(0)};
-      int32_t ns_arg = n_comp_slots;
-      ctx.dispatch(mod_prefill_, kSymLoomCompUnpackBf16,
-                   static_cast<uint32_t>((n_comp_slots + 7) / 8), 1u, 1u,
-                   urefs, 2, &ns_arg, sizeof(ns_arg), 256u, 1u, 1u);
-      s_last_comp_buf = cur_buf;
-      s_last_comp_off = comp_kv_off;
-      s_last_comp_ns  = n_comp_slots;
-    }
+    hrx_buffer_ref_t urefs[2] = {comp_kv_nvfp4->ref(comp_kv_off), comp_kv_bf16_buf_.ref(0)};
+    int32_t ns_arg = n_comp_slots;
+    ctx.dispatch(mod_prefill_, kSymLoomCompUnpackBf16,
+                 static_cast<uint32_t>((n_comp_slots + 7) / 8), 1u, 1u,
+                 urefs, 2, &ns_arg, sizeof(ns_arg), 256u, 1u, 1u);
   }
   const int eff_comp_sel = has_comp ? n_comp_sel : 0;
   hrx_buffer_ref_t refs[8] = {
@@ -1586,7 +1483,14 @@ void Dsv41OpsHrx::swiglu_bf16(const htr::HrxContext& ctx,
                               int T, int N, float lim) const {
   if (T <= 0 || N <= 0) return;
   if (!route_w_f32 && T > kMaxOnes) {
-    throw std::runtime_error("Dsv41OpsHrx::swiglu_bf16: T exceeds kMaxOnes without route_w");
+    // ones_f32_ holds kMaxOnes rows; every element is independent, so longer inputs go in pieces.
+    for (int t0 = 0; t0 < T; t0 += kMaxOnes) {
+      const int tc = std::min(kMaxOnes, T - t0);
+      const size_t off = static_cast<size_t>(t0) * static_cast<size_t>(N), n = static_cast<size_t>(tc) * static_cast<size_t>(N);
+      swiglu_bf16(ctx, mid_bf16.alias_slice(off * 2u, n * 2u), gate_f32.alias_slice(off * 4u, n * 4u),
+                  up_f32.alias_slice(off * 4u, n * 4u), nullptr, tc, N, lim);
+    }
+    return;
   }
   hrx_buffer_ref_t refs[4] = {
       mid_bf16.ref(), gate_f32.ref(), up_f32.ref(),

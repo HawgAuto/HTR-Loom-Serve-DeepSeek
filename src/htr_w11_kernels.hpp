@@ -94,8 +94,6 @@ class HtrW11Kernels {
   bool has_fused_wmma() const { return fused_wmma_ready_; }
   bool has_woa8_packed() const { return woa8_ready_; }
   bool has_woa8_inv_rope() const { return has_woa8_inv_rope_; }
-  bool has_dense_swiglu_i8() const { return has_dense_swiglu_i8_; }
-  bool has_multi_su() const { return has_multi_su_; }
   bool has_moe_gemv_sk() const { return moe_sk_ready_; }
   bool has_iu8_wmma() const { return iu8_ready_; }
   bool has_gumbel_argmax() const { return has_gumbel_argmax_; }
@@ -118,10 +116,8 @@ class HtrW11Kernels {
                                const htr::HrxBuffer& out_ids_i32,
                                int B, int V, int stride_elems) const;
   bool use_iu8_dense() const;
-  const htr::HrxBuffer& iu8_ascale() const { return iu8_ascale_; }
-  const htr::HrxBuffer& iu8_abias() const { return iu8_abias_; }
-  const htr::HrxBuffer& iu8_ascale_slot(int s) const { return s == 1 ? ms_as1_ : (s == 2 ? ms_as2_ : iu8_ascale_); }
-  const htr::HrxBuffer& iu8_abias_slot(int s) const { return s == 1 ? ms_ab1_ : (s == 2 ? ms_ab2_ : iu8_abias_); }
+  // True when woa_8group_packed_inv_rope can take T tokens (FP16 or INT8).
+  bool can_fuse_inv_rope(const HtrW11Woa8Packed& wp, int T) const;
 
   // Apply RHT-128 sign-flip + Walsh-Hadamard transform (block size 128, FP32 internal):
   //   out[t, :] = H_128(sign(su) * x[t, :]) / sqrt(128)   (exact placement verified vs wire.py)
@@ -148,37 +144,10 @@ class HtrW11Kernels {
                     const htr::HrxBuffer& scratch_y,
                     int T, bool out_bf16 = true, int x_stride_override = 0) const;
 
-  void dense_swiglu_rht128_i8(const htr::HrxContext& ctx,
-                              const htr::HrxBuffer& out_i8,
-                              const htr::HrxBuffer& gate_bf16,
-                              const htr::HrxBuffer& up_bf16,
-                              const htr::HrxBuffer& su,
-                              int T, int N, float limit) const;
 
-  void dense_linear_prequant(const htr::HrxContext& ctx,
-                             const htr::HrxBuffer& y, size_t y_off,
-                             const htr::HrxBuffer& x_i8,
-                             const HtrW11Linear& w,
-                             int T, bool out_bf16 = true, int ldy = 0) const;
 
-  void dense_linear_prequant_slot(const htr::HrxContext& ctx,
-                                  const htr::HrxBuffer& y, size_t y_off,
-                                  const htr::HrxBuffer& x_i8, size_t x_off,
-                                  const HtrW11Linear& w,
-                                  int T, bool out_bf16, int ab_slot, int ldy = 0) const;
 
-  void rht128_multi_su_2_i8(const htr::HrxContext& ctx,
-                            const htr::HrxBuffer& x_bf16, size_t x_off,
-                            const htr::HrxBuffer& su0, const htr::HrxBuffer& out0, size_t out0_off,
-                            const htr::HrxBuffer& su1, const htr::HrxBuffer& out1, size_t out1_off,
-                            int T, int N) const;
 
-  void rht128_multi_su_3_i8(const htr::HrxContext& ctx,
-                            const htr::HrxBuffer& x_bf16, size_t x_off,
-                            const htr::HrxBuffer& su0, const htr::HrxBuffer& out0, size_t out0_off,
-                            const htr::HrxBuffer& su1, const htr::HrxBuffer& out1, size_t out1_off,
-                            const htr::HrxBuffer& su2, const htr::HrxBuffer& out2, size_t out2_off,
-                            int T, int N) const;
 
   bool has_multi_su_f16() const { return has_multi_su_f16_; }
   void rht128_multi_su_2_f16(const htr::HrxContext& ctx,
@@ -220,11 +189,6 @@ class HtrW11Kernels {
                          const htr::HrxBuffer& scratch_y,
                          int T) const;
 
-  void woa_8group_packed_prequant(const htr::HrxContext& ctx,
-                                  const htr::HrxBuffer& y_bf16,
-                                  const htr::HrxBuffer& xrot_i8,
-                                  const HtrW11Woa8Packed& wp,
-                                  int T) const;
 
   void woa_8group_packed_inv_rope(const htr::HrxContext& ctx,
                                   const htr::HrxBuffer& y_bf16,
@@ -292,17 +256,17 @@ class HtrW11Kernels {
                           float swiglu_limit = 10.0f,
                           float route_scale = 1.5f,
                           bool overwrite_y = false,
-                          bool skip_combine = false,
-                          int x_rot_ab_slot = -1) const;
+                          bool skip_combine = false) const;
 
-  bool use_iu8_moe_prefill() const;
+  // True when MoE prefill runs a whole chunk in one pass on the packed weights: FP16 by default, INT8 with DSV41_IU8_MOE=1.
+  bool moe_one_pass(const HtrW11MoeLayer& layer) const;
+  bool use_packed_f16_moe(const HtrW11MoeLayer& layer) const;
   // True when moe_routed_prefill(skip_combine=true) will leave the combine step to the caller.
   // Only then may the shared-expert output be BF16: every other MoE path adds FP32 into that buffer.
   bool moe_prefill_can_skip_combine(const HtrW11MoeLayer& layer, const htr::HrxBuffer& scratch_x_rot,
                                     const htr::HrxBuffer& scratch_mid, const htr::HrxBuffer& scratch_h,
                                     const htr::HrxBuffer& scratch_out, int T, int top_k) const;
   bool has_b1_fusions() const { return has_b1_fusions_; }
-  bool has_f2_w6() const { return has_f2_w6_; }
   void b1_wqa_wkv_fused(const htr::HrxContext& ctx,
                         const htr::HrxBuffer& q_out, const htr::HrxBuffer& k_out,
                         const htr::HrxBuffer& x_q_f16, const htr::HrxBuffer& x_k_f16,
@@ -312,11 +276,6 @@ class HtrW11Kernels {
                                     const htr::HrxBuffer& x_w1_f16, const htr::HrxBuffer& x_w3_f16,
                                     const HtrW11Linear& sh_w1, const HtrW11Linear& sh_w3,
                                     const htr::HrxBuffer& sh_w2_su, float swiglu_lim) const;
-  void f2_wqa_wkv_t64_sk(const htr::HrxContext& ctx,
-                         const htr::HrxBuffer& q_out, const htr::HrxBuffer& k_out,
-                         const htr::HrxBuffer& x_q_i8, const htr::HrxBuffer& x_k_i8,
-                         const HtrW11Linear& wq_a, const HtrW11Linear& wkv, int T,
-                         int q_ab_slot = 0, int k_ab_slot = 1, int sk = 4) const;
 
  private:
   bool ready_ = false;
@@ -335,15 +294,11 @@ class HtrW11Kernels {
   bool has_soa_k16_pf_ = false;
   bool woa8_ready_ = false;
   bool has_woa8_inv_rope_ = false;
-  bool has_dense_swiglu_i8_ = false;
-  bool has_multi_su_ = false;
   bool has_multi_su_f16_ = false;
   bool moe_sk_ready_ = false;
   bool has_soa_moe_ = false;
   bool has_soa_moe_dedup_ = false;
   bool has_soa_moe_pf_ = false;
-  bool has_moe_bf16_to_i8_w9_ = false;
-  bool has_w1w3_c256_w32_ = false;
   bool iu8_ready_ = false;
   bool force_f16_dense_ = false;
   bool force_f16_woa8_ = false;
@@ -355,13 +310,9 @@ class HtrW11Kernels {
   bool has_t64_soa_k20_sk_ = false;
   bool has_plan_split_4tier_ = false;
   bool has_moe_m3_32x128_ = false;
-  bool has_w13_c64_i8epi_ = false;
   bool has_b1_fusions_ = false;
-  bool has_f2_w6_ = false;
   htr::HrxModule mod_plan_split4_;
-  htr::HrxModule mod_w13_c64_i8epi_;
   htr::HrxModule mod_b1_fusions_;
-  htr::HrxModule mod_f2_w6_;
   htr::HrxBuffer t4_grp_e_;
   htr::HrxBuffer t4_grp_off_;
   htr::HrxBuffer t4_grp_cnt_;
@@ -370,6 +321,16 @@ class HtrW11Kernels {
   htr::HrxModule mod_gumbel_;
   htr::HrxModule mod_b1_ring4_;
   htr::HrxModule mod_t64_soa_;
+  htr::HrxModule mod_moe_f16_;
+  htr::HrxModule mod_dense_f16_;
+  // FP16 prefill multiply, 256 tokens per workgroup. Return false when the matrix or T needs another path.
+  bool dense_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
+                      const htr::HrxBuffer& x_bf16, size_t x_off, const HtrW11Linear& w,
+                      const htr::HrxBuffer& scratch_x, int T, bool out_bf16, int x_stride) const;
+  bool woa8_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
+                     const HtrW11Woa8Packed& wp, const htr::HrxBuffer& scratch_x, int T,
+                     int x_stride, int y_stride, const htr::HrxBuffer* rope_cos = nullptr,
+                     const htr::HrxBuffer* rope_sin = nullptr, int start_pos = 0) const;
   htr::HrxModule mod_dense_;
   htr::HrxModule mod_moe_;
   htr::HrxModule mod_ops_;
@@ -393,8 +354,6 @@ class HtrW11Kernels {
   htr::HrxBuffer moe_sk_partial_;   // F32 reusable Split-K partial buffer for T=1/small-T MoE
   htr::HrxBuffer iu8_ascale_;       // F32 [16384] per-token/slot INT8 WMMA activation scales (64 KiB)
   htr::HrxBuffer iu8_abias_;        // F32 [16384] per-token/slot INT8 WMMA zero-point biases (64 KiB)
-  htr::HrxBuffer ms_as1_, ms_ab1_;  // F32 multi-su slot 1 scale/bias
-  htr::HrxBuffer ms_as2_, ms_ab2_;  // F32 multi-su slot 2 scale/bias
 };
 
 }  // namespace dsv41

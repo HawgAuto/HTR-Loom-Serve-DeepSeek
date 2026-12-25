@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -490,12 +491,6 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
     (void)mod_moe_.get_export("htr_w11_moe_m3_32x128_soa_iu8");
     has_moe_m3_32x128_ = true;
   } catch (...) { has_moe_m3_32x128_ = false; }
-  has_w13_c64_i8epi_ = false;
-  try {
-    mod_w13_c64_i8epi_ = ctx.load_hsaco(kernel_dir + "/w13_c64_i8epi.hsaco");
-    (void)mod_w13_c64_i8epi_.get_export("htr_w11_moe_w1w3_swiglu_rht128_iu8_i8epi_soa_kswitch");
-    has_w13_c64_i8epi_ = true;
-  } catch (...) { has_w13_c64_i8epi_ = false; }
   has_b1_fusions_ = false;
   try {
     mod_b1_fusions_ = ctx.load_hsaco(kernel_dir + "/b1_fusions_w6.hsaco");
@@ -503,18 +498,16 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
     (void)mod_b1_fusions_.get_export("htr_w11_b1_sh_w1w3_swiglu_rht128_k20");
     has_b1_fusions_ = true;
   } catch (...) { has_b1_fusions_ = false; }
-  has_f2_w6_ = false;
-  try {
-    mod_f2_w6_ = ctx.load_hsaco(kernel_dir + "/f2_w6.hsaco");
-    (void)mod_f2_w6_.get_export("htr_w11_f2_wqa_wkv_t64_soa_k20_sk");
-    has_f2_w6_ = true;
-  } catch (...) { has_f2_w6_ = false; }
   if (has_plan_split_4tier_ && !t4_grp_e_) {
     t4_grp_e_   = ctx.alloc_buffer(4u * kPlanBufElems * 4u, false, false);
     t4_grp_off_ = ctx.alloc_buffer(4u * kPlanBufElems * 4u, false, false);
     t4_grp_cnt_ = ctx.alloc_buffer(4u * kPlanBufElems * 4u, false, false);
     t4_num_grp_ = ctx.alloc_buffer(16u * 4u, false, false);
   }
+  mod_moe_f16_ = ctx.load_hsaco(kernel_dir + "/htr_w11_moe_f16.hsaco");
+  mod_dense_f16_ = ctx.load_hsaco(kernel_dir + "/htr_w11_dense_f16.hsaco");
+  for (const char* s : {"fused64", "fused256", "s64", "g256"})
+    (void)mod_moe_f16_.get_export(std::string("htr_w11_moe_f16_") + s + "_soa_kswitch");
   has_t64_soa_ = false;
   has_t64_soa_k16_ = false;
   has_t64_soa_k16_sk_ = false;
@@ -660,27 +653,14 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
     (void)mod_moe_.get_export("htr_w11_moe_qraw_wmma_iu8_soa_kswitch");
     (void)mod_moe_.get_export("htr_w11_moe_qraw_wmma_iu8_c128_soa_kswitch");
     (void)mod_moe_.get_export("htr_w11_moe_qraw_wmma_iu8_c256_soa_kswitch");
-    (void)mod_moe_.get_export("htr_w11_moe_w1w3_swiglu_rht128_iu8_soa_kswitch");
-    (void)mod_moe_.get_export("htr_w11_moe_w1w3_swiglu_rht128_iu8_c128_soa_kswitch");
-    (void)mod_moe_.get_export("htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_soa_kswitch");
     has_soa_moe_pf_ = true;
   } catch (...) {
     has_soa_moe_pf_ = false;
   }
-  try { (void)mod_moe_.get_export("htr_w11_moe_bf16_to_i8_w9"); has_moe_bf16_to_i8_w9_ = true; } catch (...) { has_moe_bf16_to_i8_w9_ = false;
-  }
-  try { (void)mod_moe_.get_export("htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_w32_soa_kswitch"); has_w1w3_c256_w32_ = true; } catch (...) { has_w1w3_c256_w32_ = false; }
 
   (void)mod_rht_.get_export("htr_w11_rht128_bf16_to_i8");
   (void)mod_rht_.get_export("htr_w11_woa8_rht128_bf16_to_i8");
   (void)mod_rht_.get_export("htr_w11_woa8_inv_rope_rht128_bf16_to_i8"); has_woa8_inv_rope_ = true;
-  try { (void)mod_rht_.get_export("htr_w11_dense_swiglu_rht128_bf16_to_i8"); has_dense_swiglu_i8_ = true; }
-  catch (...) { has_dense_swiglu_i8_ = false; }
-  try {
-    (void)mod_rht_.get_export("htr_w11_rht128_multi_su_2_bf16_to_i8");
-    (void)mod_rht_.get_export("htr_w11_rht128_multi_su_3_bf16_to_i8");
-    has_multi_su_ = true;
-  } catch (...) { has_multi_su_ = false; }
   try {
     (void)mod_rht_.get_export("htr_w11_rht128_multi_su_2_bf16_to_f16");
     (void)mod_rht_.get_export("htr_w11_rht128_multi_su_3_bf16_to_f16");
@@ -695,17 +675,11 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
   (void)mod_moe_.get_export("htr_w11_moe_swiglu_rht128_i8");
   (void)mod_moe_.get_export("htr_w11_moe_qraw_wmma_iu8_kswitch");
   (void)mod_moe_.get_export("htr_w11_moe_qraw_wmma_iu8_c128_kswitch");
-  (void)mod_moe_.get_export("htr_w11_moe_w1w3_swiglu_rht128_iu8_c128_kswitch");
   (void)mod_moe_.get_export("htr_w11_moe_qraw_wmma_iu8_c256_kswitch");
-  (void)mod_moe_.get_export("htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_kswitch");
   (void)mod_moe_.get_export("htr_w11_moe_combine_acc_bf16_to_f32");
   (void)mod_moe_.get_export("htr_w11_moe_combine_set_bf16_to_f32");
   if (!iu8_ascale_) iu8_ascale_ = ctx.alloc_buffer(kIu8MetaElems * 4u, false, false);
   if (!iu8_abias_)  iu8_abias_  = ctx.alloc_buffer(kIu8MetaElems * 4u, false, false);
-  if (!ms_as1_) ms_as1_ = ctx.alloc_buffer(kIu8MetaElems * 4u, false, false);
-  if (!ms_ab1_) ms_ab1_ = ctx.alloc_buffer(kIu8MetaElems * 4u, false, false);
-  if (!ms_as2_) ms_as2_ = ctx.alloc_buffer(kIu8MetaElems * 4u, false, false);
-  if (!ms_ab2_) ms_ab2_ = ctx.alloc_buffer(kIu8MetaElems * 4u, false, false);
   iu8_ready_ = true;
 
   ready_ = true;
@@ -830,19 +804,14 @@ static bool no_qraw_t16_small_override() {
   return v;
 }
 
-static bool iu8_dense_enabled() {
-  const char* ed = std::getenv("DSV41_IU8_DENSE");
-  if (ed && *ed) return std::atoi(ed) != 0;
-  const char* e = std::getenv("DSV41_IU8_WMMA");
-  return (!e || !*e) ? true : (std::atoi(e) != 0);
+// Prefill runs in FP16. DSV41_IU8_WMMA=1 selects the INT8 kernels; DSV41_IU8_MOE and DSV41_IU8_DENSE set one part.
+static bool iu8_enabled(const char* part) {
+  const char* e = std::getenv(part);
+  if (!e || !*e) e = std::getenv("DSV41_IU8_WMMA");
+  return e && *e && std::atoi(e) != 0;
 }
-
-static bool iu8_moe_enabled() {
-  const char* em = std::getenv("DSV41_IU8_MOE");
-  if (em && *em) return std::atoi(em) != 0;
-  const char* e = std::getenv("DSV41_IU8_WMMA");
-  return (!e || !*e) ? true : (std::atoi(e) != 0);
-}
+static bool iu8_dense_enabled() { return iu8_enabled("DSV41_IU8_DENSE"); }
+static bool iu8_moe_enabled() { return iu8_enabled("DSV41_IU8_MOE"); }
 
 static bool force_sk1_override() {
   static bool v = []() {
@@ -850,6 +819,79 @@ static bool force_sk1_override() {
     return (e && *e && std::atoi(e) != 0);
   }();
   return v;
+}
+
+// Fewest prompt tokens for the FP16 256-token kernels; shorter chunks use the 16-token ones.
+static int f16_dense_min_t() {
+  static const int v = []() {
+    const char* e = std::getenv("DSV41_F16_DENSE_MIN_T");
+    return (e && *e) ? std::max(1, std::atoi(e)) : 128;
+  }();
+  return v;
+}
+
+// Even chunks of whole 512-token steps that fit max_t tokens of scratch.
+static int f16_dense_chunk(int T, int max_t) {
+  if (T <= max_t) return T;
+  max_t = std::max(1, max_t & ~511);
+  const int n = (T + max_t - 1) / max_t;
+  return std::min(max_t, ((T + n - 1) / n + 511) & ~511);
+}
+
+bool HtrW11Kernels::dense_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
+                                   const htr::HrxBuffer& x_bf16, size_t x_off, const HtrW11Linear& w,
+                                   const htr::HrxBuffer& scratch_x, int T, bool out_bf16, int x_stride) const {
+  const bool have = w.k4 == 20 || (w.k4 == 16 && w.is_soa);
+  if (iu8_dense_enabled() || force_f16_dense_ || T < f16_dense_min_t() || !have || (w.M % 256) != 0) return false;
+  const size_t row_x = size_t(w.N) * 2u, row_y = size_t(w.M) * (out_bf16 ? 2u : 4u);
+  const int max_t = static_cast<int>(std::min<size_t>(scratch_x.size() / row_x, 16384));
+  if (max_t < std::min(T, 512)) return false;
+  const int chunk = f16_dense_chunk(T, max_t);
+  const std::string name = std::string("htr_w11_f16_dense_t256_") + (w.is_soa ? "soa_" : "") + "k" +
+                           std::to_string(w.k4) + (out_bf16 ? "" : "_f32");
+  if (x_stride <= 0) x_stride = w.N;
+  for (int t0 = 0; t0 < T; t0 += chunk) {
+    const int tc = std::min(T - t0, chunk);
+    hrx_buffer_ref_t rr[3] = {x_bf16.ref(x_off + size_t(t0) * size_t(x_stride) * 2u), w.su.ref(), scratch_x.ref()};
+    Rht128Consts rc{x_stride, w.N};
+    ctx.dispatch(mod_rht_, "htr_w11_rht128_bf16_to_f16", static_cast<uint32_t>((w.N / 128 + 7) / 8),
+                 static_cast<uint32_t>(tc), 1u, rr, 3, &rc, sizeof(rc), 256u, 1u, 1u);
+    hrx_buffer_ref_t r[5] = {w.qweight.ref(), scratch_x.ref(), w.scales.ref(), w.sv.ref(), y.ref(y_off + size_t(t0) * row_y)};
+    struct __attribute__((packed)) { int32_t T, M, N, x_stride, out_stride; } c{tc, w.M, w.N, w.N, w.M};
+    ctx.dispatch(mod_dense_f16_, name, static_cast<uint32_t>(w.M / 256 * 2), static_cast<uint32_t>((tc + 511) / 512), 1u,
+                 r, 5, &c, sizeof(c), 512u, 1u, 1u);
+  }
+  return true;
+}
+
+bool HtrW11Kernels::woa8_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
+                                  const HtrW11Woa8Packed& wp, const htr::HrxBuffer& scratch_x, int T,
+                                  int x_stride, int y_stride, const htr::HrxBuffer* rope_cos,
+                                  const htr::HrxBuffer* rope_sin, int start_pos) const {
+  if (iu8_dense_enabled() || force_f16_woa8_ || T < f16_dense_min_t() || wp.k4 != 16 || !wp.is_soa || (wp.M_g % 256) != 0)
+    return false;
+  const int rot_stride = wp.N_g + 128;
+  const int max_t = static_cast<int>(std::min<size_t>(scratch_x.size() / (size_t(8) * size_t(rot_stride) * 2u), 16384));
+  if (max_t < std::min(T, 512)) return false;
+  const int chunk = f16_dense_chunk(T, max_t);
+  for (int t0 = 0; t0 < T; t0 += chunk) {
+    const int tc = std::min(T - t0, chunk);
+    hrx_buffer_ref_t rr[5] = {x_bf16.ref(size_t(t0) * size_t(x_stride) * 2u), wp.su.ref(), scratch_x.ref()};
+    struct __attribute__((packed)) { Woa8Rht128Consts c; int32_t start_pos; } rc{
+        {wp.N_g, x_stride, rot_stride, tc * rot_stride, static_cast<int32_t>(wp.group_su_bytes)}, start_pos + t0};
+    if (rope_cos) { rr[3] = rope_cos->ref(); rr[4] = rope_sin->ref(); }
+    ctx.dispatch(rope_cos ? mod_dense_f16_ : mod_rht_,
+                 rope_cos ? "htr_w11_f16_woa8_inv_rope_rht128" : "htr_w11_woa8_rht128_bf16_to_f16",
+                 static_cast<uint32_t>((wp.N_g / 128 + 7) / 8), static_cast<uint32_t>(tc), 8u,
+                 rr, rope_cos ? 5 : 3, &rc, rope_cos ? sizeof(rc) : sizeof(rc.c), 256u, 1u, 1u);
+    hrx_buffer_ref_t r[5] = {wp.qweight.ref(), scratch_x.ref(), wp.scales.ref(), wp.sv.ref(),
+                             y_bf16.ref(size_t(t0) * size_t(y_stride) * 2u)};
+    Woa8QrawWmmaConsts c{tc, wp.M_g, wp.N_g, rot_stride, y_stride, static_cast<int32_t>(wp.group_qw_bytes),
+                         static_cast<int32_t>(wp.group_sc_bytes), static_cast<int32_t>(wp.group_sv_bytes)};
+    ctx.dispatch(mod_dense_f16_, "htr_w11_f16_woa8_t256_soa_k16", static_cast<uint32_t>(wp.M_g / 256 * 2),
+                 static_cast<uint32_t>((tc + 511) / 512), 8u, r, 5, &c, sizeof(c), 512u, 1u, 1u);
+  }
+  return true;
 }
 
 void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
@@ -867,6 +909,7 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
   if ((w.M % 128) != 0 || (w.N % 128) != 0) {
     throw std::runtime_error("HtrW11Kernels::dense_linear: M and N must be multiples of 128");
   }
+  if (dense_f16_t256(ctx, y, y_off, x_bf16, x_off, w, scratch_x, T, out_bf16, x_stride_override)) return;
 
   const bool soa_pf_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_pf_) || (w.k4 == 16 && has_soa_k16_pf_));
   const bool soa_gv_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_) || (w.k4 == 16 && has_soa_k16_));
@@ -1651,6 +1694,7 @@ void HtrW11Kernels::woa_8group_packed(const htr::HrxContext& ctx,
   const size_t row_bytes_xrot = size_t(8) * size_t(x_rot_stride) * 2u;
   const size_t row_bytes_y = size_t(y_row_stride) * 2u;
 
+  if (woa8_f16_t256(ctx, y_bf16, x_bf16, wp, scratch_x, T, x_in_stride, y_row_stride)) return;
   const htr::HrxBuffer* xrot_buf = nullptr;
   size_t cap_bytes = 0u;
   const size_t sx_sz = scratch_x.size();
@@ -2257,71 +2301,14 @@ void HtrW11Kernels::moe_routed_decode(const htr::HrxContext& ctx,
   }
 }
 
+bool HtrW11Kernels::can_fuse_inv_rope(const HtrW11Woa8Packed& wp, int T) const {
+  if (wp.k4 != 16 || (wp.N_g & 511) != 0 || force_f16_woa8_) return false;
+  return iu8_dense_enabled() ? has_woa8_inv_rope_ && use_iu8_dense() && T >= 128
+                             : wp.is_soa && (wp.M_g % 256) == 0 && T >= f16_dense_min_t();
+}
+
 bool HtrW11Kernels::use_iu8_dense() const {
   return iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ && !force_f16_woa8_;
-}
-
-void HtrW11Kernels::dense_swiglu_rht128_i8(const htr::HrxContext& ctx,
-                                            const htr::HrxBuffer& out_i8,
-                                            const htr::HrxBuffer& gate_bf16,
-                                            const htr::HrxBuffer& up_bf16,
-                                            const htr::HrxBuffer& su,
-                                            int T, int N, float limit) const {
-  if (!ready_ || !has_dense_swiglu_i8_ || !iu8_ready_) {
-    throw std::runtime_error("HtrW11Kernels::dense_swiglu_rht128_i8: not ready");
-  }
-  if (T <= 0 || N <= 0 || (N & 127) != 0 || N > 3072) {
-    throw std::runtime_error("HtrW11Kernels::dense_swiglu_rht128_i8: unsupported shape");
-  }
-  if (out_i8.size() < size_t(T) * size_t(N)) {
-    throw std::runtime_error("HtrW11Kernels::dense_swiglu_rht128_i8: out_i8 too small");
-  }
-  struct __attribute__((packed)) C { int32_t N; uint32_t limit_bits; } c{N, std::bit_cast<uint32_t>(limit)};
-  hrx_buffer_ref_t refs[6] = {
-      gate_bf16.ref(), up_bf16.ref(), su.ref(), out_i8.ref(), iu8_ascale_.ref(), iu8_abias_.ref(),
-  };
-  ctx.dispatch(mod_rht_, "htr_w11_dense_swiglu_rht128_bf16_to_i8",
-               1u, static_cast<uint32_t>(T), 1u, refs, 6, &c, sizeof(c), 256u, 1u, 1u);
-}
-
-void HtrW11Kernels::rht128_multi_su_2_i8(const htr::HrxContext& ctx,
-                                         const htr::HrxBuffer& x_bf16, size_t x_off,
-                                         const htr::HrxBuffer& su0, const htr::HrxBuffer& out0, size_t out0_off,
-                                         const htr::HrxBuffer& su1, const htr::HrxBuffer& out1, size_t out1_off,
-                                         int T, int N) const {
-  if (T <= 0) return;
-  if (!ready_ || !has_multi_su_ || !iu8_ready_ || N != 5120 || size_t(T) > kIu8MetaElems) {
-    throw std::runtime_error("HtrW11Kernels::rht128_multi_su_2_i8: unsupported state/shape");
-  }
-  struct __attribute__((packed)) C { int32_t N; } c{N};
-  hrx_buffer_ref_t refs[9] = {
-      x_bf16.ref(x_off),
-      su0.ref(), out0.ref(out0_off), iu8_ascale_.ref(), iu8_abias_.ref(),
-      su1.ref(), out1.ref(out1_off), ms_as1_.ref(), ms_ab1_.ref(),
-  };
-  ctx.dispatch(mod_rht_, "htr_w11_rht128_multi_su_2_bf16_to_i8",
-               1u, static_cast<uint32_t>(T), 1u, refs, 9, &c, sizeof(c), 256u, 1u, 1u);
-}
-
-void HtrW11Kernels::rht128_multi_su_3_i8(const htr::HrxContext& ctx,
-                                         const htr::HrxBuffer& x_bf16, size_t x_off,
-                                         const htr::HrxBuffer& su0, const htr::HrxBuffer& out0, size_t out0_off,
-                                         const htr::HrxBuffer& su1, const htr::HrxBuffer& out1, size_t out1_off,
-                                         const htr::HrxBuffer& su2, const htr::HrxBuffer& out2, size_t out2_off,
-                                         int T, int N) const {
-  if (T <= 0) return;
-  if (!ready_ || !has_multi_su_ || !iu8_ready_ || N != 5120 || size_t(T) > kIu8MetaElems) {
-    throw std::runtime_error("HtrW11Kernels::rht128_multi_su_3_i8: unsupported state/shape");
-  }
-  struct __attribute__((packed)) C { int32_t N; } c{N};
-  hrx_buffer_ref_t refs[13] = {
-      x_bf16.ref(x_off),
-      su0.ref(), out0.ref(out0_off), iu8_ascale_.ref(), iu8_abias_.ref(),
-      su1.ref(), out1.ref(out1_off), ms_as1_.ref(), ms_ab1_.ref(),
-      su2.ref(), out2.ref(out2_off), ms_as2_.ref(), ms_ab2_.ref(),
-  };
-  ctx.dispatch(mod_rht_, "htr_w11_rht128_multi_su_3_bf16_to_i8",
-               1u, static_cast<uint32_t>(T), 1u, refs, 13, &c, sizeof(c), 256u, 1u, 1u);
 }
 
 void HtrW11Kernels::rht128_multi_su_2_f16(const htr::HrxContext& ctx,
@@ -2520,124 +2507,6 @@ void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
   }
 }
 
-void HtrW11Kernels::dense_linear_prequant(const htr::HrxContext& ctx,
-                                          const htr::HrxBuffer& y, size_t y_off,
-                                          const htr::HrxBuffer& x_i8,
-                                          const HtrW11Linear& w,
-                                          int T, bool out_bf16, int ldy) const {
-  dense_linear_prequant_slot(ctx, y, y_off, x_i8, 0, w, T, out_bf16, 0, ldy);
-}
-
-void HtrW11Kernels::dense_linear_prequant_slot(const htr::HrxContext& ctx,
-                                               const htr::HrxBuffer& y, size_t y_off,
-                                               const htr::HrxBuffer& x_i8, size_t x_off,
-                                               const HtrW11Linear& w,
-                                               int T, bool out_bf16, int ab_slot, int ldy) const {
-  if (T <= 0) return;
-  if (!ready_ || !iu8_ready_) {
-    throw std::runtime_error("HtrW11Kernels::dense_linear_prequant: IU8 WMMA not ready");
-  }
-  if (!w.valid() || (w.k4 != 16 && w.k4 != 20)) {
-    throw std::runtime_error("HtrW11Kernels::dense_linear_prequant: invalid weight or k4");
-  }
-  if (size_t(T) > kIu8MetaElems || x_i8.size() < x_off + size_t(T) * size_t(w.N)) {
-    throw std::runtime_error("HtrW11Kernels::dense_linear_prequant: buffer too small");
-  }
-  hrx_buffer_ref_t qrefs[7] = {
-      w.qweight.ref(), x_i8.ref(x_off),
-      iu8_ascale_slot(ab_slot).ref(), iu8_abias_slot(ab_slot).ref(),
-      w.scales.ref(), w.sv.ref(), y.ref(y_off),
-  };
-  QrawWmmaConsts qc{T, w.M, w.N, (ldy > 0) ? ldy : w.M, out_bf16 ? 1 : 0};
-  const bool use_t256 = t256_dense_enabled() && T >= 512 &&
-                        ((w.M >= 5120 && w.N <= 8192) || (w.M == 1280 && w.N == 5120) || (w.M == 2304 && w.N == 5120)) &&
-                        ((T + 255) / 256) * (w.M / 128) >= 144;
-  const uint32_t nx_t = static_cast<uint32_t>((T + 127) / 128);
-  const uint32_t nx_t256 = static_cast<uint32_t>((T + 255) / 256);
-  const uint32_t gx = use_t256 ? static_cast<uint32_t>(w.M / 128) * 2u
-                               : (T < 512 ? static_cast<uint32_t>(w.M / 128) : static_cast<uint32_t>(w.M / 128) * 4u);
-  const uint32_t gy = use_t256 ? (nx_t256 + 1u) / 2u
-                               : (T < 512 ? nx_t : (nx_t + 3u) / 4u);
-  const bool use_soa_pq = w.is_soa && ((w.k4 == 20 && has_soa_k20_pf_) || (w.k4 == 16 && has_soa_k16_pf_));
-  static const bool no_t64_soa_pq = []() {
-    const char* e = std::getenv("DSV41_NO_T64_SOA");
-    return e && *e && std::atoi(e) != 0;
-  }();
-  const bool t64_ok_pq = !no_t64_soa_pq && use_soa_pq && ((w.k4 == 20 && has_t64_soa_) || (w.k4 == 16 && has_t64_soa_k16_));
-  const bool t64_sk_ok_pq = !no_t64_soa_pq && use_soa_pq && ((w.k4 == 20 && has_t64_soa_k20_sk_) || (w.k4 == 16 && has_t64_soa_k16_sk_));
-  const int sk_t64_pq = (T == 128 && w.M == 512) ? 8 : 0;
-  if (t64_sk_ok_pq && sk_t64_pq > 1 && (w.N % 64) == 0 && ((w.N / 64) % sk_t64_pq) == 0 &&
-      sk_partial_f32_.size() >= size_t(sk_t64_pq) * size_t(T) * size_t(w.M) * 4u) {
-    const uint32_t gyt64 = static_cast<uint32_t>((T + 63) / 64);
-    const int32_t k64_ps = (w.N / 64) / sk_t64_pq;
-    struct __attribute__((packed)) T64SkC { int32_t T, M, N, sk_pack; } skc{T, w.M, w.N, (k64_ps << 16) | sk_t64_pq};
-    hrx_buffer_ref_t srefs[7] = {w.qweight.ref(), x_i8.ref(x_off), iu8_ascale_slot(ab_slot).ref(), iu8_abias_slot(ab_slot).ref(), w.scales.ref(), w.sv.ref(), sk_partial_f32_.ref()};
-    ctx.dispatch(mod_t64_soa_, w.k4 == 16 ? "htr_w11_qraw_wmma_t64_iu8_soa_k16_sk" : "htr_w11_qraw_wmma_t64_iu8_soa_k20_sk",
-                 static_cast<uint32_t>(w.M / 128), gyt64, static_cast<uint32_t>(sk_t64_pq),
-                 srefs, 7, &skc, sizeof(skc), 256u, 1u, 1u);
-    hrx_buffer_ref_t frefs[4] = {sk_partial_f32_.ref(), w.scales.ref(), w.sv.ref(), y.ref(y_off)};
-    SkFinalizeConsts fc{w.M, sk_t64_pq, (ldy > 0) ? ldy : w.M, out_bf16 ? 1 : 0};
-    ctx.dispatch(mod_dense_, "htr_w11_sk_finalize",
-                 static_cast<uint32_t>(w.M / 128), static_cast<uint32_t>(T), 1u,
-                 frefs, 4, &fc, sizeof(fc), 32u, 1u, 1u);
-    return;
-  }
-  if (t64_ok_pq && T <= 128 && w.M == 512) {
-    const uint32_t gyt64 = static_cast<uint32_t>((T + 63) / 64);
-    ctx.dispatch(mod_t64_soa_, w.k4 == 16 ? "htr_w11_qraw_wmma_t64_iu8_soa_k16" : "htr_w11_qraw_wmma_t64_iu8_soa_k20",
-                 static_cast<uint32_t>(w.M / 128), gyt64, 1u,
-                 qrefs, 7, &qc, sizeof(qc), 256u, 1u, 1u);
-    return;
-  }
-  const std::string k_pq = use_soa_pq
-      ? (w.k4 == 16 ? (use_t256 ? "htr_w11_qraw_wmma_t256_iu8_soa_k16" : "htr_w11_qraw_wmma_t128_iu8_soa_k16")
-                    : (use_t256 ? "htr_w11_qraw_wmma_t256_iu8_soa_k20" : "htr_w11_qraw_wmma_t128_iu8_soa_k20"))
-      : (use_t256 ? qraw_wmma_t256_iu8_name(w.k4) : qraw_wmma_t128_iu8_name(w.k4));
-  ctx.dispatch(mod_dense_, k_pq,
-               gx, gy, 1u, qrefs, 7, &qc, sizeof(qc), 512u, 1u, 1u);
-}
-
-void HtrW11Kernels::woa_8group_packed_prequant(const htr::HrxContext& ctx,
-                                               const htr::HrxBuffer& y_bf16,
-                                               const htr::HrxBuffer& xrot_i8,
-                                               const HtrW11Woa8Packed& wp,
-                                               int T) const {
-  if (T <= 0) return;
-  if (!ready_ || !woa8_ready_ || !iu8_ready_) {
-    throw std::runtime_error("HtrW11Kernels::woa_8group_packed_prequant: not ready");
-  }
-  if (!wp.valid() || wp.k4 != 16) {
-    throw std::runtime_error("HtrW11Kernels::woa_8group_packed_prequant: requires valid k4=16");
-  }
-  const int M_g = wp.M_g;
-  const int N_g = wp.N_g;
-  const int32_t i8_stride = N_g + 256;  // 4352 B = 17 * 256 B
-  const int32_t y_row_stride = 8 * M_g;
-  if (size_t(8) * size_t(T) > kIu8MetaElems ||
-      xrot_i8.size() < size_t(8) * size_t(T) * size_t(i8_stride)) {
-    throw std::runtime_error("HtrW11Kernels::woa_8group_packed_prequant: buffer too small");
-  }
-  const int32_t qw_g_str = static_cast<int32_t>(wp.group_qw_bytes);
-  const int32_t sc_g_str = static_cast<int32_t>(wp.group_sc_bytes);
-  const int32_t sv_g_str = static_cast<int32_t>(wp.group_sv_bytes);
-  hrx_buffer_ref_t qrefs[7] = {
-      wp.qweight.ref(), xrot_i8.ref(0),
-      iu8_ascale_.ref(), iu8_abias_.ref(),
-      wp.scales.ref(), wp.sv.ref(), y_bf16.ref(0),
-  };
-  Woa8QrawWmmaConsts qc{T, M_g, N_g, i8_stride, y_row_stride, qw_g_str, sc_g_str, sv_g_str};
-  const bool use_t256 = t256_dense_enabled() && T >= 512 &&
-                        ((T + 255) / 256) * (M_g / 128) * 8 >= 160;
-  const uint32_t nx_t = static_cast<uint32_t>((T + 127) / 128);
-  const uint32_t nx_t256 = static_cast<uint32_t>((T + 255) / 256);
-  const uint32_t gx = use_t256 ? static_cast<uint32_t>(M_g / 128) * 2u
-                               : (T < 512 ? static_cast<uint32_t>(M_g / 128) : static_cast<uint32_t>(M_g / 128) * 4u);
-  const uint32_t gy = use_t256 ? (nx_t256 + 1u) / 2u
-                               : (T < 512 ? nx_t : (nx_t + 3u) / 4u);
-  ctx.dispatch(mod_dense_, (wp.is_soa && has_woa8_soa_pf_) ? (use_t256 ? "htr_w11_woa8_qraw_wmma_t256_iu8_soa_k16" : "htr_w11_woa8_qraw_wmma_t128_iu8_soa_k16") : (use_t256 ? "htr_w11_woa8_qraw_wmma_t256_iu8_k16" : "htr_w11_woa8_qraw_wmma_t128_iu8_k16"),
-               gx, gy, 8u, qrefs, 7, &qc, sizeof(qc), 512u, 1u, 1u);
-}
-
 void HtrW11Kernels::woa_8group_packed_inv_rope(const htr::HrxContext& ctx,
                                               const htr::HrxBuffer& y_bf16,
                                               const htr::HrxBuffer& x_bf16,
@@ -2650,6 +2519,8 @@ void HtrW11Kernels::woa_8group_packed_inv_rope(const htr::HrxContext& ctx,
                                               int x_in_stride_override,
                                               int y_row_stride_override) const {
   if (T <= 0) return;
+  if (woa8_f16_t256(ctx, y_bf16, x_bf16, wp, scratch_x, T, x_in_stride_override > 0 ? x_in_stride_override : 8 * wp.N_g,
+                    y_row_stride_override > 0 ? y_row_stride_override : 8 * wp.M_g, &rope_cos_f32, &rope_sin_f32, start_pos)) return;
   if (!ready_ || !woa8_ready_ || !iu8_ready_ || !has_woa8_inv_rope_ ||
       !iu8_dense_enabled() || !wp.valid() || wp.k4 != 16 || (wp.N_g & 511) != 0) {
     throw std::runtime_error("HtrW11Kernels::woa_8group_packed_inv_rope: unsupported config");
@@ -2715,15 +2586,20 @@ void HtrW11Kernels::woa_8group_packed_inv_rope(const htr::HrxContext& ctx,
   }
 }
 
-bool HtrW11Kernels::use_iu8_moe_prefill() const {
-  return iu8_ready_ && iu8_moe_enabled();
+bool HtrW11Kernels::use_packed_f16_moe(const HtrW11MoeLayer& layer) const {
+  return ready_ && !iu8_moe_enabled() && layer.w13.is_soa && layer.w2.is_soa && layer.w13.shared_layer_su;
+}
+
+bool HtrW11Kernels::moe_one_pass(const HtrW11MoeLayer& layer) const {
+  return (iu8_ready_ && iu8_moe_enabled()) || use_packed_f16_moe(layer);
 }
 
 bool HtrW11Kernels::moe_prefill_can_skip_combine(const HtrW11MoeLayer& layer, const htr::HrxBuffer& scratch_x_rot,
                                                  const htr::HrxBuffer& scratch_mid, const htr::HrxBuffer& scratch_h,
                                                  const htr::HrxBuffer& scratch_out, int T, int top_k) const {
-  // Mirrors the single-chunk INT8 branch of moe_routed_prefill.
-  if (!ready_ || !moe_dedup_ready_ || !iu8_ready_ || !iu8_moe_enabled() || T <= 0 || top_k != 6) return false;
+  // Mirrors the single-chunk branches of moe_routed_prefill.
+  if (!ready_ || !moe_dedup_ready_ || !iu8_ready_ || !moe_one_pass(layer) || T <= 0 || top_k != 6) return false;
+  const size_t x_b = use_packed_f16_moe(layer) ? 2u : 1u;  // bytes per activation
   const HtrW11MoePool& w13 = layer.w13;
   const HtrW11MoePool& w2 = layer.w2;
   if (!layer.valid() || !w13.shared_layer_su || w13.E > kPlanMaxE) return false;
@@ -2731,9 +2607,9 @@ bool HtrW11Kernels::moe_prefill_can_skip_combine(const HtrW11MoeLayer& layer, co
   if (T < min_t || T < moe_wmma_min_t_override()) return false;
   const size_t pairs = size_t(T) * size_t(top_k);
   return pairs <= kPlanMaxSlots && pairs <= kIu8MetaElems &&
-         scratch_x_rot.size() >= size_t(T) * size_t(w13.N) &&
+         scratch_x_rot.size() >= size_t(T) * size_t(w13.N) * x_b &&
          scratch_mid.size() >= pairs * size_t(w13.M) * 2u &&
-         scratch_h.size() >= pairs * size_t(w2.N) &&
+         scratch_h.size() >= pairs * size_t(w2.N) * x_b &&
          scratch_out.size() >= pairs * size_t(w2.M) * 2u;
 }
 
@@ -2751,8 +2627,7 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
                                        float swiglu_limit,
                                        float route_scale,
                                        bool overwrite_y,
-                                       bool skip_combine,
-                                       int x_rot_ab_slot) const {
+                                       bool skip_combine) const {
   if (!ready_) throw std::runtime_error("HtrW11Kernels::moe_routed_prefill: not initialized");
   if (T <= 0 || top_k <= 0) return false;
 
@@ -2779,16 +2654,19 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
   const size_t need_h_p = total_pairs * size_t(N2) * 2u;
   const size_t need_out_p = total_pairs * size_t(M2) * 4u;
   const int iu8_moe_min_t = (has_soa_moe_pf_ && w13.is_soa && w2.is_soa) ? moe_wmma_min_t_override() : 128;
+  const bool want_f16_moe = use_packed_f16_moe(layer) && T >= iu8_moe_min_t;
   const bool want_iu8_moe = iu8_ready_ && iu8_moe_enabled() && w13.shared_layer_su && T >= iu8_moe_min_t;
+  const bool one_pass = want_iu8_moe || want_f16_moe;
+  const size_t x_b = want_f16_moe ? 2u : 1u;  // bytes per activation in one-pass mode
   const int raw_tc_lim = std::max(1, static_cast<int>(kPlanMaxSlots / size_t(top_k)));
-  const int tc_lim = want_iu8_moe ? raw_tc_lim : std::min(2048, raw_tc_lim);
+  const int tc_lim = one_pass ? raw_tc_lim : std::min(2048, raw_tc_lim);
   const size_t max_chunk_pairs = size_t(std::min(T, tc_lim)) * size_t(top_k);
-  const size_t need_mid_c = max_chunk_pairs * size_t(w13.M) * (want_iu8_moe ? 2u : 4u);
-  const size_t need_h_c = max_chunk_pairs * size_t(N2) * (want_iu8_moe ? 1u : 2u);
-  const size_t need_out_c = max_chunk_pairs * size_t(M2) * (want_iu8_moe ? 2u : 4u);
+  const size_t need_mid_c = max_chunk_pairs * size_t(w13.M) * (one_pass ? 2u : 4u);
+  const size_t need_h_c = max_chunk_pairs * size_t(N2) * (one_pass ? x_b : 2u);
+  const size_t need_out_c = max_chunk_pairs * size_t(M2) * (one_pass ? 2u : 4u);
   if (moe_dedup_ready_ && T >= moe_wmma_min_t_override() && layer.valid() && E <= kPlanMaxE &&
       max_chunk_pairs <= kPlanMaxSlots &&
-      (!want_iu8_moe || scratch_x_rot.size() >= size_t(std::min(T, tc_lim)) * size_t(N_in)) &&
+      (!one_pass || scratch_x_rot.size() >= size_t(std::min(T, tc_lim)) * size_t(N_in) * x_b) &&
       scratch_mid.size() >= need_mid_c && scratch_h.size() >= need_h_c &&
       scratch_out.size() >= need_out_c) {
     const uint32_t limit_bits = std::bit_cast<uint32_t>(swiglu_limit);
@@ -2801,6 +2679,39 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
       const size_t wts_off = size_t(t0) * size_t(top_k) * 4u;
       const size_t y_off = size_t(t0) * size_t(M2) * 4u;
 
+      if (want_f16_moe) {
+        rht128_bf16(ctx, scratch_x_rot, 0, x_bf16, x_off, w13.su, 0, tc, N_in, /*out_f16=*/true);
+        constexpr uint32_t kGrp = 256;  // most tokens of one expert per workgroup
+        hrx_buffer_ref_t prefs[7] = {topk_ids_i32.ref(ids_off), plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
+                                     plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref()};
+        MoePlanConsts pc{tc, top_k, E, std::countr_zero(kGrp)};
+        ctx.dispatch(mod_moe_, "htr_w11_moe_plan_gpu", 1u, 1u, 1u, prefs, 7, &pc, sizeof(pc), 512u, 1u, 1u);
+        const uint32_t max_g = static_cast<uint32_t>(
+            std::min(chunk_pairs, (size_t(kGrp - 1) * size_t(E) + chunk_pairs + kGrp - 1) / kGrp));
+        // Each step has one kernel for groups of up to 64 tokens and one for larger groups; both skip the other's groups.
+        auto refs = [&](const HtrW11MoePool& w, const htr::HrxBuffer& in, const htr::HrxBuffer& out) {
+          return std::array<hrx_buffer_ref_t, 13>{
+              w.qweight_pool.ref(), w.meta.ref(), in.ref(), plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
+              plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref(), w.scales.ref(), w.sv.ref(), out.ref(),
+              w2.su.ref()};
+        };
+        struct __attribute__((packed)) FusedConsts { int32_t M, N, per_slot; uint32_t limit; } fc{w13.M, N_in, 0, limit_bits};
+        const auto r1 = refs(w13, scratch_x_rot, scratch_h);  // w1/w3, SwiGLU and the rotation for w2
+        for (const char* s : {"htr_w11_moe_f16_fused64_soa_kswitch", "htr_w11_moe_f16_fused256_soa_kswitch"})
+          ctx.dispatch(mod_moe_f16_, s, static_cast<uint32_t>(w13.M / 256), max_g, 1u, r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+        const auto r2 = refs(w2, scratch_h, scratch_out);
+        MoeDedupConsts dc{M2, N2, 1};
+        ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_s64_soa_kswitch", static_cast<uint32_t>(M2 / 128), max_g, 1u,
+                     r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
+        ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_g256_soa_kswitch", static_cast<uint32_t>(M2 / 256), max_g, 1u,
+                     r2.data(), 12, &dc, sizeof(dc), 512u, 1u, 1u);
+        if (skip_combine && !overwrite_y && top_k == 6 && t0 == 0 && tc == T) return true;
+        hrx_buffer_ref_t crefs[3] = {scratch_out.ref(), topk_wts_f32.ref(wts_off), y_acc_f32.ref(y_off)};
+        MoeCombineConsts cc{M2, top_k, route_scale_bits};
+        ctx.dispatch(mod_moe_, overwrite_y ? "htr_w11_moe_combine_set_bf16_to_f32" : "htr_w11_moe_combine_acc_bf16_to_f32",
+                     static_cast<uint32_t>(M2 / 1024), static_cast<uint32_t>(tc), 1u, crefs, 3, &cc, sizeof(cc), 256u, 1u, 1u);
+        continue;
+      }
       if (iu8_ready_ && iu8_moe_enabled() && w13.shared_layer_su && tc >= iu8_moe_min_t &&
           chunk_pairs <= kIu8MetaElems &&
           scratch_x_rot.size() >= size_t(tc) * size_t(N_in) &&
@@ -2831,10 +2742,7 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
           ctx.sync();
           mt0 = std::chrono::steady_clock::now();
         }
-        const bool prequant_x = (x_rot_ab_slot >= 0 && t0 == 0 && tc == T);
-        const htr::HrxBuffer& w13_as = prequant_x ? iu8_ascale_slot(x_rot_ab_slot) : iu8_ascale_;
-        const htr::HrxBuffer& w13_ab = prequant_x ? iu8_abias_slot(x_rot_ab_slot) : iu8_abias_;
-        if (!prequant_x) {
+        {
           hrx_buffer_ref_t rrefs[5] = {
               x_bf16.ref(x_off), w13.su.ref(), scratch_x_rot.ref(0),
               iu8_ascale_.ref(), iu8_abias_.ref(),
@@ -2888,89 +2796,37 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
             static_cast<uint32_t>((size_t(max_grp_i - 1) * size_t(E) + chunk_pairs + size_t(max_grp_i - 1)) / size_t(max_grp_i)));
         // Groups in plan_grp_* are indexed by expert_id (NOT sorted by cnt), so c128 must launch max_g_i
         const uint32_t max_g_c128 = max_g_i;
-        const char* nf_env = std::getenv("DSV41_NO_FUSED_W1W3");
-        const bool no_fused_w1w3 = (nf_env && *nf_env && std::atoi(nf_env) != 0);
-        const bool use_fused_w1w3 = !no_fused_w1w3 &&
-                                    ((N2 & 127) == 0) && (w13.M == 2 * N2) && (N2 <= 4096);
-        if (use_fused_w1w3) {
-          struct __attribute__((packed)) MoeFusedW13Consts {
-            int32_t N2, N_in;
-            uint32_t limit_bits;
-          } fc{N2, N_in, limit_bits};
-          hrx_buffer_ref_t frefs[15] = {
-              w13.qweight_pool.ref(), w13.meta.ref(), scratch_x_rot.ref(),
-              w13_as.ref(), w13_ab.ref(),
-              plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
-              plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref(),
-              w13.scales.ref(), w13.sv.ref(), w2.su.ref(), scratch_mid.ref(),
-          };
-          ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_w1w3_swiglu_rht128_iu8_soa_kswitch" : "htr_w11_moe_w1w3_swiglu_rht128_iu8_kswitch",
-                       static_cast<uint32_t>(N2 / 128), max_g_i, 1u,
-                       frefs, 15, &fc, sizeof(fc), 512u, 1u, 1u);
-          if (use_c128) {
-            ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_w1w3_swiglu_rht128_iu8_c128_soa_kswitch" : "htr_w11_moe_w1w3_swiglu_rht128_iu8_c128_kswitch",
-                         static_cast<uint32_t>(N2 / 128), max_g_c128, 1u,
-                         frefs, 15, &fc, sizeof(fc), 512u, 1u, 1u);
-          }
-          if (use_c256) {
-            static const bool no_w32 = (std::getenv("DSV41_NO_W13_W32") && std::atoi(std::getenv("DSV41_NO_W13_W32")) != 0);
-            const bool use_w32 = !no_w32 && has_w1w3_c256_w32_ && has_soa_moe_pf_ && w13.is_soa;
-            ctx.dispatch(mod_moe_, use_w32 ? "htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_w32_soa_kswitch" :
-                         ((has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_soa_kswitch" : "htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_kswitch"),
-                         static_cast<uint32_t>(N2 / 128), max_g_c128, 1u,
-                         frefs, 15, &fc, sizeof(fc), use_w32 ? 1024u : 512u, 1u, 1u);
-          }
-          if (moe_subprof) mlap(msp.w13);
-          hrx_buffer_ref_t qrefs[4] = {
-              scratch_mid.ref(), scratch_h.ref(), iu8_ascale_.ref(), iu8_abias_.ref(),
-          };
-          if (has_moe_bf16_to_i8_w9_ && N2 == 2304) {
-            int32_t tk_c = top_k;
-            ctx.dispatch(mod_moe_, "htr_w11_moe_bf16_to_i8_w9",
-                         1u, static_cast<uint32_t>(top_k), static_cast<uint32_t>(tc),
-                         qrefs, 4, &tk_c, sizeof(tk_c), 288u, 1u, 1u);
-          } else {
-            struct __attribute__((packed)) MoeBf16ToI8Consts {
-              int32_t N2, top_k;
-            } qc{N2, top_k};
-            ctx.dispatch(mod_moe_, "htr_w11_moe_bf16_to_i8",
-                         1u, static_cast<uint32_t>(top_k), static_cast<uint32_t>(tc),
-                         qrefs, 4, &qc, sizeof(qc), 256u, 1u, 1u);
-          }
-          if (moe_subprof) mlap(msp.mid_i8);
-        } else {
-          hrx_buffer_ref_t refs[14] = {
-              w13.qweight_pool.ref(), w13.meta.ref(), scratch_x_rot.ref(),
-              w13_as.ref(), w13_ab.ref(),
-              plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
-              plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref(),
-              w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
-          };
-          MoeDedupConsts dc{w13.M, N_in, 0};
-          ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_qraw_wmma_iu8_soa_kswitch" : "htr_w11_moe_qraw_wmma_iu8_kswitch",
-                       static_cast<uint32_t>(w13.M / 128), max_g_i, 1u,
+        hrx_buffer_ref_t refs[14] = {
+            w13.qweight_pool.ref(), w13.meta.ref(), scratch_x_rot.ref(),
+            iu8_ascale_.ref(), iu8_abias_.ref(),
+            plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
+            plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref(),
+            w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
+        };
+        MoeDedupConsts dc{w13.M, N_in, 0};
+        ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_qraw_wmma_iu8_soa_kswitch" : "htr_w11_moe_qraw_wmma_iu8_kswitch",
+                     static_cast<uint32_t>(w13.M / 128), max_g_i, 1u,
+                     refs, 14, &dc, sizeof(dc), 256u, 1u, 1u);
+        if (use_c128) {
+          ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_qraw_wmma_iu8_c128_soa_kswitch" : "htr_w11_moe_qraw_wmma_iu8_c128_kswitch",
+                       static_cast<uint32_t>(w13.M / 128), max_g_c128, 1u,
                        refs, 14, &dc, sizeof(dc), 256u, 1u, 1u);
-          if (use_c128) {
-            ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_qraw_wmma_iu8_c128_soa_kswitch" : "htr_w11_moe_qraw_wmma_iu8_c128_kswitch",
-                         static_cast<uint32_t>(w13.M / 128), max_g_c128, 1u,
-                         refs, 14, &dc, sizeof(dc), 256u, 1u, 1u);
-          }
-          if (use_c256) {
-            ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_qraw_wmma_iu8_c256_soa_kswitch" : "htr_w11_moe_qraw_wmma_iu8_c256_kswitch",
-                         static_cast<uint32_t>(w13.M / 128), max_g_c128, 1u,
-                         refs, 14, &dc, sizeof(dc), 512u, 1u, 1u);
-          }
-          if (moe_subprof) mlap(msp.w13);
-          hrx_buffer_ref_t srefs[6] = {
-              scratch_mid.ref(), topk_ids_i32.ref(ids_off), w2.su.ref(), scratch_h.ref(),
-              iu8_ascale_.ref(), iu8_abias_.ref(),
-          };
-          MoeSwigluConsts sc{N2, top_k, limit_bits};
-          ctx.dispatch(mod_moe_, "htr_w11_moe_swiglu_rht128_i8",
-                       1u, static_cast<uint32_t>(top_k), static_cast<uint32_t>(tc),
-                       srefs, 6, &sc, sizeof(sc), 256u, 1u, 1u);
-          if (moe_subprof) mlap(msp.mid_i8);
         }
+        if (use_c256) {
+          ctx.dispatch(mod_moe_, (has_soa_moe_pf_ && w13.is_soa) ? "htr_w11_moe_qraw_wmma_iu8_c256_soa_kswitch" : "htr_w11_moe_qraw_wmma_iu8_c256_kswitch",
+                       static_cast<uint32_t>(w13.M / 128), max_g_c128, 1u,
+                       refs, 14, &dc, sizeof(dc), 512u, 1u, 1u);
+        }
+        if (moe_subprof) mlap(msp.w13);
+        hrx_buffer_ref_t srefs[6] = {
+            scratch_mid.ref(), topk_ids_i32.ref(ids_off), w2.su.ref(), scratch_h.ref(),
+            iu8_ascale_.ref(), iu8_abias_.ref(),
+        };
+        MoeSwigluConsts sc{N2, top_k, limit_bits};
+        ctx.dispatch(mod_moe_, "htr_w11_moe_swiglu_rht128_i8",
+                     1u, static_cast<uint32_t>(top_k), static_cast<uint32_t>(tc),
+                     srefs, 6, &sc, sizeof(sc), 256u, 1u, 1u);
+        if (moe_subprof) mlap(msp.mid_i8);
         {
           hrx_buffer_ref_t refs[14] = {
               w2.qweight_pool.ref(), w2.meta.ref(), scratch_h.ref(),
@@ -3460,37 +3316,6 @@ void HtrW11Kernels::b1_sh_w1w3_swiglu_rht128_f16(const htr::HrxContext& ctx,
   ctx.dispatch(mod_b1_fusions_, "htr_w11_b1_sh_w1w3_swiglu_rht128_k20",
                static_cast<uint32_t>(sh_w1.M / 128), 1u, 1u,
                rf, 10, &c, sizeof(c), 128u, 1u, 1u);
-}
-
-void HtrW11Kernels::f2_wqa_wkv_t64_sk(const htr::HrxContext& ctx,
-                                      const htr::HrxBuffer& q_out, const htr::HrxBuffer& k_out,
-                                      const htr::HrxBuffer& x_q_i8, const htr::HrxBuffer& x_k_i8,
-                                      const HtrW11Linear& wq_a, const HtrW11Linear& wkv, int T,
-                                      int q_ab_slot, int k_ab_slot, int sk) const {
-  const htr::HrxBuffer& as_q = (q_ab_slot == 1) ? ms_as1_ : (q_ab_slot == 2 ? ms_as2_ : iu8_ascale_);
-  const htr::HrxBuffer& ab_q = (q_ab_slot == 1) ? ms_ab1_ : (q_ab_slot == 2 ? ms_ab2_ : iu8_abias_);
-  const htr::HrxBuffer& as_k = (k_ab_slot == 1) ? ms_as1_ : (k_ab_slot == 2 ? ms_as2_ : iu8_ascale_);
-  const htr::HrxBuffer& ab_k = (k_ab_slot == 1) ? ms_ab1_ : (k_ab_slot == 2 ? ms_ab2_ : iu8_abias_);
-  const int k64_ps = (wq_a.N / 64) / sk;
-  struct __attribute__((packed)) F2SkC { int32_t T, Mq, Mk, N, sk_pack; }
-      c{T, wq_a.M, wkv.M, wq_a.N, (k64_ps << 16) | sk};
-  const size_t pk_off = static_cast<size_t>(sk) * static_cast<size_t>(T) * static_cast<size_t>(wq_a.M) * 4u;
-  hrx_buffer_ref_t f2r[10] = {
-      wq_a.qweight.ref(), x_q_i8.ref(), as_q.ref(), ab_q.ref(), sk_partial_f32_.ref(0),
-      wkv.qweight.ref(),  x_k_i8.ref(), as_k.ref(), ab_k.ref(), sk_partial_f32_.ref(pk_off)};
-  ctx.dispatch(mod_f2_w6_, "htr_w11_f2_wqa_wkv_t64_soa_k20_sk",
-               static_cast<uint32_t>((wq_a.M + wkv.M) / 128), static_cast<uint32_t>((T + 63) / 64),
-               static_cast<uint32_t>(sk), f2r, 10, &c, sizeof(c), 256u, 1u, 1u);
-  struct __attribute__((packed)) SkfC { int32_t M, SK, os, bf16; };
-  SkfC fq{wq_a.M, sk, wq_a.M, 1}, fk{wkv.M, sk, wkv.M, 1};
-  hrx_buffer_ref_t fqr[4] = {sk_partial_f32_.ref(0), wq_a.scales.ref(), wq_a.sv.ref(), q_out.ref()};
-  hrx_buffer_ref_t fkr[4] = {sk_partial_f32_.ref(pk_off), wkv.scales.ref(), wkv.sv.ref(), k_out.ref()};
-  ctx.dispatch(mod_dense_, "htr_w11_sk_finalize",
-               static_cast<uint32_t>(wq_a.M / 128), static_cast<uint32_t>(T), 1u,
-               fqr, 4, &fq, sizeof(fq), 32u, 1u, 1u);
-  ctx.dispatch(mod_dense_, "htr_w11_sk_finalize",
-               static_cast<uint32_t>(wkv.M / 128), static_cast<uint32_t>(T), 1u,
-               fkr, 4, &fk, sizeof(fk), 32u, 1u, 1u);
 }
 
 }  // namespace dsv41

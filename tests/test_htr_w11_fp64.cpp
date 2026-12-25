@@ -361,6 +361,36 @@ void load_linear_rows(const htr::ShardedSafetensors& st, const std::string& pref
 
 }  // namespace
 
+static void repack_htr_w11_to_wave32_soa_inplace(uint32_t* data, uint32_t mt, uint32_t nt, int k4) {
+  constexpr uint32_t GM = 4u, GN = 8u;
+  const uint32_t W = static_cast<uint32_t>(2 * k4);
+  const uint32_t Pk = ((W & 3u) == 0u) ? 1u : 2u;
+  const uint32_t Wg = W * Pk;
+  const uint32_t nb = Wg >> 2;
+  const uint32_t mg_words = GM * nt * W;
+  const uint32_t st_words = nb << 7;
+  const uint32_t row_words = nt * W;
+  std::vector<uint32_t> tmp(mg_words);
+  for (uint32_t mg = 0; mg < mt / GM; ++mg) {
+    uint32_t* base = data + static_cast<size_t>(mg) * mg_words;
+    for (uint32_t ng = 0; ng < nt / (GN * Pk); ++ng) {
+      uint32_t* dst = tmp.data() + static_cast<size_t>(ng) * st_words;
+      const uint32_t n0 = ng * (GN * Pk);
+      for (uint32_t ml = 0; ml < GM; ++ml) {
+        const uint32_t* srow = base + static_cast<size_t>(ml) * row_words + static_cast<size_t>(n0) * W;
+        for (uint32_t nl = 0; nl < GN; ++nl) {
+          const uint32_t lane = (ml << 3) | nl;
+          const uint32_t* slane = srow + static_cast<size_t>(nl) * Wg;
+          for (uint32_t b = 0; b < nb; ++b) {
+            std::memcpy(dst + (b << 7) + (lane << 2), slane + (b << 2), 16u);
+          }
+        }
+      }
+    }
+    std::memcpy(base, tmp.data(), static_cast<size_t>(mg_words) * sizeof(uint32_t));
+  }
+}
+
 int main() {
   htr::HrxOptions opts;
   opts.enable_npu = false;
@@ -745,8 +775,9 @@ int main() {
 
     // Step 9B: Direct T=512 c128_kswitch (blk=512) FP64 parity test across k4={4,5,6,8,10}.
     // Each of e=0..4 receives 198 pairs -> plan_gpu creates BOTH a cnt=128 chunk AND a cnt=70 chunk
-    // Tested both unfused (x_per_slot=0 on w13 + x_per_slot=1 on w2) and fused (w1w3_c128 + w2_c128).
+    // x_per_slot=0 on w13, x_per_slot=1 on w2.
     {
+      setenv("DSV41_IU8_MOE", "1", 1);
       constexpr int T = 1024, top_k = 2;
       const float swiglu_limit = 10.0f, route_scale = 1.5f;
       std::vector<uint16_t> x_h(size_t(T) * N13);
@@ -847,8 +878,7 @@ int main() {
         for (int m = 0; m < M2; ++m) ref.push_back(acc[m]);
       }
 
-      // Run 1: unfused w13+w2 -> tests c128_kswitch blk=512 with BOTH x_per_slot=0 AND x_per_slot=1
-      setenv("DSV41_NO_FUSED_W1W3", "1", 1);
+      // w13 + w2: tests c128_kswitch blk=512 with BOTH x_per_slot=0 AND x_per_slot=1
       std::memset(by.host_ptr(), 0, y_init.size() * 4);
       k.moe_routed_prefill(ctx, by, bx, layer, bids, bwts, bsxr, bmid, bh, bout,
                            T, top_k, swiglu_limit, route_scale, /*overwrite_y=*/true);
@@ -858,26 +888,84 @@ int main() {
         const auto* py = static_cast<const float*>(by.host_ptr());
         for (int t : sample_t)
           for (int m = 0; m < M2; ++m) got.push_back(double(py[size_t(t) * M2 + m]));
-        if (!check_gate("moe_c128_w512 unfused (x_per_slot=0+1) T=1024", compare_f64(got, ref), 0.999, 5e-2)) ++fails;
+        if (!check_gate("moe_c128_w512 (x_per_slot=0+1) T=1024", compare_f64(got, ref), 0.999, 5e-2)) ++fails;
       }
-
-      // Run 2: fused w1w3_c128 (Step 9A) + w2 c128_w512 (Step 9B, x_per_slot=1)
-      unsetenv("DSV41_NO_FUSED_W1W3");
-      std::memset(by.host_ptr(), 0, y_init.size() * 4);
-      k.moe_routed_prefill(ctx, by, bx, layer, bids, bwts, bsxr, bmid, bh, bout,
-                           T, top_k, swiglu_limit, route_scale, /*overwrite_y=*/true);
-      ctx.sync();
-      {
-        std::vector<double> got;
-        const auto* py = static_cast<const float*>(by.host_ptr());
-        for (int t : sample_t)
-          for (int m = 0; m < M2; ++m) got.push_back(double(py[size_t(t) * M2 + m]));
-        if (!check_gate("moe_c128_w1024+w512 fused w1w3+w2 T=1024", compare_f64(got, ref), 0.999, 5e-2)) ++fails;
+    }
+    // Packed-layout MoE: real experts at k4 4/5/6/8/10, synthetic 7 and (w2 only) 12.
+    {
+      constexpr int EE = 7, T = 2048, top_k = 2; const float lim = 10.0f, rs = 1.5f;
+      auto p13 = pool13; auto p2 = pool2; auto m13 = meta13; auto m2 = meta2;
+      m13[6 * 2] = meta13[5 * 2]; m13[6 * 2 + 1] = meta13[5 * 2 + 1];  // w13 has no k4=12
+      const int kk13[EE] = {4, 5, 6, 8, 10, 7, 7}, kk2[EE] = {4, 5, 6, 8, 10, 7, 12};
+      for (int e = 0; e < EE; ++e) {
+        if (e != 6) repack_htr_w11_to_wave32_soa_inplace(reinterpret_cast<uint32_t*>(p13.data() + m13[e * 2]), M13 / 16, N13 / 16, kk13[e]);
+        repack_htr_w11_to_wave32_soa_inplace(reinterpret_cast<uint32_t*>(p2.data() + m2[e * 2]), M2 / 16, N2 / 16, kk2[e]);
       }
+      std::memcpy(layer.w13.qweight_pool.host_ptr(), p13.data(), p13.size() * 4);
+      std::memcpy(layer.w2.qweight_pool.host_ptr(), p2.data(), p2.size() * 4);
+      std::memcpy(layer.w13.meta.host_ptr(), m13.data(), m13.size() * 8);
+      layer.w13.is_soa = layer.w2.is_soa = true;
+      auto bx = ctx.alloc_buffer(size_t(T) * N13 * 2, true, true);
+      auto bids = ctx.alloc_buffer(size_t(T) * top_k * 4, true, true), bwts = ctx.alloc_buffer(size_t(T) * top_k * 4, true, true);
+      auto by = ctx.alloc_buffer(size_t(T) * M2 * 4, true, true);
+      auto bsxr = ctx.alloc_buffer(size_t(T) * (N13 + 256) * 2, true, false);
+      auto bmid = ctx.alloc_buffer(size_t(T) * top_k * M13 * 4, true, false);
+      auto bh = ctx.alloc_buffer(size_t(T) * top_k * N2 * 2, true, false);
+      auto bout = ctx.alloc_buffer(size_t(T) * top_k * M2 * 4, true, false);
+      const int cnts[EE] = {1000, 800, 700, 577, 576, 300, 143};
+      std::vector<double> all_ref, all_got[2]; double worst[2] = {0, 0};
+      const char* names[2] = {"INT8", "FP16"}; const char* mode[2] = {"1", "0"};
+      std::vector<double> ke[2], kr[2]; for (int m = 0; m < 2; ++m) { ke[m].assign(EE, 0); kr[m].assign(EE, 0); }
+      for (int rot = 0; rot < EE; ++rot) {
+        std::vector<int32_t> pairs, ids(size_t(T) * top_k); std::vector<float> wts(size_t(T) * top_k);
+        for (int e = 0; e < EE; ++e) for (int c = 0; c < cnts[(e + rot) % EE]; ++c) pairs.push_back(e);
+        std::vector<int> perm(T); for (int t = 0; t < T; ++t) perm[t] = t;
+        std::mt19937 rg(500 + rot); std::shuffle(perm.begin(), perm.end(), rg);
+        for (int t = 0; t < T; ++t) { ids[perm[t] * 2] = pairs[t]; ids[perm[t] * 2 + 1] = pairs[T + t]; wts[t * 2] = 0.6f; wts[t * 2 + 1] = 0.4f; }
+        std::vector<uint16_t> x_h(size_t(T) * N13); fill_rand_bf16(x_h, 9300 + rot, 0.2f);
+        std::memcpy(bx.host_ptr(), x_h.data(), x_h.size() * 2);
+        std::memcpy(bids.host_ptr(), ids.data(), ids.size() * 4); std::memcpy(bwts.host_ptr(), wts.data(), wts.size() * 4);
+        std::vector<int> st;  // first and last token of each expert: full group and tail group
+        for (int e = 0; e < EE; ++e) { int f = -1, l = -1; for (int t = 0; t < T; ++t) if (ids[t * 2] == e || ids[t * 2 + 1] == e) { if (f < 0) f = t; l = t; } st.push_back(f); st.push_back(l); }
+        std::vector<double> ref(st.size() * M2, 0.0);
+        for (int q = 0; q < int(st.size()); ++q) {
+          const int t = st[q]; std::vector<double> xt(N13);
+          for (int n = 0; n < N13; ++n) xt[n] = double(bf16_to_f32(x_h[size_t(t) * N13 + n]));
+          for (int s = 0; s < top_k; ++s) {
+            const int e = ids[t * 2 + s]; const double rw = double(wts[t * 2 + s]) * double(rs);
+            auto mid = linear_f64_via_rht(xt, pool13.data() + m13[e * 2], sc13_all.data() + size_t(e) * M13, su13_h.data(), sv13_all.data() + size_t(e) * (M13 / 8), 1, M13, N13, kk13[e]);
+            std::vector<double> h(N2);
+            for (int i = 0; i < N2; ++i) { double g = std::min(mid[i], double(lim)), u = std::clamp(mid[N2 + i], -double(lim), double(lim)); h[i] = (g / (1.0 + std::exp(-g))) * u; }
+            auto oe = linear_f64_via_rht(h, pool2.data() + meta2[e * 2], sc2_all.data() + size_t(e) * M2, su2_all.data() + size_t(e) * (N2 / 8), sv2_all.data() + size_t(e) * (M2 / 8), 1, M2, N2, kk2[e]);
+            for (int m = 0; m < M2; ++m) ref[size_t(q) * M2 + m] += oe[m] * rw;
+          }
+        }
+        all_ref.insert(all_ref.end(), ref.begin(), ref.end());
+        for (int a = 0; a < 2; ++a) {
+          setenv("DSV41_IU8_MOE", mode[a], 1); std::memset(by.host_ptr(), 0, size_t(T) * M2 * 4);
+          k.moe_routed_prefill(ctx, by, bx, layer, bids, bwts, bsxr, bmid, bh, bout, T, top_k, lim, rs, true); ctx.sync();
+          const float* py = static_cast<const float*>(by.host_ptr());
+          for (int q = 0; q < int(st.size()); ++q) {
+            double e2 = 0, r2 = 0;
+            for (int m = 0; m < M2; ++m) { const double g = py[size_t(st[q]) * M2 + m], r = ref[size_t(q) * M2 + m]; all_got[a].push_back(g); e2 += (g - r) * (g - r); r2 += r * r; }
+            const double rl = std::sqrt(e2 / r2); worst[a] = std::max(worst[a], std::isfinite(rl) ? rl : 1e9); ke[a][q / 2] += e2; kr[a][q / 2] += r2;
+          }
+        }
+      }
+      for (int a = 0; a < 2; ++a) {
+        if (!check_gate((std::string("packed MoE ") + names[a]).c_str(), compare_f64(all_got[a], all_ref), 0.999, a ? 5e-3 : 5e-2)) ++fails;
+        std::printf("  worst token %.3e | by w2 k4:", worst[a]); for (int e = 0; e < EE; ++e) std::printf(" k%d %.2e", kk2[e], std::sqrt(ke[a][e] / kr[a][e])); std::puts("");
+      }
+      unsetenv("DSV41_IU8_MOE");
     }
   }
 
   // Step 5C: Direct FP64 parity verification for ALL 3 t256_iu8 kernels (k16, k20, woa8_k16).
+  // Each case runs INT8, then FP16 (packed weights for k16, as the engine loads them).
+  for (const bool fp : {false, true}) {
+  setenv("DSV41_IU8_DENSE", fp ? "0" : "1", 1);
+  const std::string tag = fp ? "t256_f16" : "t256_iu8";
+  const double tol = fp ? 5e-3 : 5e-2;
   {
     // 1) htr_w11_qraw_wmma_t256_iu8_k20: wq_a [1280 x 5120] at T=4096 (16*10 = 160 WGs >= 160)
     const int M = 1280, N = 5120, k4 = 20, T = 4096;
@@ -910,7 +998,7 @@ int main() {
     const auto* py = static_cast<const uint16_t*>(by.host_ptr());
     for (size_t i = 0; i < sample_t.size(); ++i)
       for (int m = 0; m < M; ++m) got[i * M + m] = double(bf16_to_f32(py[size_t(sample_t[i]) * M + m]));
-    if (!check_gate("t256_iu8 k20 wq_a [1280x5120] T=4096", compare_f64(got, ref), 0.9999, 5e-2)) ++fails;
+    if (!check_gate((tag + " k20 wq_a [1280x5120] T=4096").c_str(), compare_f64(got, ref), 0.9999, tol)) ++fails;
   }
   {
     // 2) htr_w11_qraw_wmma_t256_iu8_k16: wq_b [5120 x 1280] at T=1024 (4*40 = 160 WGs >= 160)
@@ -923,6 +1011,7 @@ int main() {
     w.su      = ctx.alloc_buffer(su.size(), true, true);
     w.sv      = ctx.alloc_buffer(sv.size(), true, true);
     std::memcpy(w.qweight.host_ptr(), qw.data(), qw.size() * 4);
+    if (fp) { repack_htr_w11_to_wave32_soa_inplace(static_cast<uint32_t*>(w.qweight.host_ptr()), M / 16, N / 16, k4); w.is_soa = true; }
     std::memcpy(w.scales.host_ptr(),  sc.data(), sc.size() * 2);
     std::memcpy(w.su.host_ptr(),      su.data(), su.size());
     std::memcpy(w.sv.host_ptr(),      sv.data(), sv.size());
@@ -951,8 +1040,8 @@ int main() {
         got_f[i * M + m] = double(pyf[size_t(sample_t[i]) * M + m]);
       }
     }
-    if (!check_gate("t256_iu8 k16 bf16 [5120x1280] T=1024", compare_f64(got_b, ref), 0.9999, 5e-2)) ++fails;
-    if (!check_gate("t256_iu8 k16 f32  [5120x1280] T=1024", compare_f64(got_f, ref), 0.9999, 5e-2)) ++fails;
+    if (!check_gate((tag + " k16 bf16 [5120x1280] T=1024").c_str(), compare_f64(got_b, ref), 0.9999, tol)) ++fails;
+    if (!check_gate((tag + " k16 f32  [5120x1280] T=1024").c_str(), compare_f64(got_f, ref), 0.9999, tol)) ++fails;
   }
   {
     // 3) htr_w11_woa8_qraw_wmma_t256_iu8_k16: [8 x 1024 x 4096] at T=768 (3*8*8 = 192 WGs >= 160)
@@ -983,6 +1072,11 @@ int main() {
     wp.su      = ctx.alloc_buffer(sua.size(), true, true);
     wp.sv      = ctx.alloc_buffer(sva.size(), true, true);
     std::memcpy(wp.qweight.host_ptr(), qwa.data(), qwa.size() * 4);
+    if (fp) {
+      for (int g = 0; g < G; ++g)
+        repack_htr_w11_to_wave32_soa_inplace(static_cast<uint32_t*>(wp.qweight.host_ptr()) + g * qw_g_elems, Mt, Nt, k4);
+      wp.is_soa = true;
+    }
     std::memcpy(wp.scales.host_ptr(),  sca.data(), sca.size() * 2);
     std::memcpy(wp.su.host_ptr(),      sua.data(), sua.size());
     std::memcpy(wp.sv.host_ptr(),      sva.data(), sva.size());
@@ -1013,7 +1107,7 @@ int main() {
         }
       }
     }
-    if (!check_gate("t256_iu8 woa8 k16 [8x1024x4096] T=768", compare_f64(got, ref), 0.9999, 5e-2)) ++fails;
+    if (!check_gate((tag + " woa8 k16 [8x1024x4096] T=768").c_str(), compare_f64(got, ref), 0.9999, tol)) ++fails;
 
     // Step 7A: Direct FP64 parity for woa_8group_packed_inv_rope (T=256, start_pos=137)
     {
@@ -1030,7 +1124,7 @@ int main() {
       }
       auto bxr = ctx.alloc_buffer(xr_h.size() * 2, true, true);
       auto byr = ctx.alloc_buffer(size_t(Tr) * G * Mg * 2, true, true);
-      auto bsxr = ctx.alloc_buffer(size_t(Tr) * G * (Ng + 256), true, false);
+      auto bsxr = ctx.alloc_buffer(size_t(Tr) * G * (Ng + 256) * 2, true, false);
       auto bcos = ctx.alloc_buffer(rcos.size() * 4, true, true);
       auto bsin = ctx.alloc_buffer(rsin.size() * 4, true, true);
       std::memcpy(bxr.host_ptr(), xr_h.data(), xr_h.size() * 2);
@@ -1071,9 +1165,11 @@ int main() {
           }
         }
       }
-      if (!check_gate("woa8_inv_rope_iu8 k16 [8x1024x4096] T=256", compare_f64(got_r, ref_r), 0.9999, 5e-2)) ++fails;
+      if (!check_gate((tag + " woa8 inv_rope [8x1024x4096] T=256").c_str(), compare_f64(got_r, ref_r), 0.9999, tol)) ++fails;
     }
   }
+  }
+  unsetenv("DSV41_IU8_DENSE");
 
   std::printf("TOTAL FAILURES: %d\n", fails);
   return fails == 0 ? 0 : 1;

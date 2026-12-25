@@ -2,6 +2,12 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
+## Unreleased
+
+- **Prefill runs in FP16 by default:** new FP16 kernels for the MoE and dense layers replace INT8. Against an FP64 reference, each layer's error drops from 1.1-2.0% to about 0.17%. An 11,264-token prompt takes about 4% longer than with INT8, and prompts under 300 tokens about 20% longer. `DSV41_IU8_WMMA=1` brings INT8 back.
+- **Faster long-prompt attention, on by default:** same output, bit for bit. It also no longer risks reading an earlier prompt's history when two prompts have the same length (only possible before with `DSV41_USE_COMP_BF16=1`, which is gone).
+- **Prefill work reaches the GPU sooner:** submitting it in small groups makes prefill 4-10% faster in both formats, with identical output.
+
 ## 0.0.5 — 2026-12-24
 
 - **Chats running together no longer mix up their context:** with drafting on and two to four requests generating at once, many layers used the last request's choice of which earlier context to read for every request. Prompts over about 512 tokens could get wrong facts or numbers, at any temperature. Versions 0.0.2 to 0.0.4 have this bug. 0.0.4 listed it as a wording change at temperature 0, which understated it.

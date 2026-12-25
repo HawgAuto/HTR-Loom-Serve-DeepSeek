@@ -58,9 +58,6 @@ HOT_V96_EXACT = {
     "htr_w11_moe_qraw_wmma_iu8_soa_kswitch",
     "htr_w11_moe_qraw_wmma_iu8_c128_soa_kswitch",
     "htr_w11_moe_qraw_wmma_iu8_c256_soa_kswitch",
-    "htr_w11_moe_w1w3_swiglu_rht128_iu8_soa_kswitch",
-    "htr_w11_moe_w1w3_swiglu_rht128_iu8_c128_soa_kswitch",
-    "htr_w11_moe_w1w3_swiglu_rht128_iu8_c256_w32_soa_kswitch",
     "htr_w11_moe_t16_soa_iu8",
     "htr_w11_moe_m3_32x128_soa_iu8",
     "htr_w11_soa_moe_gemv_kswitch",
@@ -139,7 +136,7 @@ for ei, off in enumerate(offs):
             bad_v192 += 1
             print(f"BAD_VGPR_CLIFF_192: {nm} vgpr={vg_i} (>192)")
         if dump_pat != "--summary" and (
-            nm in HOT_V96_EXACT or nm in HOT_V192_EXACT or "w1w3_swiglu_rht128_iu8_c256_soa" in nm
+            nm in HOT_V96_EXACT or nm in HOT_V192_EXACT
         ):
             kb = sym_sizes.get(nm, 0) / 1024.0
             print(f"META {nm[:60]:60s} vgpr={vg:>3s} sgpr={sg:>3s} lds={ld:>5s} text={kb:6.1f}KiB w={wf}")

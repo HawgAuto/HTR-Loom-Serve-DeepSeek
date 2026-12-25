@@ -714,6 +714,7 @@ void HrxContext::dispatch(const HrxModule& mod, const std::string& kernel_name,
   HRX_CHECK(hrx_stream_dispatch(stream_, mod.handle(), exp.ordinal, &cfg,
                                 constants, constants_size, bindings,
                                 binding_count, HRX_DISPATCH_FLAG_NONE));
+  if (flush_every_ > 0 && ++since_flush_ >= flush_every_) { since_flush_ = 0; flush(); }
 }
 
 void HrxContext::barrier() const {
