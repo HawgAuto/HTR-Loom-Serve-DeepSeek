@@ -1,5 +1,6 @@
 """FP16 MoE prefill kernels on the packed weight layout. Writes kernels/htr_w11_moe_f16.loom."""
 from gen_htr_w11_loom import *
+from gen_moe_few import FEW_K4, FEW_MAX
 
 
 def main(path):
@@ -100,6 +101,16 @@ def main(path):
         e.insn(f"{wh_s} = v_readfirstlane_b32 {wh_v}")
         e.insn(f"{il_s} = v_readfirstlane_b32 {il_v}")
         e.insn(f"{k4_s} = s_and_b32 {il_s}, {e.s_mov(0xFF, f'{p}sff')}")
+        if lo == 0:   # groups this small belong to the kernels in htr_w11_moe_few
+            big = e.tmp(f"{p}big"); fk = e.tmp(f"{p}fk"); fb = e.tmp(f"{p}fb"); nf = e.tmp(f"{p}nf")
+            e.insn(f"{big} = s_cmp_gt_u32 {cnt_s}, {e.s_mov(FEW_MAX, f'{p}sfew')}")
+            e.insn(f"low.cond_br {big}, ^{p}_mine, ^{p}_few : reg<amdgpu.scc>")
+            e.label(f"^{p}_few")
+            e.insn(f"{fk} = s_lshr_b32 {e.s_mov(sum(1 << k for k in FEW_K4), f'{p}sfk')}, {k4_s}")
+            e.insn(f"{fb} = s_and_b32 {fk}, {qs1}")
+            e.insn(f"{nf} = s_cmp_eq_i32 {fb}, {qs0}")
+            e.insn(f"low.cond_br {nf}, ^{p}_mine, ^{p}_exit : reg<amdgpu.scc>")
+            e.label(f"^{p}_mine")
         bo_lo = e.tmp(f"{p}bolo"); bo_h0 = e.tmp(f"{p}boh0"); bo_h1 = e.tmp(f"{p}boh1"); bo_hi = e.tmp(f"{p}bohi")
         e.insn(f"{bo_lo} = s_lshl_b32 {wl_s}, {qs2}")
         e.insn(f"{bo_h0} = s_lshr_b32 {wl_s}, {qs30}")
@@ -661,6 +672,16 @@ def main(path):
         e.insn(f"{wh_s} = v_readfirstlane_b32 {wh_v}")
         e.insn(f"{il_s} = v_readfirstlane_b32 {il_v}")
         e.insn(f"{k4_s} = s_and_b32 {il_s}, {e.s_mov(0xFF, f'{p}sff')}")
+        if lo == 0:   # groups this small belong to the kernels in htr_w11_moe_few
+            big = e.tmp(f"{p}big"); fk = e.tmp(f"{p}fk"); fb = e.tmp(f"{p}fb"); nf = e.tmp(f"{p}nf")
+            e.insn(f"{big} = s_cmp_gt_u32 {cnt_s}, {e.s_mov(FEW_MAX, f'{p}sfew')}")
+            e.insn(f"low.cond_br {big}, ^{p}_mine, ^{p}_few : reg<amdgpu.scc>")
+            e.label(f"^{p}_few")
+            e.insn(f"{fk} = s_lshr_b32 {e.s_mov(sum(1 << k for k in FEW_K4), f'{p}sfk')}, {k4_s}")
+            e.insn(f"{fb} = s_and_b32 {fk}, {qs1}")
+            e.insn(f"{nf} = s_cmp_eq_i32 {fb}, {qs0}")
+            e.insn(f"low.cond_br {nf}, ^{p}_mine, ^{p}_exit : reg<amdgpu.scc>")
+            e.label(f"^{p}_mine")
         bo_lo = e.tmp(f"{p}bolo"); bo_h0 = e.tmp(f"{p}boh0"); bo_h1 = e.tmp(f"{p}boh1"); bo_hi = e.tmp(f"{p}bohi")
         e.insn(f"{bo_lo} = s_lshl_b32 {wl_s}, {qs2}")
         e.insn(f"{bo_h0} = s_lshr_b32 {wl_s}, {qs30}")

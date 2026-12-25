@@ -26,6 +26,7 @@ GENERATORS = {
     "gen_dsv41_fullbox_sh_loom.py": ["dsv41_fullbox_sh"],
     "gen_dsv41_prefill_loom.py": ["dsv41_prefill"],
     "gen_moe_f16.py": ["htr_w11_moe_f16"],
+    "gen_moe_few.py": ["htr_w11_moe_few"],
     "gen_dense_f16.py": ["htr_w11_dense_f16"],
     "gen_gumbel_argmax_loom.py": ["htr_w11_gumbel_argmax"],
     "gen_htr_w11_loom.py": ["htr_w11_rht128", "htr_w11_dense", "htr_w11_moe"],

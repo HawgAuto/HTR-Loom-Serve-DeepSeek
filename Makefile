@@ -36,6 +36,7 @@ LOOM_SRCS := \
 	kernels/htr_w11_dense_f16.loom \
 	kernels/htr_w11_moe.loom \
 	kernels/htr_w11_moe_f16.loom \
+	kernels/htr_w11_moe_few.loom \
 	kernels/dsv41_prefill.loom \
 	kernels/dsv41_fullbox_sh.loom \
 	kernels/dsv41_idx_loom.loom \
@@ -87,7 +88,7 @@ all: hsaco server
 help:
 	@echo "Targets:"
 	@echo "  all      GPU code objects + build/dsv41-loom-serve (default)"
-	@echo "  hsaco    GPU code objects only (19 Loom + 4 HIP modules)"
+	@echo "  hsaco    GPU code objects only (20 Loom + 4 HIP modules)"
 	@echo "  server   build/dsv41-loom-serve only"
 	@echo "  xdna     optional XDNA2 NPU shared-expert binaries"
 	@echo "  tests    test and benchmark binaries"
@@ -162,6 +163,7 @@ tests: \
 	$(BUILD)/test_dsv41_verify_batch \
 	$(BUILD)/test_dsv41_server \
 	$(BUILD)/test_dsv41_vision \
+	$(BUILD)/test_prefill_rope_batch \
 	$(BUILD)/bench_prefill_depths \
 	$(BUILD)/bench_decode
 
@@ -215,6 +217,9 @@ $(BUILD)/test_dsv41_npu_shared: tests/test_dsv41_npu_shared.cpp $(BUILD)/hrx_ctx
 
 $(BUILD)/test_dsv41_vision: tests/test_dsv41_vision.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_vision.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/dsv41_vision.o $(LDFLAGS) -o $@
+
+$(BUILD)/test_prefill_rope_batch: tests/test_prefill_rope_batch.cpp $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_prefill_batch_repro: tests/test_prefill_batch_repro.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@

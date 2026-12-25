@@ -55,7 +55,7 @@ These are the useful ones. The source reads many more switches for kernel debugg
 | `DSV41_EMBED_SSD_CACHE` | `1` | `0` keeps the whole embedding table in RAM (about 1.1 GiB more) |
 | `DSV41_ROPE_CW` | `1` from 128K context | Compute rotary embeddings without a lookup table |
 | `DSV41_NO_DENSE_SK` | `0` | `1` makes single-token and batched verify use the same summation order |
-| `DSV41_IU8_WMMA` | `0` | `1` runs prefill with the INT8 kernels: about 4% faster on an 11K-token prompt, 10% at 2K and 20% under 300 tokens, with 7 to 12 times the rounding error per layer |
+| `DSV41_IU8_WMMA` | `0` | `1` runs prefill with the INT8 kernels: about 3% faster on prompts over 2K tokens, and slower under 1K, with 7 to 12 times the rounding error per layer |
 | `DSV41_IU8_MOE`, `DSV41_IU8_DENSE` | follow `DSV41_IU8_WMMA` | The same choice for the MoE layers or the dense layers alone |
 | `DSV41_NO_COMP_BF16` | `0` | `1` turns off the faster long-prompt attention kernel. The output is identical |
 | `DSV41_PROFILE` | `0` | Print timing details |

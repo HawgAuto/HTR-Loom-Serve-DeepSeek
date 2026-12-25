@@ -11,6 +11,43 @@ Before comparing numbers:
 
 The charts in the main README are drawn from the 1.65 bpw tables by [`assets/charts.py`](../assets/charts.py).
 
+## Short-prefill optimization, unreleased after `53f8c66`
+
+Model: `DeepSeek-V4.1-Flash-1214-HTR-W1.1`. These are single-prompt FP16 engine timings, not HTTP latency or batched aggregate throughput. Engram and drafting are off, prefix reuse is absent, decoder tail remains 256, max prefill chunk is 4,096. The paired harness calls the release engine's `prefill_slot`, alternating the old and new paths in one process on the same text; it does not alter GPU submission. Each row is the median of 14 measured prompts after warmup. Do not compare these absolute rates with a different prompt corpus.
+
+| Prompt tokens | Before ms | After ms | Before tok/s | After tok/s | Throughput gain |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 332.7 | 251.2 | 192 | 255 | 32.4% |
+| 100 | 472.1 | 355.2 | 212 | 282 | 32.9% |
+| 128 | 500.9 | 399.1 | 256 | 321 | 25.5% |
+| 200 | 686.3 | 547.6 | 291 | 365 | 25.3% |
+| 256 | 765.3 | 613.6 | 335 | 417 | 24.7% |
+| 384 | 833.2 | 718.1 | 461 | 535 | 16.0% |
+| 512 | 914.4 | 808.8 | 560 | 633 | 13.1% |
+| 600 | 988.7 | 889.5 | 607 | 675 | 11.2% |
+| 1,024 | 1,227.6 | 1,137.4 | 834 | 900 | 7.9% |
+| 1,536 | 1,595.1 | 1,495.6 | 963 | 1,027 | 6.7% |
+| 2,048 | 1,912.2 | 1,819.5 | 1,071 | 1,126 | 5.1% |
+| 4,096 | 3,150.7 | 3,066.8 | 1,300 | 1,336 | 2.7% |
+
+Memory clock was 1,000 MHz for all 3,739 samples with GPU activity above 50%; maximum sampled temperature was 73°C. Host power settings were not changed.
+
+What changed:
+- Experts with 1–6 tokens use new FP16 dot-product kernels instead of padding to a 16-token matrix operation. Packed weights are loaded in contiguous stripes. On an isolated real layer, groups of one token improve from about 110 to 210 GB/s of effective weight reads; the advantage shrinks as groups grow.
+- Dense matrices choose 32-, 64-, 128- or 256-token workgroups to avoid leaving most of the GPU idle. The smaller blocks reuse the same arithmetic and summation order.
+- The batch path now uses the same fused inverse rotary/input transform as the single-prompt FP16 path, removing an extra BF16 rounding step. Short batched prompts match much more closely; this is not a claim that all full-model batch shapes are bit-identical.
+
+Correctness:
+- Old/new single-prompt logits matched byte for byte in all 150 comparisons at the tested lengths from 128 through 4,096 (15 per length, including warmup).
+- The 64- and 100-token paths change rounding. On 58 real text prompts per length with Engram on and 17 known next tokens scored, loss changed by −0.0042 ± 0.0122 and −0.0022 ± 0.0080 respectively (paired approximate 95% intervals). No measurable degradation was found in that sample; it is not proof of universal quality equivalence.
+- The new small-group MoE output has relative L2 error 0.001691 against FP64, and matches the large-group kernels byte for byte in the regression test. Dense block-size comparisons also have zero differing bytes.
+
+A separate release-binary sweep using the synthetic token IDs from `bench_prefill_depths`, max chunk 11,264, gives FP16 about 316 / 753 / 747 / 949 / 1,201 / 1,567 tok/s at 100 / 512 / 600 / 1,024 / 2,048 / 11,264 tokens. This is a different workload, not the after column of the paired table. At 100 tokens FP16 is about 10% faster than INT8; at 11,264 it remains about 3% slower.
+
+Short-prompt processing still does not reach long-prompt throughput. The measured 100-token prompts touched 85–106 experts per layer and read an estimated 24.6–29.2 GB of packed MoE weights across the model. That is a substantial fixed cost even when each expert sees only one or two tokens. These figures are observed routing counts, not a uniform-routing estimate.
+
+Shortening the decoder tail to 128 was also tested, but is **not enabled**: it saves additional time by doing less model work and changes the output distribution. In the 58-prompt 512-token sample, loss was 1.3179 with tail 128 versus 1.3060 with tail 256 and 1.2961 with all layers. That tradeoff is separate from the kernel gains above.
+
 ## 1.65 bpw, commit `f5534b5`
 
 ### HTTP server, one request at a time

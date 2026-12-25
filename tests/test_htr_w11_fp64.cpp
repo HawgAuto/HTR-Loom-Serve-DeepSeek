@@ -956,6 +956,48 @@ int main() {
         if (!check_gate((std::string("packed MoE ") + names[a]).c_str(), compare_f64(all_got[a], all_ref), 0.999, a ? 5e-3 : 5e-2)) ++fails;
         std::printf("  worst token %.3e | by w2 k4:", worst[a]); for (int e = 0; e < EE; ++e) std::printf(" k%d %.2e", kk2[e], std::sqrt(ke[a][e] / kr[a][e])); std::puts("");
       }
+
+      // Groups of 1 to 6 tokens at every k4. 64 tokens alone, then 16 copies of them: groups 16 times larger use other
+      // kernels, and every copy must match the first run bit for bit.
+      setenv("DSV41_IU8_MOE", "0", 1);
+      {
+        constexpr int S = 64, R = 16; std::vector<double> got, want; size_t diff = 0;
+        for (int rot = 0; rot < 2 * EE; ++rot) {
+          const int small[2][EE] = {{1, 2, 3, 4, 5, 49, 64}, {2, 3, 4, 5, 6, 44, 64}};
+          std::vector<int32_t> pairs, ids(size_t(S) * top_k); std::vector<float> wts(size_t(S) * top_k); std::vector<int> cnt(EE);
+          for (int e = 0; e < EE; ++e) { cnt[e] = small[rot / EE][(e + rot) % EE]; pairs.insert(pairs.end(), size_t(cnt[e]), e); }
+          for (int t = 0; t < S; ++t) { const int q = (t * 37) % S; ids[q * 2] = pairs[t]; ids[q * 2 + 1] = pairs[S + t]; wts[t * 2] = 0.6f; wts[t * 2 + 1] = 0.4f; }
+          std::vector<uint16_t> x_h(size_t(S) * N13); fill_rand_bf16(x_h, 9500 + rot, 0.2f);
+          std::vector<float> first;
+          for (int copies : {1, R}) {
+            for (int c = 0; c < copies; ++c) {
+              std::memcpy(static_cast<uint16_t*>(bx.host_ptr()) + size_t(c) * S * N13, x_h.data(), x_h.size() * 2);
+              std::memcpy(static_cast<int32_t*>(bids.host_ptr()) + size_t(c) * S * top_k, ids.data(), ids.size() * 4);
+              std::memcpy(static_cast<float*>(bwts.host_ptr()) + size_t(c) * S * top_k, wts.data(), wts.size() * 4);
+            }
+            std::memset(by.host_ptr(), 0, size_t(copies) * S * M2 * 4);
+            k.moe_routed_prefill(ctx, by, bx, layer, bids, bwts, bsxr, bmid, bh, bout, copies * S, top_k, lim, rs, true); ctx.sync();
+            const float* py = static_cast<const float*>(by.host_ptr());
+            if (copies == 1) first.assign(py, py + size_t(S) * M2);
+            else for (int c = 0; c < copies; ++c) for (size_t i = 0; i < first.size(); ++i) diff += std::memcmp(&first[i], &py[size_t(c) * first.size() + i], 4) != 0;
+          }
+          for (int t = 0; t < S; ++t) {
+            if (std::min(cnt[ids[t * 2]], cnt[ids[t * 2 + 1]]) > 6) continue;
+            std::vector<double> xt(N13), acc(M2, 0.0); for (int n = 0; n < N13; ++n) xt[n] = double(bf16_to_f32(x_h[size_t(t) * N13 + n]));
+            for (int s = 0; s < top_k; ++s) {
+              const int e = ids[t * 2 + s]; const double rw = double(wts[t * 2 + s]) * double(rs);
+              auto mid = linear_f64_via_rht(xt, pool13.data() + m13[e * 2], sc13_all.data() + size_t(e) * M13, su13_h.data(), sv13_all.data() + size_t(e) * (M13 / 8), 1, M13, N13, kk13[e]);
+              std::vector<double> h(N2);
+              for (int i = 0; i < N2; ++i) { double g = std::min(mid[i], double(lim)), u = std::clamp(mid[N2 + i], -double(lim), double(lim)); h[i] = (g / (1.0 + std::exp(-g))) * u; }
+              auto oe = linear_f64_via_rht(h, pool2.data() + meta2[e * 2], sc2_all.data() + size_t(e) * M2, su2_all.data() + size_t(e) * (N2 / 8), sv2_all.data() + size_t(e) * (M2 / 8), 1, M2, N2, kk2[e]);
+              for (int m = 0; m < M2; ++m) acc[m] += oe[m] * rw;
+            }
+            for (int m = 0; m < M2; ++m) { got.push_back(first[size_t(t) * M2 + m]); want.push_back(acc[m]); }
+          }
+        }
+        if (!check_gate("packed MoE FP16, groups of 1-6 tokens", compare_f64(got, want), 0.999, 5e-3)) ++fails;
+        std::printf("[%s] same token in small and large MoE groups: %zu values differ\n", diff ? "FAIL" : "PASS", diff); if (diff) ++fails;
+      }
       unsetenv("DSV41_IU8_MOE");
     }
   }
@@ -966,6 +1008,17 @@ int main() {
   setenv("DSV41_IU8_DENSE", fp ? "0" : "1", 1);
   const std::string tag = fp ? "t256_f16" : "t256_iu8";
   const double tol = fp ? 5e-3 : 5e-2;
+  // The first few tokens alone run with smaller token blocks. They must match the long run bit for bit.
+  auto same_alone = [&](const char* what, const htr::HrxBuffer& y, size_t row_bytes, auto run) {
+    if (!fp) return;
+    const std::vector<uint8_t> want(static_cast<const uint8_t*>(y.host_ptr()), static_cast<const uint8_t*>(y.host_ptr()) + 300 * row_bytes);
+    size_t diff = 0;
+    for (int n : {49, 64, 100, 129, 200, 256, 300}) {
+      std::memset(y.host_ptr(), 0, size_t(n) * row_bytes); run(n); ctx.sync();
+      const auto* g = static_cast<const uint8_t*>(y.host_ptr()); for (size_t i = 0; i < size_t(n) * row_bytes; ++i) diff += g[i] != want[i];
+    }
+    std::printf("[%s] %s: 49 to 300 tokens alone vs in a long prompt, %zu bytes differ\n", diff ? "FAIL" : "PASS", what, diff); if (diff) ++fails;
+  };
   {
     // 1) htr_w11_qraw_wmma_t256_iu8_k20: wq_a [1280 x 5120] at T=4096 (16*10 = 160 WGs >= 160)
     const int M = 1280, N = 5120, k4 = 20, T = 4096;
@@ -999,6 +1052,7 @@ int main() {
     for (size_t i = 0; i < sample_t.size(); ++i)
       for (int m = 0; m < M; ++m) got[i * M + m] = double(bf16_to_f32(py[size_t(sample_t[i]) * M + m]));
     if (!check_gate((tag + " k20 wq_a [1280x5120] T=4096").c_str(), compare_f64(got, ref), 0.9999, tol)) ++fails;
+    same_alone("wq_a", by, size_t(M) * 2, [&](int n) { k.dense_linear(ctx, by, 0, bx, 0, w, bsx, bsy, n, true); });
   }
   {
     // 2) htr_w11_qraw_wmma_t256_iu8_k16: wq_b [5120 x 1280] at T=1024 (4*40 = 160 WGs >= 160)
@@ -1042,6 +1096,8 @@ int main() {
     }
     if (!check_gate((tag + " k16 bf16 [5120x1280] T=1024").c_str(), compare_f64(got_b, ref), 0.9999, tol)) ++fails;
     if (!check_gate((tag + " k16 f32  [5120x1280] T=1024").c_str(), compare_f64(got_f, ref), 0.9999, tol)) ++fails;
+    same_alone("wq_b bf16", by_b, size_t(M) * 2, [&](int n) { k.dense_linear(ctx, by_b, 0, bx, 0, w, bsx, bsy, n, true); });
+    same_alone("wq_b f32", by_f, size_t(M) * 4, [&](int n) { k.dense_linear(ctx, by_f, 0, bx, 0, w, bsx, bsy, n, false); });
   }
   {
     // 3) htr_w11_woa8_qraw_wmma_t256_iu8_k16: [8 x 1024 x 4096] at T=768 (3*8*8 = 192 WGs >= 160)
@@ -1108,6 +1164,7 @@ int main() {
       }
     }
     if (!check_gate((tag + " woa8 k16 [8x1024x4096] T=768").c_str(), compare_f64(got, ref), 0.9999, tol)) ++fails;
+    same_alone("wo_a", by, size_t(G) * Mg * 2, [&](int n) { k.woa_8group_packed(ctx, by, bx, wp, bsx, bsy, n); });
 
     // Step 7A: Direct FP64 parity for woa_8group_packed_inv_rope (T=256, start_pos=137)
     {

@@ -5,7 +5,7 @@
 | Target | Builds |
 |---|---|
 | `make all` | GPU kernels and the server |
-| `make hsaco` | GPU kernels only: 19 Loom and 4 HIP modules |
+| `make hsaco` | GPU kernels only: 20 Loom and 4 HIP modules |
 | `make server` | `build/dsv41-loom-serve` |
 | `make xdna` | Optional NPU binaries |
 | `make tests` | Tests and benchmarks |

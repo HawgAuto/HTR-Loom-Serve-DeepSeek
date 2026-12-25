@@ -3026,12 +3026,11 @@ void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
     }
   }
 
-  // 3. Attention (rotates the queries itself), then undo the rotation on the output.
+  // 3. Attention (rotates the queries itself). The caller undoes the rotation on the output.
   ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, q_off, b_q_, q_off, *win_buf, WIN, /*win_is_ring=*/false, win_base,
                                comp_kv, comp_idx, cidx_off, n_sel, lw.attn_sink, &rcos, &rsin,
                                T, H, HD, /*rope_dim=*/-Config::ROPE_DIM, pos0, attn_scale, 0, 0,
                                win_buf_off, comp_off, false, comp_len);
-  ops_.q_rope_inplace_loom(*ctx_, b_attn_o_, rcos, rsin, T, H, HD, pos0, /*inverse=*/true, q_off);
 }
 
 // L00..L19 over the concatenated rows of several sequences. Only attention looks at sequence boundaries.
@@ -3114,7 +3113,22 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
     }
 
     if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
-    dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, total_T);
+    {
+      const int rope_idx = (Config::compress_ratio(l) == 0) ? 0 : 1;
+      const auto& rcos = aux.b_rope_cos_f32[rope_idx];
+      const auto& rsin = aux.b_rope_sin_f32[rope_idx];
+      std::vector<HtrW11Kernels::RopeSpan> spans;
+      for (const auto& q : seqs) spans.push_back({q.t_off, q.len, q.pos0});
+      if (!lw.wo_a_packed.valid() ||
+          !htr_.woa_8group_packed_inv_rope_batch(*ctx_, b_oa_, b_attn_o_, lw.wo_a_packed, b_htr_sx_, rcos, rsin, total_T, spans)) {
+        constexpr int H = Config::NUM_HEADS, HD = Config::HEAD_DIM;
+        for (const auto& q : seqs) {
+          ops_.q_rope_inplace_loom(*ctx_, b_attn_o_, rcos, rsin, q.len, H, HD, q.pos0, /*inverse=*/true,
+                                   static_cast<size_t>(q.t_off) * H * HD * sizeof(uint16_t));
+        }
+        dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, total_T);
+      }
+    }
     if (do_prof) pr.woa += prof_ms(*ctx_, pt0);
     htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, total_T, true);
     if (do_prof) pr.wob += prof_ms(*ctx_, pt0);

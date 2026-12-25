@@ -505,6 +505,7 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
     t4_num_grp_ = ctx.alloc_buffer(16u * 4u, false, false);
   }
   mod_moe_f16_ = ctx.load_hsaco(kernel_dir + "/htr_w11_moe_f16.hsaco");
+  mod_moe_few_ = ctx.load_hsaco(kernel_dir + "/htr_w11_moe_few.hsaco");
   mod_dense_f16_ = ctx.load_hsaco(kernel_dir + "/htr_w11_dense_f16.hsaco");
   for (const char* s : {"fused64", "fused256", "s64", "g256"})
     (void)mod_moe_f16_.get_export(std::string("htr_w11_moe_f16_") + s + "_soa_kswitch");
@@ -822,12 +823,22 @@ static bool force_sk1_override() {
 }
 
 // Fewest prompt tokens for the FP16 256-token kernels; shorter chunks use the 16-token ones.
+// Up to 48 tokens belong to decoding and draft checks, which have their own kernels.
 static int f16_dense_min_t() {
   static const int v = []() {
     const char* e = std::getenv("DSV41_F16_DENSE_MIN_T");
-    return (e && *e) ? std::max(1, std::atoi(e)) : 128;
+    return (e && *e) ? std::max(1, std::atoi(e)) : 49;
   }();
   return v;
+}
+
+// Tokens per workgroup. Dispatches run one after another, so a matrix must split into enough workgroups to fill the GPU:
+// the largest block that does decodes the weights least often. The result is the same for every block size.
+static int f16_dense_block(int row_blocks, int T, bool soa) {
+  const int want = soa ? 40 : 15;
+  for (int b = 256; b > 32; b /= 2)
+    if (row_blocks * ((T + b - 1) / b) >= want) return b;
+  return 32;
 }
 
 // Even chunks of whole 512-token steps that fit max_t tokens of scratch.
@@ -838,7 +849,7 @@ static int f16_dense_chunk(int T, int max_t) {
   return std::min(max_t, ((T + n - 1) / n + 511) & ~511);
 }
 
-bool HtrW11Kernels::dense_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
+bool HtrW11Kernels::dense_f16_blocks(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
                                    const htr::HrxBuffer& x_bf16, size_t x_off, const HtrW11Linear& w,
                                    const htr::HrxBuffer& scratch_x, int T, bool out_bf16, int x_stride) const {
   const bool have = w.k4 == 20 || (w.k4 == 16 && w.is_soa);
@@ -847,7 +858,8 @@ bool HtrW11Kernels::dense_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuf
   const int max_t = static_cast<int>(std::min<size_t>(scratch_x.size() / row_x, 16384));
   if (max_t < std::min(T, 512)) return false;
   const int chunk = f16_dense_chunk(T, max_t);
-  const std::string name = std::string("htr_w11_f16_dense_t256_") + (w.is_soa ? "soa_" : "") + "k" +
+  const int blk = f16_dense_block(w.M / 256, std::min(T, chunk), w.is_soa);
+  const std::string name = "htr_w11_f16_dense_t" + std::to_string(blk) + "_" + (w.is_soa ? "soa_" : "") + "k" +
                            std::to_string(w.k4) + (out_bf16 ? "" : "_f32");
   if (x_stride <= 0) x_stride = w.N;
   for (int t0 = 0; t0 < T; t0 += chunk) {
@@ -858,16 +870,16 @@ bool HtrW11Kernels::dense_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuf
                  static_cast<uint32_t>(tc), 1u, rr, 3, &rc, sizeof(rc), 256u, 1u, 1u);
     hrx_buffer_ref_t r[5] = {w.qweight.ref(), scratch_x.ref(), w.scales.ref(), w.sv.ref(), y.ref(y_off + size_t(t0) * row_y)};
     struct __attribute__((packed)) { int32_t T, M, N, x_stride, out_stride; } c{tc, w.M, w.N, w.N, w.M};
-    ctx.dispatch(mod_dense_f16_, name, static_cast<uint32_t>(w.M / 256 * 2), static_cast<uint32_t>((tc + 511) / 512), 1u,
+    ctx.dispatch(mod_dense_f16_, name, static_cast<uint32_t>(w.M / 256 * 2), static_cast<uint32_t>((tc + 2 * blk - 1) / (2 * blk)), 1u,
                  r, 5, &c, sizeof(c), 512u, 1u, 1u);
   }
   return true;
 }
 
-bool HtrW11Kernels::woa8_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
+bool HtrW11Kernels::woa8_f16_blocks(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
                                   const HtrW11Woa8Packed& wp, const htr::HrxBuffer& scratch_x, int T,
                                   int x_stride, int y_stride, const htr::HrxBuffer* rope_cos,
-                                  const htr::HrxBuffer* rope_sin, int start_pos) const {
+                                  const htr::HrxBuffer* rope_sin, const std::vector<RopeSpan>& spans) const {
   if (iu8_dense_enabled() || force_f16_woa8_ || T < f16_dense_min_t() || wp.k4 != 16 || !wp.is_soa || (wp.M_g % 256) != 0)
     return false;
   const int rot_stride = wp.N_g + 128;
@@ -876,20 +888,25 @@ bool HtrW11Kernels::woa8_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuff
   const int chunk = f16_dense_chunk(T, max_t);
   for (int t0 = 0; t0 < T; t0 += chunk) {
     const int tc = std::min(T - t0, chunk);
-    hrx_buffer_ref_t rr[5] = {x_bf16.ref(size_t(t0) * size_t(x_stride) * 2u), wp.su.ref(), scratch_x.ref()};
-    struct __attribute__((packed)) { Woa8Rht128Consts c; int32_t start_pos; } rc{
-        {wp.N_g, x_stride, rot_stride, tc * rot_stride, static_cast<int32_t>(wp.group_su_bytes)}, start_pos + t0};
-    if (rope_cos) { rr[3] = rope_cos->ref(); rr[4] = rope_sin->ref(); }
-    ctx.dispatch(rope_cos ? mod_dense_f16_ : mod_rht_,
-                 rope_cos ? "htr_w11_f16_woa8_inv_rope_rht128" : "htr_w11_woa8_rht128_bf16_to_f16",
-                 static_cast<uint32_t>((wp.N_g / 128 + 7) / 8), static_cast<uint32_t>(tc), 8u,
-                 rr, rope_cos ? 5 : 3, &rc, rope_cos ? sizeof(rc) : sizeof(rc.c), 256u, 1u, 1u);
+    for (const RopeSpan& s : rope_cos ? spans : std::vector<RopeSpan>{{0, T, 0}}) {
+      const int a = std::max(t0, s.t0), n = std::min(t0 + tc, s.t0 + s.len) - a;
+      if (n <= 0) continue;
+      hrx_buffer_ref_t rr[5] = {x_bf16.ref(size_t(a) * size_t(x_stride) * 2u), wp.su.ref(), scratch_x.ref(size_t(a - t0) * size_t(rot_stride) * 2u)};
+      struct __attribute__((packed)) { Woa8Rht128Consts c; int32_t start_pos; } rc{
+          {wp.N_g, x_stride, rot_stride, tc * rot_stride, static_cast<int32_t>(wp.group_su_bytes)}, s.pos0 + a - s.t0};
+      if (rope_cos) { rr[3] = rope_cos->ref(); rr[4] = rope_sin->ref(); }
+      ctx.dispatch(rope_cos ? mod_dense_f16_ : mod_rht_,
+                   rope_cos ? "htr_w11_f16_woa8_inv_rope_rht128" : "htr_w11_woa8_rht128_bf16_to_f16",
+                   static_cast<uint32_t>((wp.N_g / 128 + 7) / 8), static_cast<uint32_t>(n), 8u,
+                   rr, rope_cos ? 5 : 3, &rc, rope_cos ? sizeof(rc) : sizeof(rc.c), 256u, 1u, 1u);
+    }
     hrx_buffer_ref_t r[5] = {wp.qweight.ref(), scratch_x.ref(), wp.scales.ref(), wp.sv.ref(),
                              y_bf16.ref(size_t(t0) * size_t(y_stride) * 2u)};
     Woa8QrawWmmaConsts c{tc, wp.M_g, wp.N_g, rot_stride, y_stride, static_cast<int32_t>(wp.group_qw_bytes),
                          static_cast<int32_t>(wp.group_sc_bytes), static_cast<int32_t>(wp.group_sv_bytes)};
-    ctx.dispatch(mod_dense_f16_, "htr_w11_f16_woa8_t256_soa_k16", static_cast<uint32_t>(wp.M_g / 256 * 2),
-                 static_cast<uint32_t>((tc + 511) / 512), 8u, r, 5, &c, sizeof(c), 512u, 1u, 1u);
+    const int blk = f16_dense_block(wp.M_g / 256 * 8, tc, true);
+    ctx.dispatch(mod_dense_f16_, "htr_w11_f16_woa8_t" + std::to_string(blk) + "_soa_k16", static_cast<uint32_t>(wp.M_g / 256 * 2),
+                 static_cast<uint32_t>((tc + 2 * blk - 1) / (2 * blk)), 8u, r, 5, &c, sizeof(c), 512u, 1u, 1u);
   }
   return true;
 }
@@ -909,7 +926,7 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
   if ((w.M % 128) != 0 || (w.N % 128) != 0) {
     throw std::runtime_error("HtrW11Kernels::dense_linear: M and N must be multiples of 128");
   }
-  if (dense_f16_t256(ctx, y, y_off, x_bf16, x_off, w, scratch_x, T, out_bf16, x_stride_override)) return;
+  if (dense_f16_blocks(ctx, y, y_off, x_bf16, x_off, w, scratch_x, T, out_bf16, x_stride_override)) return;
 
   const bool soa_pf_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_pf_) || (w.k4 == 16 && has_soa_k16_pf_));
   const bool soa_gv_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_) || (w.k4 == 16 && has_soa_k16_));
@@ -1694,7 +1711,7 @@ void HtrW11Kernels::woa_8group_packed(const htr::HrxContext& ctx,
   const size_t row_bytes_xrot = size_t(8) * size_t(x_rot_stride) * 2u;
   const size_t row_bytes_y = size_t(y_row_stride) * 2u;
 
-  if (woa8_f16_t256(ctx, y_bf16, x_bf16, wp, scratch_x, T, x_in_stride, y_row_stride)) return;
+  if (woa8_f16_blocks(ctx, y_bf16, x_bf16, wp, scratch_x, T, x_in_stride, y_row_stride)) return;
   const htr::HrxBuffer* xrot_buf = nullptr;
   size_t cap_bytes = 0u;
   const size_t sx_sz = scratch_x.size();
@@ -2307,6 +2324,15 @@ bool HtrW11Kernels::can_fuse_inv_rope(const HtrW11Woa8Packed& wp, int T) const {
                              : wp.is_soa && (wp.M_g % 256) == 0 && T >= f16_dense_min_t();
 }
 
+bool HtrW11Kernels::woa_8group_packed_inv_rope_batch(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16,
+                                                    const htr::HrxBuffer& x_bf16, const HtrW11Woa8Packed& wp,
+                                                    const htr::HrxBuffer& scratch_x, const htr::HrxBuffer& rope_cos_f32,
+                                                    const htr::HrxBuffer& rope_sin_f32, int T,
+                                                    const std::vector<RopeSpan>& spans) const {
+  return !iu8_dense_enabled() && can_fuse_inv_rope(wp, T) &&
+         woa8_f16_blocks(ctx, y_bf16, x_bf16, wp, scratch_x, T, 8 * wp.N_g, 8 * wp.M_g, &rope_cos_f32, &rope_sin_f32, spans);
+}
+
 bool HtrW11Kernels::use_iu8_dense() const {
   return iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ && !force_f16_woa8_;
 }
@@ -2519,8 +2545,8 @@ void HtrW11Kernels::woa_8group_packed_inv_rope(const htr::HrxContext& ctx,
                                               int x_in_stride_override,
                                               int y_row_stride_override) const {
   if (T <= 0) return;
-  if (woa8_f16_t256(ctx, y_bf16, x_bf16, wp, scratch_x, T, x_in_stride_override > 0 ? x_in_stride_override : 8 * wp.N_g,
-                    y_row_stride_override > 0 ? y_row_stride_override : 8 * wp.M_g, &rope_cos_f32, &rope_sin_f32, start_pos)) return;
+  if (woa8_f16_blocks(ctx, y_bf16, x_bf16, wp, scratch_x, T, x_in_stride_override > 0 ? x_in_stride_override : 8 * wp.N_g,
+                      y_row_stride_override > 0 ? y_row_stride_override : 8 * wp.M_g, &rope_cos_f32, &rope_sin_f32, {{0, T, start_pos}})) return;
   if (!ready_ || !woa8_ready_ || !iu8_ready_ || !has_woa8_inv_rope_ ||
       !iu8_dense_enabled() || !wp.valid() || wp.k4 != 16 || (wp.N_g & 511) != 0) {
     throw std::runtime_error("HtrW11Kernels::woa_8group_packed_inv_rope: unsupported config");
@@ -2688,7 +2714,8 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
         ctx.dispatch(mod_moe_, "htr_w11_moe_plan_gpu", 1u, 1u, 1u, prefs, 7, &pc, sizeof(pc), 512u, 1u, 1u);
         const uint32_t max_g = static_cast<uint32_t>(
             std::min(chunk_pairs, (size_t(kGrp - 1) * size_t(E) + chunk_pairs + kGrp - 1) / kGrp));
-        // Each step has one kernel for groups of up to 64 tokens and one for larger groups; both skip the other's groups.
+        // Each step has one kernel per group size (up to 6, 64 and 256 tokens); each skips the others' groups.
+        // All three add in the same order, so a token's result does not depend on the group it lands in.
         auto refs = [&](const HtrW11MoePool& w, const htr::HrxBuffer& in, const htr::HrxBuffer& out) {
           return std::array<hrx_buffer_ref_t, 13>{
               w.qweight_pool.ref(), w.meta.ref(), in.ref(), plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
@@ -2697,10 +2724,14 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
         };
         struct __attribute__((packed)) FusedConsts { int32_t M, N, per_slot; uint32_t limit; } fc{w13.M, N_in, 0, limit_bits};
         const auto r1 = refs(w13, scratch_x_rot, scratch_h);  // w1/w3, SwiGLU and the rotation for w2
+        ctx.dispatch(mod_moe_few_, "htr_w11_moe_f16_fused_few_soa_kswitch", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
+                     r1.data(), 13, &fc, sizeof(fc), 32u, 1u, 1u);
         for (const char* s : {"htr_w11_moe_f16_fused64_soa_kswitch", "htr_w11_moe_f16_fused256_soa_kswitch"})
           ctx.dispatch(mod_moe_f16_, s, static_cast<uint32_t>(w13.M / 256), max_g, 1u, r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
         const auto r2 = refs(w2, scratch_h, scratch_out);
         MoeDedupConsts dc{M2, N2, 1};
+        ctx.dispatch(mod_moe_few_, "htr_w11_moe_f16_few_soa_kswitch", static_cast<uint32_t>(M2 / 256), max_g, 1u,
+                     r2.data(), 12, &dc, sizeof(dc), 32u, 1u, 1u);
         ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_s64_soa_kswitch", static_cast<uint32_t>(M2 / 128), max_g, 1u,
                      r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
         ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_g256_soa_kswitch", static_cast<uint32_t>(M2 / 256), max_g, 1u,

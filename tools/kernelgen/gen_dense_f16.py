@@ -137,12 +137,12 @@ def main(path):
     e.emit("amdgpu.target<gfx1151> @htr_gfx1151 {subgroup_size = 32}")
     e.emit()
 
-    def emit_dense(k4, soa, f32=False, groups=False):
+    def emit_dense(k4, soa, f32=False, groups=False, hi=256):
         """One dense matrix (or the 8 grouped attention-output matrices), k4 = 16 or 20, packed or original weight layout.
         16 waves: 2 blocks of 128 rows x 8 tiles of 16 rows. LDS: weights 16 KiB at 0, two activation buffers after it."""
-        name = "htr_w11_f16_" + ("woa8" if groups else "dense") + f"_t256_{'soa_' if soa else ''}k{k4}" + ("_f32" if f32 else "")
-        p = f"d{k4}{'s' if soa else 'a'}{'f' if f32 else 'b'}{'g' if groups else ''}"
-        hi = 256; buf_size = hi * 80; NX = 4; NC = 16
+        name = "htr_w11_f16_" + ("woa8" if groups else "dense") + f"_t{hi}_{'soa_' if soa else ''}k{k4}" + ("_f32" if f32 else "")
+        p = f"d{hi}_{k4}{'s' if soa else 'a'}{'f' if f32 else 'b'}{'g' if groups else ''}"
+        buf_size = max(hi, 64) * 80; NX = max(1, hi // 64); NC = hi // 16
         W = 2 * k4; tile_b = W * 4
         ptrs = ["qw", "x", "scales", "sv", "out"]
         ints = ["T", "M", "N", "x_stride", "out_stride"] + (["qw_g", "sc_g", "sv_g"] if groups else [])
@@ -158,7 +158,7 @@ def main(path):
         qv0 = e.v_mov(0, f"{p}v0")
         qs0, qs1, qs2, qs3, qs4, qs5, qs7, qs8, qs9, qs10 = (e.s_mov(n, f"{p}s{n}") for n in (0, 1, 2, 3, 4, 5, 7, 8, 9, 10))
         # two neighbouring token blocks share each weight block, so the second one finds the weights in cache
-        t0_s = I("t0", f"s_lshl_b32 {I('tb', f's_or_b32 ' + I('tb0', f's_lshl_b32 %by_t, {qs1}') + ', ' + I('tb1', f's_and_b32 %bx_t, {qs1}'))}, {qs8}")
+        t0_s = I("t0", f"s_lshl_b32 {I('tb', f's_or_b32 ' + I('tb0', f's_lshl_b32 %by_t, {qs1}') + ', ' + I('tb1', f's_and_b32 %bx_t, {qs1}'))}, {e.s_mov(hi.bit_length() - 1, f'{p}shb')}")
         bx0 = I("bx0", f"s_lshr_b32 %bx_t, {qs1}")
         e.insn(f"low.cond_br {I('run', f's_cmp_lt_u32 {t0_s}, %T')}, ^{p}_run, ^{p}_exit : reg<amdgpu.scc>")
         e.label(f"^{p}_run")
@@ -341,7 +341,7 @@ def main(path):
             ep = ", ".join(args([ac_o[c] if c < n_ch else z8 for c in range(NC)], "vgpr x8") + args([e.s_mov(n_ch, f"{lp}nch")], "sgpr"))
             e.insn(f"low.br ^{p}_ep_ent({ep})")
 
-        modes = (64, 128, 256)
+        modes = {32: (16, 32), 64: (16, 32, 48, 64), 128: (64, 96, 128), 256: (64, 128, 256)}[hi]
         for m in modes[:-1]:
             e.insn(f"low.cond_br {I(f'fit{m}', f's_cmp_lt_u32 {cnt_s}, ' + e.s_mov(m + 1, f'{p}lim{m}'))}, ^{p}_{m}_ent, ^{p}_gt{m} : reg<amdgpu.scc>")
             e.label(f"^{p}_gt{m}")
@@ -449,11 +449,12 @@ def main(path):
         e.emit(f"      : (vector<1xi32>, i32, i32, i32, {', '.join(['buffer'] * len(ptrs) + ['i32'] * len(ints))})")
         e.emit("  kernel.return\n}\n")
 
-    for f32 in (False, True):
-        emit_dense(20, soa=False, f32=f32)
-        emit_dense(20, soa=True, f32=f32)
-        emit_dense(16, soa=True, f32=f32)
-    emit_dense(16, soa=True, groups=True)
+    for hi in (256, 128, 64, 32):
+        for f32 in (False, True):
+            emit_dense(20, soa=False, f32=f32, hi=hi)
+            emit_dense(20, soa=True, f32=f32, hi=hi)
+            emit_dense(16, soa=True, f32=f32, hi=hi)
+        emit_dense(16, soa=True, groups=True, hi=hi)
     emit_woa8_inv_rope(e)
 
     with open(path, "w") as f:

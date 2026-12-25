@@ -118,6 +118,13 @@ class HtrW11Kernels {
   bool use_iu8_dense() const;
   // True when woa_8group_packed_inv_rope can take T tokens (FP16 or INT8).
   bool can_fuse_inv_rope(const HtrW11Woa8Packed& wp, int T) const;
+  // Rows of one sequence inside a shared batch: first row, row count, position of the first row.
+  struct RopeSpan { int t0, len, pos0; };
+  // FP16 only: the same step for a batch of sequences, bit-identical to running each one alone. False if it does not apply.
+  bool woa_8group_packed_inv_rope_batch(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
+                                        const HtrW11Woa8Packed& wp, const htr::HrxBuffer& scratch_x,
+                                        const htr::HrxBuffer& rope_cos_f32, const htr::HrxBuffer& rope_sin_f32, int T,
+                                        const std::vector<RopeSpan>& spans) const;
 
   // Apply RHT-128 sign-flip + Walsh-Hadamard transform (block size 128, FP32 internal):
   //   out[t, :] = H_128(sign(su) * x[t, :]) / sqrt(128)   (exact placement verified vs wire.py)
@@ -322,15 +329,16 @@ class HtrW11Kernels {
   htr::HrxModule mod_b1_ring4_;
   htr::HrxModule mod_t64_soa_;
   htr::HrxModule mod_moe_f16_;
+  htr::HrxModule mod_moe_few_;
   htr::HrxModule mod_dense_f16_;
-  // FP16 prefill multiply, 256 tokens per workgroup. Return false when the matrix or T needs another path.
-  bool dense_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
+  // FP16 prefill multiply, 32 to 256 tokens per workgroup. Return false when the matrix or T needs another path.
+  bool dense_f16_blocks(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
                       const htr::HrxBuffer& x_bf16, size_t x_off, const HtrW11Linear& w,
                       const htr::HrxBuffer& scratch_x, int T, bool out_bf16, int x_stride) const;
-  bool woa8_f16_t256(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
-                     const HtrW11Woa8Packed& wp, const htr::HrxBuffer& scratch_x, int T,
-                     int x_stride, int y_stride, const htr::HrxBuffer* rope_cos = nullptr,
-                     const htr::HrxBuffer* rope_sin = nullptr, int start_pos = 0) const;
+  bool woa8_f16_blocks(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
+                       const HtrW11Woa8Packed& wp, const htr::HrxBuffer& scratch_x, int T, int x_stride, int y_stride,
+                       const htr::HrxBuffer* rope_cos = nullptr, const htr::HrxBuffer* rope_sin = nullptr,
+                       const std::vector<RopeSpan>& spans = {}) const;
   htr::HrxModule mod_dense_;
   htr::HrxModule mod_moe_;
   htr::HrxModule mod_ops_;
