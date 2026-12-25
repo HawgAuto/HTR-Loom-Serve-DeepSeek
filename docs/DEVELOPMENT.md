@@ -29,7 +29,7 @@ build/bench_decode "$DSV41_MODEL_DIR" prompt.ids 256 1 greedy -   # token IDs in
 build/bench_prefill_depths --no-engram --depths 512,1024,2048,4096
 ```
 
-Known numerical note (`TEST 3A`): In `test_dsv41_batch_graph`, `verify_slot(T=6)` uses single-accumulator `m16_k` while `T=1` uses split-K `dense_sk` (`sk_wg=2/4/8`). On one synthetic token (`row=2`, `pos=8`), the 1-ULP FP32 summation-order difference flips one top-6 MoE expert boundary (`cos=0.9815` vs `0.985` warning floor, exact top-1 token match `344==344`, all other 5 rows `0.99916–0.99995`). Running with `DSV41_NO_DENSE_SK=1` brings `row=2` to `cos=0.9913` (`PASS > 0.990`).
+`TEST 3A` compares six tokens checked together with six decoded one at a time. The two use different kernels, so they round differently, and a rounding difference can swap two experts with nearly equal router scores. Its test prompt is sensitive to this: decode compared with itself, after flipping a few history bits, can drop below 0.99. The test therefore accepts agreement with the plain decode run or any of eight nudged ones. `TEST 3A-LAYER` feeds both paths the same input at every layer and holds each layer to a tight limit.
 
 ## Changing kernels
 

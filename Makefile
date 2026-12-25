@@ -190,7 +190,7 @@ $(BUILD)/test_dsv41_e2e_phase1: tests/test_dsv41_e2e_phase1.cpp $(RT_OBJS) | $(B
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_dsv41_batch_graph: tests/test_dsv41_batch_graph.cpp $(RT_OBJS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+	$(CXX) $(CXXFLAGS) -fno-access-control $< $(RT_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_dsv41_verify_batch: tests/test_dsv41_verify_batch.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
