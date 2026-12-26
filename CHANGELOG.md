@@ -8,7 +8,10 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
 - **Faster short prompts:** about 33% faster at 64-100 tokens, 25% at 128-256, 12% at 512-600, 8% at 1,024 and 5% at 2,048. Output is bit-identical from 128 tokens up; shorter prompts round slightly differently, with the same accuracy.
   - On a short prompt most experts get only a few tokens. New MoE kernels handle experts with up to 6 tokens at up to twice the speed.
   - Dense layers now split their work to fill the GPU. Small matrices used to leave most of it idle.
-- **Prompts sharing a prefill step** match running alone again. FP16 rounded one attention step differently in a shared step; this was never in a release.
+- **Short prompts that arrive together are prefilled together:** 16 prompts of 65 tokens take 1.8 s instead of 4.6 s. Before, prompts under 128 tokens always ran one after another, and prompts of any length ran layers 20-39 one at a time.
+  - It now also happens with the prefix cache on, for new prompts under 384 tokens. With 8 short chats at once, the slowest first token came down from 1.8 s to 0.6 s. The first chat in such a group waits for the whole group.
+  - Each prompt gets the same answer, bit for bit, as when it runs alone. The exception is prompts over 256 tokens with drafting off, where the last layer rounds slightly differently. Prompts under 32 tokens still run on their own.
+  - Prompts of 32-127 tokens round slightly differently than in 0.0.5.
 - **Faster long-prompt attention, on by default:** same output, bit for bit. It also no longer risks reading an earlier prompt's history when two prompts have the same length (only possible before with `DSV41_USE_COMP_BF16=1`, which is gone).
 - **Prefill work reaches the GPU sooner:** submitting it in small groups makes prefill 4-10% faster in both formats, with identical output.
 

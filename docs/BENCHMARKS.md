@@ -48,6 +48,29 @@ Short-prompt processing still does not reach long-prompt throughput. The measure
 
 Shortening the decoder tail to 128 was also tested, but is **not enabled**: it saves additional time by doing less model work and changes the output distribution. In the 58-prompt 512-token sample, loss was 1.3179 with tail 128 versus 1.3060 with tail 256 and 1.2961 with all layers. That tradeoff is separate from the kernel gains above.
 
+## Short prompts prefilled together, unreleased
+
+`DeepSeek-V4.1-Flash-1214-HTR-W1.1`, FP16. Engine timings use real text (synthetic tokens in `TEST 6D`), the best of 3 runs, Engram and drafting on, max prefill chunk 4,096. "Alone" runs the same prompts one after another.
+
+| Prompts | Total tokens | Alone | Together | Gain |
+|---|---:|---:|---:|---:|
+| 16 x 35 tokens | 560 | 3,016 ms | 1,286 ms | 2.3x |
+| 16 x 65 | 1,040 | 4,313 ms | 1,940 ms | 2.2x |
+| 16 x 100 | 1,600 | 5,397 ms | 2,592 ms | 2.1x |
+| 8 x 200 | 1,600 | 4,158 ms | 2,542 ms | 1.6x |
+| 8 x 500 | 4,000 | 6,808 ms | 4,441 ms | 1.5x |
+| 4 x 1,000 on average | 4,000 | 4,759 ms | 3,778 ms | 1.3x |
+| 2 x 3,000 | 6,000 | 5,053 ms | 5,037 ms | 1.0x |
+
+Through the HTTP server with the prefix cache on (`--max-seqs 8`), all chats sent at once, median of 3 rounds:
+
+| Chats at once | Slowest first token, before | After |
+|---|---:|---:|
+| 8 very short questions | 1,813 ms | 599 ms |
+| 8 with 8 lines of context | 2,537 ms | 1,087 ms |
+| 8 with 30 lines of context | 4,093 ms | 2,340 ms |
+| 1 with 30 lines of context | 514 ms | 512 ms |
+
 ## 1.65 bpw, commit `f5534b5`
 
 ### HTTP server, one request at a time

@@ -381,6 +381,7 @@ struct EngineAux {
     int pos = -1;
   };
   std::vector<PrefillStash> pf_stash;
+  htr::HrxBuffer b_shared_mh;  // draft-model inputs of a shared step, [rows, 3 * HIDDEN_SIZE]
   // Chunked YOCO CED state for step_mixed_yoco (1 active chunked prefill job at a time).
   int mixed_ced_slot = -1;
   int mixed_ced_pos = 0;
@@ -1970,9 +1971,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
           htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, T, K) &&
           ops_.can_mhc_post_mixes_pre_chunked(T, D, weights_.layer(l + 1).hc_attn_fn);
       static const bool no_sh_w2_bf16 = env_flag_enabled("DSV41_NO_COMB6_BF16");
-      // Keep FP32 sh_w2 accumulation for short sequences (T < 128) so serial and mixed-length
-      // batched prefills match bit-for-bit; full comb6_bf16 stays active for all T >= 128.
-      sh_w2_bf16 = want_mhc_comb6 && !no_sh_w2_bf16 && ops_.has_mhc_post_comb6_bf16() && (T >= 128);
+      sh_w2_bf16 = want_mhc_comb6 && !no_sh_w2_bf16 && ops_.has_mhc_post_comb6_bf16();
       htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
       htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
       ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
@@ -2395,6 +2394,16 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   }
 
   auto& aux = get_aux(this);
+  if (prefix_len == 0 && T >= min_shared_prompt() && T < kMinSharedRows) {  // same path as in a shared step
+    PrefillItem it;
+    it.slot = slot;
+    it.tokens = tokens;
+    it.len = T;
+    it.last = true;
+    it.out_logits = out_logits;
+    prefill_step(&it, 1);
+    return;
+  }
   struct ClearHintGuard {
     EngineAux& a;
     ~ClearHintGuard() { a.next_engram_tails = nullptr; a.next_engram_n = 0; }
@@ -2874,7 +2883,7 @@ int Dsv41Engine::prefill_tail_len() const {
   return dspark_ready() ? std::max(ced_tail_, Config::SLIDING_WINDOW) : ced_tail_;
 }
 
-// Steps under kMinPrefillSlice tokens use the FP16 kernels, larger ones INT8. A prompt must not change precision
+// With INT8 on, steps under kMinPrefillSlice tokens still use the FP16 kernels. A prompt must not change precision
 // because of how busy the server is, so no slice, and no remainder it leaves behind, may be shorter than that.
 int Dsv41Engine::prefill_slice(int pos0, int rem, int room) const {
   if (rem <= room) return rem;
@@ -2885,13 +2894,17 @@ int Dsv41Engine::prefill_slice(int pos0, int rem, int room) const {
   return n;
 }
 
+// Shorter prompts run on their own: the decode kernels they use are faster for so few rows, but round differently.
+int Dsv41Engine::min_shared_prompt() const { return htr_.prefill_uses_int8() ? kMinPrefillSlice : 32; }
+
 int Dsv41Engine::prefill_chunk(int pos0, int rem, int room) const {
   const int n = prefill_slice(pos0, rem, room);
   return n > 0 ? n : std::min(rem, room);
 }
 
-// Attention for one sequence's rows of a shared encoder batch (L00..L19), starting at any position.
-void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
+// Attention for one sequence's rows of a shared step. L00..L19 can start at any position. L20..L39 take whole prompts,
+// or with `tail` the last rows of longer ones, whose window starts at the first of those rows.
+void Dsv41Engine::shared_attention(int l, const SharedSeq& q, bool tail) {
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int HD = Config::HEAD_DIM;
   constexpr int H = Config::NUM_HEADS;
@@ -2919,11 +2932,11 @@ void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
   //    which has to be read out of the ring before the new rows overwrite it.
   auto kv = b_kv_.alias_slice(kv_off, static_cast<size_t>(T) * HD * sizeof(uint16_t));
   ops_.kv_norm_rope_win_loom(*ctx_, kv, lw.kv_norm, rcos, rsin, win_pool, win_off,
-                             T, pos0, WIN, /*write_ring=*/pos0 == 0, Config::RMS_EPS);
+                             T, pos0, WIN, /*write_ring=*/tail || pos0 == 0, Config::RMS_EPS);
   const htr::HrxBuffer* win_buf = &b_kv_;
   size_t win_buf_off = kv_off;
-  int win_base = 0;
-  if (pos0 > 0) {
+  int win_base = tail ? pos0 : 0;
+  if (pos0 > 0 && !tail) {
     const int hist = std::min(pos0, WIN - 1);
     win_base = pos0 - hist;
     ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_pool, win_off, b_kv_, kv_off, hist, T, HD, win_base, WIN);
@@ -2945,8 +2958,9 @@ void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
     const size_t carry_off = slot * comp_carry_slot_bytes();
     auto x = b_x_.alias_slice(x_off, static_cast<size_t>(T) * D * sizeof(uint16_t));
 
-    if (lw.has_compressor) {
-      if (cr != 2) throw std::runtime_error("encoder batch: unexpected compress ratio");
+    if (lw.has_compressor && cr == 1) {
+      if (!tail) compress_l20(q.slot, pos0, T, q.t_off);
+    } else if (lw.has_compressor) {
       ops_.bf16_linear(*ctx_, b_comp_kv_f32_, 0, x, 0, lw.comp_wkv, 0, T, HD, D, false);
       ops_.bf16_linear(*ctx_, b_comp_sc_f32_, 0, x, 0, lw.comp_wgate, 0, T, HD, D, false);
       const int has_carry = pos0 & 1;
@@ -2990,7 +3004,7 @@ void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
     if (comp_len > 0) {
       comp_kv = &comp_kv_pool_[src];
       n_sel = std::min(comp_len, Config::INDEX_TOPK);
-      comp_idx = (comp_len <= Config::INDEX_TOPK) ? &aux.b_prefill_cids_cr2 : &b_comp_idxs_;
+      comp_idx = (comp_len > Config::INDEX_TOPK) ? &b_comp_idxs_ : (cr == 2) ? &aux.b_prefill_cids_cr2 : &aux.b_prefill_cids_cr1;
       if (comp_len > Config::INDEX_TOPK && lw.has_indexer) {
         const int strip = std::max(1, idx_strip_);
         const bool cm = comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE;
@@ -3026,16 +3040,47 @@ void Dsv41Engine::encoder_batch_attention(int l, const EncoderSeq& q) {
     }
   }
 
-  // 3. Attention (rotates the queries itself). The caller undoes the rotation on the output.
+  // 3. Attention. The caller undoes the rotation on the output.
+  if (tail) {
+    ops_.q_rope_inplace_loom(*ctx_, b_q_, rcos, rsin, T, H, HD, pos0, /*inverse=*/false, q_off);
+    ops_.sparse_attn_prefill_loom(*ctx_, b_attn_o_, q_off, b_q_, q_off, *win_buf, WIN, /*win_is_ring=*/false, win_base,
+                                  comp_kv, comp_idx, cidx_off, n_sel, lw.attn_sink, T, H, HD, pos0, attn_scale,
+                                  0, 0, win_buf_off, comp_off);
+    return;
+  }
   ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, q_off, b_q_, q_off, *win_buf, WIN, /*win_is_ring=*/false, win_base,
                                comp_kv, comp_idx, cidx_off, n_sel, lw.attn_sink, &rcos, &rsin,
                                T, H, HD, /*rope_dim=*/-Config::ROPE_DIM, pos0, attn_scale, 0, 0,
                                win_buf_off, comp_off, false, comp_len);
 }
 
-// L00..L19 over the concatenated rows of several sequences. Only attention looks at sequence boundaries.
-void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int total_T) {
+// Compressed KV of L20, which L20..L39 all read. b_x_ holds the layer's input rows, this sequence's from t_off.
+void Dsv41Engine::compress_l20(int slot, int pos0, int T, int t_off) {
+  constexpr int D = Config::HIDDEN_SIZE, HD = Config::HEAD_DIM;
+  const auto& lw = weights_.layer(20);
+  const int src = Config::kv_source_idx(20);
+  const size_t s = static_cast<size_t>(slot), pos = static_cast<size_t>(pos0);
+  ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, static_cast<size_t>(t_off) * D * sizeof(uint16_t),
+                   lw.comp_wkv, 0, T, HD, D, true);
+  ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw.comp_norm, T, HD, Config::RMS_EPS);
+  ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(src)], s * comp_kv_slot_bytes(src) + pos * Config::COMP_KV_SLOT_BYTES,
+                     b_comp_lat_, 0, b_cos_[1], T, HD, pos0, 1);
+  if (!lw.has_indexer_kv) return;
+  ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0, T, Config::INDEX_HEAD_DIM, HD, true);
+  ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(src)], s * idx_k_slot_bytes(src) + pos * Config::IDX_K_SLOT_BYTES,
+                                b_idx_k_tmp_, 0, lw.idx_k_norm, b_cos_[1], T, pos0, 1, Config::RMS_EPS);
+}
+
+// Layers l0..l1-1 over the concatenated rows of several sequences. Only attention looks at sequence boundaries.
+void Dsv41Engine::forward_shared(const std::vector<SharedSeq>& seqs, int total_T, int l0, int l1, bool tail) {
   const PrefillSubmit submit(*ctx_, total_T);
+  // Small steps use the same kernels as large ones, so a prompt's answer does not depend on what it shares a step with.
+  struct PrefillKernels {
+    HtrW11Kernels& h;
+    Dsv41OpsHrx& o;
+    PrefillKernels(HtrW11Kernels& h_, Dsv41OpsHrx& o_) : h(h_), o(o_) { h.set_prefill_kernels(true); o.set_prefill_kernels(true); }
+    ~PrefillKernels() { h.set_prefill_kernels(false); o.set_prefill_kernels(false); }
+  } prefill_kernels(htr_, ops_);
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int QLR = Config::Q_LORA_RANK;
   constexpr int INTER = Config::MOE_INTER_SIZE;
@@ -3051,21 +3096,30 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
   std::chrono::steady_clock::time_point pt0;
   if (do_prof) pr.reset(total_T);
 
-  auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
+  const int cr = Config::compress_ratio(l1 - 1);
+  auto* cids = static_cast<int32_t*>((cr == 2 ? aux.b_prefill_cids_cr2 : aux.b_prefill_cids_cr1).host_ptr());
   for (const auto& q : seqs) {
-    const int comp_len = (q.pos0 + q.len) / 2;
+    const int comp_len = (q.pos0 + q.len) / cr;
     if (comp_len <= 0 || comp_len > Config::INDEX_TOPK) continue;
     int32_t* base = cids + static_cast<size_t>(q.t_off) * Config::INDEX_TOPK;
     for (int t = 0; t < q.len; ++t) {
-      const int clen = std::min(comp_len, (q.pos0 + t + 1) / 2);
+      const int clen = std::min(comp_len, (q.pos0 + t + 1) / cr);
       int32_t* row = base + static_cast<size_t>(t) * comp_len;
       for (int j = 0; j < comp_len; ++j) row[j] = (j < clen) ? j : -1;
     }
   }
 
-  for (int l = 0; l < 20; ++l) {
+  constexpr size_t kMhRow = static_cast<size_t>(3 * D) * sizeof(uint16_t);
+  for (int l = l0; l < l1; ++l) {
     const auto& lw = weights_.layer(l);
-    const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0);
+    if (const int ti = dspark_ready() ? dspark_target_idx(l) : -1; ti >= 0) {
+      const size_t need = static_cast<size_t>(total_T) * kMhRow;
+      if (aux.b_shared_mh.size() < need) { ctx_->sync(); aux.b_shared_mh = ctx_->alloc_buffer(need, true, true); }
+      for (const auto& q : seqs) {
+        dspark_->capture_main_h(*ctx_, b_h_, q.len, ti, q.t_off, &aux.b_shared_mh, static_cast<size_t>(q.t_off) * kMhRow);
+      }
+    }
+    const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0) && !(tail && l == l0);
     const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
 
     if (do_prof) {
@@ -3109,7 +3163,7 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
     if (do_prof) pr.qkv += prof_ms(*ctx_, pt0);
 
     for (int g = 0; g < G; ++g) {
-      encoder_batch_attention(l, seqs[static_cast<size_t>(g)]);
+      shared_attention(l, seqs[static_cast<size_t>(g)], tail);
     }
 
     if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
@@ -3258,12 +3312,11 @@ void Dsv41Engine::forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int
     if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
   }
 
-  if (do_prof) pr.dump("enc_batch");
+  if (do_prof) pr.dump(l0 == 0 ? "shared_lo" : "shared_hi");
 }
 
 void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
   constexpr int D = Config::HIDDEN_SIZE;
-  constexpr int HD = Config::HEAD_DIM;
   constexpr int V = Config::VOCAB_SIZE;
   constexpr size_t kRow = static_cast<size_t>(Config::HC_DIM) * sizeof(uint16_t);
   constexpr size_t kPre = static_cast<size_t>(Config::HC_MULT) * sizeof(float);
@@ -3292,9 +3345,9 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
   std::vector<PrefillItem> batch;
   for (int i = 0; i < n; ++i) {
     // Short remainders need real history in every layer's window, so they run all 40 layers on their own.
-    // The same goes for whole prompts under kMinPrefillSlice: sharing a step would move them to other kernels.
+    // The same goes for whole prompts under min_shared_prompt(): sharing a step would move them to other kernels.
     const bool whole_short = items[i].pos0 == 0 && items[i].last && items[i].len <= tail_cap;
-    if (!split_ok || items[i].all_layers || (whole_short && (n == 1 || items[i].len < kMinPrefillSlice))) {
+    if (!split_ok || items[i].all_layers || (whole_short && ((n == 1 && items[i].len >= kMinSharedRows) || items[i].len < min_shared_prompt()))) {
       const auto& it = items[i];
       forward_chunk_slot(it.slot, it.tokens, it.len, it.pos0, it.last && it.out_logits, false,
                          it.last ? it.out_logits : nullptr, {});
@@ -3304,7 +3357,7 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
   }
   if (batch.empty()) return;
 
-  std::vector<EncoderSeq> seqs;
+  std::vector<SharedSeq> seqs;
   int total_T = 0;
   for (const auto& it : batch) {
     seqs.push_back({it.slot, total_T, it.len, it.pos0});
@@ -3344,7 +3397,7 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
   // L00..L19.
   aux.prefill_cids_cr2_ready = false;
   aux.prefill_cids_cr1_ready = false;
-  if (batch.size() == 1) {
+  if (batch.size() == 1 && total_T >= kMinSharedRows) {
     const auto& it = batch[0];
     const int comp_len = (it.pos0 + it.len) / 2;
     if (it.len > 1 && comp_len > 0 && comp_len <= Config::INDEX_TOPK) {
@@ -3358,7 +3411,7 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
     }
     forward_layer_range_slot(it.slot, 0, 20, it.len, it.pos0, false, {}, false);
   } else {
-    forward_encoder_batch(seqs, total_T);
+    forward_shared(seqs, total_T, 0, 20, /*tail=*/false);
   }
   if (engram_.ready()) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
 
@@ -3371,7 +3424,7 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
   for (size_t g = 0; g < batch.size(); ++g) {
     const auto& it = batch[g];
     whole[g] = it.pos0 == 0 && it.last && it.len <= tail_cap && fused_mhc_enabled(ops_) && Config::engram_idx(20) < 0 &&
-               ops_.can_mhc_post_mixes_pre_chunked(it.len, D, weights_.layer(20).hc_attn_fn);
+               ops_.can_mhc_post_mixes_pre_chunked(std::max(total_T, kMinSharedRows), D, weights_.layer(20).hc_attn_fn);
     if (!whole[g]) continue;
     auto& st = aux.pf_stash[static_cast<size_t>(it.slot)];
     const size_t cap = static_cast<size_t>(std::max(kMaxCedTail, tail_cap)), len = static_cast<size_t>(it.len);
@@ -3390,22 +3443,9 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
 
   // L20 compressor for every token, then keep the last rows each prompt will need for L20..L39.
   const auto& lw20 = weights_.layer(20);
-  const int src20 = Config::kv_source_idx(20);
   ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_, lw20.attn_norm, total_T, D, Config::RMS_EPS);
   for (const auto& q : seqs) {
-    const size_t pos = static_cast<size_t>(q.pos0);
-    ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, static_cast<size_t>(q.t_off) * D * sizeof(uint16_t),
-                     lw20.comp_wkv, 0, q.len, HD, D, true);
-    ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, q.len, HD, Config::RMS_EPS);
-    ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(src20)],
-                       static_cast<size_t>(q.slot) * comp_kv_slot_bytes(src20) + pos * Config::COMP_KV_SLOT_BYTES,
-                       b_comp_lat_, 0, b_cos_[1], q.len, HD, q.pos0, 1);
-    if (lw20.has_indexer_kv) {
-      ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw20.idx_wk, 0, q.len, Config::INDEX_HEAD_DIM, HD, true);
-      ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(src20)],
-                                    static_cast<size_t>(q.slot) * idx_k_slot_bytes(src20) + pos * Config::IDX_K_SLOT_BYTES,
-                                    b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1], q.len, q.pos0, 1, Config::RMS_EPS);
-    }
+    compress_l20(q.slot, q.pos0, q.len, q.t_off);
     auto& st = aux.pf_stash[static_cast<size_t>(q.slot)];
     if (!st.h) {
       st.h = ctx_->alloc_buffer(static_cast<size_t>(std::max(kMaxCedTail, tail_cap)) * kRow, true, true);
@@ -3429,22 +3469,88 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
     slots_[static_cast<size_t>(q.slot)].cur_pos = st.pos;
   }
 
-  // L20..L39 + logits for the prompts that end in this step.
+  // L20..L39 for the prompts that end in this step. Whole prompts share one pass and tails of longer ones another.
+  auto load = [&](const PrefillItem& it, bool w, int row) {  // put a prompt's stashed L20 inputs at `row`
+    auto& st = aux.pf_stash[static_cast<size_t>(it.slot)];
+    const size_t n = static_cast<size_t>(st.len), r = static_cast<size_t>(row);
+    ctx_->copy_d2d(st.h, 0, b_h_, r * kRow, n * kRow);
+    ctx_->copy_d2d(st.pre, 0, b_mhc_pre_, r * kPre, n * kPre);
+    if (!w) return;
+    ctx_->copy_d2d(st.x, 0, b_x_, r * kX, n * kX);
+    ctx_->copy_d2d(st.pre_next, 0, b_mhc_pre_next_, r * kPre, n * kPre);
+    ctx_->copy_d2d(st.post, 0, b_mhc_post_, r * kPre, n * kPre);
+    ctx_->copy_d2d(st.comb, 0, b_mhc_comb_, r * kComb, n * kComb);
+  };
+  auto finish = [&](const PrefillItem& it, int tl, int ts) {  // row 0 of b_h_ holds the last token
+    if (dspark_ready()) {
+      dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), it.slot, tl, ts, b_cos_[0], 0);
+    }
+    if (it.out_logits && weights_.head().valid()) {
+      ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(), 1, D, Config::RMS_EPS);
+      htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(), b_htr_sx_, b_logits_, 1, /*out_bf16=*/false);
+      ctx_->sync();
+      std::memcpy(it.out_logits, b_logits_.host_ptr(), static_cast<size_t>(V) * sizeof(float));
+    }
+    auto& st = aux.pf_stash[static_cast<size_t>(it.slot)];
+    st.len = 0;
+    st.pos = -1;
+  };
+
+  std::vector<size_t> alone, shared[2];  // shared[0]: tails, shared[1]: whole prompts
   for (size_t g = 0; g < batch.size(); ++g) {
     const auto& it = batch[g];
     if (!it.last) continue;
-    auto& st = aux.pf_stash[static_cast<size_t>(it.slot)];
-    const int end = it.pos0 + it.len, tl = st.len, ts = end - tl;
+    const int end = it.pos0 + it.len, tl = aux.pf_stash[static_cast<size_t>(it.slot)].len;
     if (tl < std::min(end, tail_cap)) throw std::runtime_error("prefill_step: prompt tail is incomplete");
-    ctx_->sync();
-    ctx_->copy_d2d(st.h, 0, b_h_, 0, static_cast<size_t>(tl) * kRow);
-    ctx_->copy_d2d(st.pre, 0, b_mhc_pre_, 0, static_cast<size_t>(tl) * kPre);
-    if (whole[g]) {
-      ctx_->copy_d2d(st.x, 0, b_x_, 0, static_cast<size_t>(tl) * kX);
-      ctx_->copy_d2d(st.pre_next, 0, b_mhc_pre_next_, 0, static_cast<size_t>(tl) * kPre);
-      ctx_->copy_d2d(st.post, 0, b_mhc_post_, 0, static_cast<size_t>(tl) * kPre);
-      ctx_->copy_d2d(st.comb, 0, b_mhc_comb_, 0, static_cast<size_t>(tl) * kComb);
+    // Very long prompts pick their context with a faster search that only the one-prompt path has.
+    const bool tail_ok = end > tl && end < 16384 && ops_.has_loom_sparse_attn() && !ced_swa_clamp_disabled();
+    if ((batch.size() > 1 || tl < kMinSharedRows) && (whole[g] || tail_ok)) shared[whole[g] ? 1 : 0].push_back(g);
+    else alone.push_back(g);
+  }
+  for (int w = 0; w < 2; ++w) {
+    if (shared[w].size() == 1 && aux.pf_stash[static_cast<size_t>(batch[shared[w][0]].slot)].len >= kMinSharedRows) {
+      alone.push_back(shared[w][0]);
+      continue;
     }
+    for (size_t i = 0; i < shared[w].size();) {
+      std::vector<SharedSeq> part;
+      const size_t first = i;
+      int rows = 0;
+      ctx_->sync();
+      for (; i < shared[w].size(); ++i) {
+        const auto& it = batch[shared[w][i]];
+        const int tl = std::min(it.pos0 + it.len, tail_cap);
+        if (rows + tl > max_t_) break;
+        load(it, w == 1, rows);
+        part.push_back({it.slot, rows, tl, it.pos0 + it.len - tl});
+        rows += tl;
+      }
+      forward_shared(part, rows, 20, n_layers, /*tail=*/w == 0);
+      for (const auto& q : part) {
+        const size_t r = static_cast<size_t>(q.t_off + q.len - 1);
+        auto& st = aux.pf_stash[static_cast<size_t>(q.slot)];
+        ctx_->copy_d2d(b_h_, r * kRow, st.h, 0, kRow);
+        ctx_->copy_d2d(b_mhc_pre_, r * kPre, st.pre, 0, kPre);
+      }
+      for (size_t j = 0; j < part.size(); ++j) {
+        const auto& q = part[j];
+        auto& st = aux.pf_stash[static_cast<size_t>(q.slot)];
+        ctx_->copy_d2d(st.h, 0, b_h_, 0, kRow);
+        ctx_->copy_d2d(st.pre, 0, b_mhc_pre_, 0, kPre);
+        if (dspark_ready()) {
+          constexpr size_t kMh = static_cast<size_t>(3 * D) * sizeof(uint16_t);
+          auto& mh = dspark_->main_hiddens_buf_mut();
+          ctx_->copy_d2d(aux.b_shared_mh, static_cast<size_t>(q.t_off) * kMh, mh, 0, std::min(static_cast<size_t>(q.len) * kMh, mh.size()));
+        }
+        finish(batch[shared[w][first + j]], q.len, q.pos0);
+      }
+    }
+  }
+  for (const size_t g : alone) {
+    const auto& it = batch[g];
+    const int end = it.pos0 + it.len, tl = aux.pf_stash[static_cast<size_t>(it.slot)].len, ts = end - tl;
+    ctx_->sync();
+    load(it, whole[g], 0);
     aux.prefill_cids_cr2_ready = false;
     aux.prefill_cids_cr1_ready = false;
     if (tl > 1 && end <= Config::INDEX_TOPK) {
@@ -3456,21 +3562,11 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
       aux.prefill_cids_cr1_ready = true;
     }
     forward_layer_range_slot(it.slot, 20, n_layers, tl, ts, false, {}, /*skip_l20_comp_write=*/!whole[g]);
-    if (dspark_ready()) {
-      dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), it.slot, tl, ts, b_cos_[0], 0);
+    if (tl > 1) {
+      ctx_->copy_d2d(b_h_, static_cast<size_t>(tl - 1) * kRow, b_h_, 0, kRow);
+      ctx_->copy_d2d(b_mhc_pre_, static_cast<size_t>(tl - 1) * kPre, b_mhc_pre_, 0, kPre);
     }
-    if (it.out_logits && weights_.head().valid()) {
-      if (tl > 1) {
-        ctx_->copy_d2d(b_h_, static_cast<size_t>(tl - 1) * kRow, b_h_, 0, kRow);
-        ctx_->copy_d2d(b_mhc_pre_, static_cast<size_t>(tl - 1) * kPre, b_mhc_pre_, 0, kPre);
-      }
-      ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(), 1, D, Config::RMS_EPS);
-      htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(), b_htr_sx_, b_logits_, 1, /*out_bf16=*/false);
-      ctx_->sync();
-      std::memcpy(it.out_logits, b_logits_.host_ptr(), static_cast<size_t>(V) * sizeof(float));
-    }
-    st.len = 0;
-    st.pos = -1;
+    finish(it, tl, ts);
   }
   ctx_->sync();
   aux.prefill_cids_cr2_ready = false;

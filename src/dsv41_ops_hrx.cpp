@@ -608,7 +608,7 @@ static int mhc_chunk_size() {
 
 bool Dsv41OpsHrx::can_mhc_post_mixes_pre_chunked(int T, int D, const htr::HrxBuffer& hc_fn) const {
   static const bool disabled = env_flag_enabled("DSV41_NO_MHC_CHUNK");
-  if (disabled || !has_loom_mhc_t64_ || T < 64 || (D & 511) != 0) return false;
+  if (disabled || !has_loom_mhc_t64_ || (!prefill_kernels_ && T < 64) || (D & 511) != 0) return false;
   const size_t bf16_bytes = static_cast<size_t>(24) * 4u * static_cast<size_t>(D) * sizeof(uint16_t);
   return hc_fn.size() >= bf16_bytes && hc_fn.size() < 2u * bf16_bytes;
 }

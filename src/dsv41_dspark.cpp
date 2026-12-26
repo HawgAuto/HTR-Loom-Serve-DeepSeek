@@ -490,13 +490,14 @@ void Dsv41DSpark::reset_all() {
 
 void Dsv41DSpark::capture_main_h(const htr::HrxContext& ctx,
                                  const htr::HrxBuffer& h_bf16,
-                                 int T, int ti_slot) {
+                                 int T, int ti_slot, int row0,
+                                 const htr::HrxBuffer* dst, size_t dst_off) {
   if (!ready_ || T <= 0 || ti_slot < 0 || ti_slot >= 3) return;
   constexpr int D = Config::HIDDEN_SIZE;
   const int tail = std::min(T, max_mh_rows_);
-  const size_t h_off = static_cast<size_t>(T - tail) * Config::HC_DIM * sizeof(uint16_t);
+  const size_t h_off = static_cast<size_t>(row0 + T - tail) * Config::HC_DIM * sizeof(uint16_t);
   hrx_buffer_ref_t refs[3] = {
-      b_main_hiddens_.ref(),
+      (dst ? *dst : b_main_hiddens_).ref(dst_off),
       h_bf16.ref(h_off),
       b_zero_bail_.ref(),
   };

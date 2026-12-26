@@ -87,6 +87,8 @@ class Dsv41OpsHrx {
 
   // Step 6B: MALL-chunked fused post + mixes_t64_loom + sinkhorn + pre_rmsnorm.
   // Keeps each T_chunk slice of b_h_ (256 tok = 10 MiB, 512 tok = 20 MiB) hot in 32 MiB MALL.
+  // Allow can_mhc_post_mixes_pre_chunked under 64 rows, where decode uses other kernels.
+  void set_prefill_kernels(bool v) { prefill_kernels_ = v; }
   bool can_mhc_post_mixes_pre_chunked(int T, int D, const htr::HrxBuffer& hc_fn) const;
 
   void mhc_post_mixes_pre_rmsnorm_chunked(const htr::HrxContext& ctx,
@@ -460,6 +462,7 @@ class Dsv41OpsHrx {
   bool has_mhc_post_mixes_nt_ = false;
   bool has_loom_mhc_pf_ = false;
   bool has_loom_mhc_t64_ = false;
+  bool prefill_kernels_ = false;
   bool has_loom_mhc_comb6_ = false;
   bool has_loom_mhc_comb6_bf16_ = false;
   bool has_loom_mhc_sk1_ = false;

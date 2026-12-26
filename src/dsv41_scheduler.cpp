@@ -2211,24 +2211,30 @@ void Dsv41Scheduler::worker_loop() {
         finalize_admitted(job, prompt_n, t_pf1, w_logits.data(), defer_sam);
       };
 
-      const int n_admit = static_cast<int>(w_admit.size());
-      bool any_vl = false;
-      for (const auto& j : w_admit) {
-        if (!j->req.image_patches.empty()) { any_vl = true; break; }
+      // Prompts that arrive together share prefill steps. With the prefix cache on, that is only for new prompts too
+      // short to need a snapshot part-way through; the rest run one at a time.
+      std::vector<size_t> together;
+      const int snapshot_len = eng_.prefill_tail_len() + static_cast<int>(kPrefixBlockSize);
+      for (size_t i = 0; i < w_admit.size(); ++i) {
+        const auto& req = w_admit[i]->req;
+        if (!req.image_patches.empty()) continue;
+        if (use_pc && (w_admit_lens[i] >= snapshot_len || prefix_cache_->lookup_longest(req.prompt_ids, w_admit_lens[i] - 1) > 0)) continue;
+        together.push_back(i);
       }
-      if (n_admit == 1) {
-        run_single_prefill(w_admit[0], w_admit_lens[0], !active.empty());
-      } else if (n_admit >= 2 && (use_pc || any_vl)) {
-        for (int i = 0; i < n_admit; ++i) {
-          run_single_prefill(w_admit[static_cast<size_t>(i)], w_admit_lens[static_cast<size_t>(i)], true);
-        }
-      } else if (n_admit >= 2) {
+      if (together.size() < 2) together.clear();
+      if (!together.empty()) {
+        std::vector<int> slots, lens;
+        std::vector<const int32_t*> toks;
         uint64_t total_prompt_tokens = 0;
-        for (int len : w_admit_lens) total_prompt_tokens += static_cast<uint64_t>(len);
-        w_logits_batch.resize(static_cast<size_t>(n_admit) * V);
+        for (const size_t i : together) {
+          slots.push_back(w_admit_slots[i]);
+          toks.push_back(w_admit_toks[i]);
+          lens.push_back(w_admit_lens[i]);
+          total_prompt_tokens += static_cast<uint64_t>(w_admit_lens[i]);
+        }
+        w_logits_batch.resize(together.size() * V);
         const auto t_pf0 = std::chrono::steady_clock::now();
-        eng_.prefill_batch_slots(w_admit_slots.data(), w_admit_toks.data(), w_admit_lens.data(),
-                                 n_admit, w_logits_batch.data());
+        eng_.prefill_batch_slots(slots.data(), toks.data(), lens.data(), static_cast<int>(together.size()), w_logits_batch.data());
         const auto t_pf1 = std::chrono::steady_clock::now();
 
         const double batch_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
@@ -2238,12 +2244,24 @@ void Dsv41Scheduler::worker_loop() {
         sm.prefill_computed.fetch_add(total_prompt_tokens, std::memory_order_relaxed);
         sm.prefill_ns.fetch_add(batch_ns, std::memory_order_relaxed);
 
-        for (int i = 0; i < n_admit; ++i) {
-          auto& job = w_admit[static_cast<size_t>(i)];
+        for (size_t k = 0; k < together.size(); ++k) {
+          auto& job = w_admit[together[k]];
+          const int prompt_n = lens[k];
           job->stats.prefill_ms = batch_ms;
-          float* row = w_logits_batch.data() + static_cast<size_t>(i) * V;
-          finalize_admitted(job, w_admit_lens[static_cast<size_t>(i)], t_pf1, row, true);
+          if (use_pc && !is_cancelled(job)) {
+            WinKvSnapshot end_win;
+            const bool at_block = prompt_n % static_cast<int>(kPrefixBlockSize) == 0;
+            if (at_block) eng_.capture_win_kv(job->slot, Config::NUM_LAYERS, end_win);
+            job->all_tokens = job->req.prompt_ids;
+            job->last_dec_win_pos = 0;
+            commit_prefix_pages(job, nullptr, -1, at_block ? &end_win : nullptr, prompt_n);
+          }
+          finalize_admitted(job, prompt_n, t_pf1, w_logits_batch.data() + k * static_cast<size_t>(V), true);
         }
+      }
+      for (size_t i = 0, k = 0; i < w_admit.size(); ++i) {
+        if (k < together.size() && together[k] == i) { ++k; continue; }
+        run_single_prefill(w_admit[i], w_admit_lens[i], w_admit.size() > 1 || !active.empty());
       }
       w_admit.clear();
     }

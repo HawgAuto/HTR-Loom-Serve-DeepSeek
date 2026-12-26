@@ -118,6 +118,8 @@ class Dsv41Engine {
   void prefill_step(const PrefillItem* items, int n);
   int prefill_tail_len() const;
   static constexpr int kMinPrefillSlice = 128;
+  static constexpr int kMinSharedRows = 64;  // a lone prompt this long already uses the kernels of a shared step
+  int min_shared_prompt() const;
   // Tokens to take now from a prompt with rem tokens left at pos0, given room in this step (0 = wait).
   int prefill_slice(int pos0, int rem, int room) const;
   // Same, for callers that cannot wait: always takes at least one token.
@@ -255,9 +257,10 @@ class Dsv41Engine {
   void forward_layer_slot(int slot, int l, int T, int start_pos,
                           bool use_engram_stage, const StageDumpHook& hook,
                           bool skip_l20_comp_write = false);
-  struct EncoderSeq { int slot, t_off, len, pos0; };
-  void encoder_batch_attention(int l, const EncoderSeq& q);
-  void forward_encoder_batch(const std::vector<EncoderSeq>& seqs, int total_T);
+  struct SharedSeq { int slot, t_off, len, pos0; };
+  void compress_l20(int slot, int pos0, int T, int t_off);
+  void shared_attention(int l, const SharedSeq& q, bool tail);
+  void forward_shared(const std::vector<SharedSeq>& seqs, int total_T, int l0, int l1, bool tail);
   void forward_layer_range_slot(int slot, int l0, int l1, int T, int start_pos,
                                 bool use_engram_l0, const StageDumpHook& hook,
                                 bool skip_l20_comp_write = false);

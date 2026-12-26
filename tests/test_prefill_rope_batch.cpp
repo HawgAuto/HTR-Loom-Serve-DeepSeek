@@ -36,7 +36,7 @@ int main() try {
     static_cast<float*>(sn.host_ptr())[p * 32 + j] = float(std::sin(angle));
   }
   size_t failures = 0;
-  for (const auto lens : {std::vector<int>{49, 100, 107}, std::vector<int>{333, 500, 703}}) {
+  for (const auto& lens : {std::vector<int>{49, 100, 107}, std::vector<int>{333, 500, 703}}) {
     std::vector<dsv41::HtrW11Kernels::RopeSpan> spans;
     int T = 0; const int pos[] = {7, 31, 137};
     for (size_t i = 0; i < lens.size(); ++i) { spans.push_back({T, lens[i], pos[i]}); T += lens[i]; }

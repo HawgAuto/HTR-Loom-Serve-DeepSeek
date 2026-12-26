@@ -92,9 +92,11 @@ class Dsv41DSpark {
 
   // Capture hc_mean(h_bf16) at entry of DSPARK_TARGET_LAYERS ({37, 38, 39}).
   // Saves only the trailing min(T, max_mh_rows_) rows (128-slot ring bound).
+  // A shared step passes each sequence's first row and its own place in `dst`.
   void capture_main_h(const htr::HrxContext& ctx,
                       const htr::HrxBuffer& h_bf16,
-                      int T, int ti_slot);
+                      int T, int ti_slot, int row0 = 0,
+                      const htr::HrxBuffer* dst = nullptr, size_t dst_off = 0);
 
   // Project captured main_hiddens through main_proj + main_norm + active_layers_ x wkv/kv_norm/rope
   // and write into slot's 128-slot sliding ring win_kv[slot][0..active_layers_-1].

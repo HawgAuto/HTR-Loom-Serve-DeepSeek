@@ -21,7 +21,7 @@ export DSV41_MODEL_DIR=/path/to/checkpoint
 build/test_dsv41_server "$DSV41_MODEL_DIR"     # CPU only: tokenizer, tool-call parser, sampler, suffix matcher
 build/test_hrx_ops_abi                         # GPU kernel interface
 build/test_dsv41_vision "$DSV41_MODEL_DIR" build out.bin photo.jpg   # vision model on the GPU
-build/test_dsv41_batch_graph --no-engram --dspark-k 5
+build/test_dsv41_batch_graph --no-engram --dspark-k 5   # 6C-6F: prompts must get identical logits alone and prefilled together
 build/test_dsv41_indexer                   # needs only the GPU kernels, no model
 build/test_dsv41_verify_batch              # drafted tokens checked together and alone must agree
 DSV41_NO_FUSED_VERIFY_BATCH=1 build/test_dsv41_verify_batch   # same, for the path used above 16,384 tokens

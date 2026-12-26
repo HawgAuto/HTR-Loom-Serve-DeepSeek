@@ -9,6 +9,7 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -1125,114 +1126,62 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Test 6C/6D: Batched multi-prompt prefill vs serial prefill_slot
-  auto run_batched_prefill_test = [&](const char* label, int kPB, int kPLen,
-                                      bool require_single_shot,
-                                      const std::vector<int>& check_rows = {}) {
-    const int total_tok = kPB * kPLen;
-    if (engine.max_seqs() < kPB || opts.max_seq_len < kPLen) {
-      std::printf("[%s] B=%dx%d (%d tok) prefill_batch_slots: SKIPPED "
-                  "(max_seqs=%d < %d or max_seq_len=%d < %d)\n",
-                  label, kPB, kPLen, total_tok, engine.max_seqs(), kPB,
-                  opts.max_seq_len, kPLen);
+  // Test 6C-6F: a prompt gets the same answer, bit for bit, alone or sharing prefill steps with others.
+  auto run_shared_prefill_test = [&](const char* label, const std::vector<int>& lens) {
+    const int n = static_cast<int>(lens.size());
+    const int total = std::accumulate(lens.begin(), lens.end(), 0);
+    if (engine.max_seqs() < n || opts.max_seq_len <= *std::max_element(lens.begin(), lens.end())) {
+      std::printf("[%s] %d prompts, %d tokens: SKIPPED (max_seqs=%d max_seq_len=%d)\n", label, n, total, engine.max_seqs(), opts.max_seq_len);
       return;
     }
-    if (require_single_shot && opts.max_prefill_t < total_tok) {
-      std::printf("[%s] B=%dx%d (%d tok) prefill_batch_slots: SKIPPED (max_prefill_t=%d < %d)\n",
-                  label, kPB, kPLen, total_tok, opts.max_prefill_t, total_tok);
-      return;
+    std::vector<std::vector<int32_t>> prompts(lens.size());
+    std::vector<const int32_t*> ptrs;
+    std::vector<int> slots;
+    for (int b = 0; b < n; ++b) {
+      auto& p = prompts[static_cast<size_t>(b)];
+      p.push_back(0);
+      for (int t = 1; t < lens[static_cast<size_t>(b)]; ++t) p.push_back(100 + ((b * 997 + t * 53) % 12000));
+      ptrs.push_back(p.data());
+      slots.push_back(b);
     }
-    std::vector<std::vector<int32_t>> prompts(static_cast<size_t>(kPB),
-                                              std::vector<int32_t>(static_cast<size_t>(kPLen)));
-    std::vector<const int32_t*> p_ptrs(static_cast<size_t>(kPB));
-    std::vector<int> p_slots(static_cast<size_t>(kPB));
-    std::vector<int> p_lens(static_cast<size_t>(kPB), kPLen);
-    for (int b = 0; b < kPB; ++b) {
-      p_slots[static_cast<size_t>(b)] = b;
-      prompts[static_cast<size_t>(b)][0] = 0;
-      for (int t = 1; t < kPLen; ++t) {
-        prompts[static_cast<size_t>(b)][static_cast<size_t>(t)] =
-            100 + ((b * 997 + t * 53) % 12000);
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    // Logits of every prompt, then of one decoded token after it, which reads the history prefill left behind.
+    const size_t row = static_cast<size_t>(V);
+    std::vector<float> alone(2 * lens.size() * row), shared(alone.size());
+    auto decode_one = [&](std::vector<float>& out) {
+      for (int b = 0; b < n; ++b) {
+        const int32_t tok = 1000 + b;
+        engine.decode_batch(&b, &tok, 1, out.data() + (lens.size() + static_cast<size_t>(b)) * row);
       }
-      p_ptrs[static_cast<size_t>(b)] = prompts[static_cast<size_t>(b)].data();
+    };
+    const auto t0 = Clock::now();
+    for (int b = 0; b < n; ++b) engine.prefill_slot(b, ptrs[static_cast<size_t>(b)], lens[static_cast<size_t>(b)], alone.data() + static_cast<size_t>(b) * row);
+    const double alone_ms = ms_since(t0);
+    decode_one(alone);
+    const auto t1 = Clock::now();
+    engine.prefill_batch_slots(slots.data(), ptrs.data(), lens.data(), n, shared.data());
+    const double shared_ms = ms_since(t1);
+    bool ok = true;
+    for (int b = 0; b < n; ++b) ok &= engine.slot_pos(b) == lens[static_cast<size_t>(b)];
+    decode_one(shared);
+    for (size_t i = 0; i < 2 * lens.size(); ++i) {
+      const float *x = alone.data() + i * row, *y = shared.data() + i * row;
+      // Without a draft model, a lone prompt longer than the tail computes only its last token in L39, which rounds differently.
+      const bool exact = engine.dspark_ready() || lens[i % lens.size()] <= engine.prefill_tail_len();
+      if (std::memcmp(x, y, row * sizeof(float)) == 0 || (!exact && compare_f32(y, x, V).cos > 0.9999)) continue;
+      std::printf("  [FAIL %s] prompt %zu (%d tokens)%s: cos=%.6f\n", label, i % lens.size(), lens[i % lens.size()],
+                  i < lens.size() ? "" : ", next token", compare_f32(y, x, V).cos);
+      ok = false;
     }
-
-    std::vector<float> ref_logits(static_cast<size_t>(kPB) * V);
-    std::vector<float> bat_logits(static_cast<size_t>(kPB) * V);
-
-    std::vector<int> rows_to_check = check_rows;
-    if (rows_to_check.empty()) {
-      rows_to_check.reserve(static_cast<size_t>(kPB));
-      for (int b = 0; b < kPB; ++b) rows_to_check.push_back(b);
-    }
-
-    auto ts0 = std::chrono::steady_clock::now();
-    for (int b : rows_to_check) {
-      engine.prefill_slot(b, p_ptrs[static_cast<size_t>(b)], kPLen,
-                          ref_logits.data() + static_cast<size_t>(b) * V);
-    }
-    const double serial_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-
-    auto tb0 = std::chrono::steady_clock::now();
-    engine.prefill_batch_slots(p_slots.data(), p_ptrs.data(), p_lens.data(), kPB,
-                               bat_logits.data());
-    const double batch_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
-
-    bool pos_ok = true;
-    bool tok_match = true;
-    bool rows_ok = true;
-    bool warned = false;
-    bool warned_cos = false;
-    double min_cos = 1.0;
-    for (int b = 0; b < kPB; ++b) {
-      if (engine.slot_pos(b) != kPLen) {
-        std::printf("  [FAIL %s row=%d] slot_pos=%d expected=%d\n",
-                    label, b, engine.slot_pos(b), kPLen);
-        pos_ok = false;
-      }
-    }
-    for (int b : rows_to_check) {
-      const float* g_row = bat_logits.data() + static_cast<size_t>(b) * V;
-      const float* r_row = ref_logits.data() + static_cast<size_t>(b) * V;
-      auto m = compare_f32(g_row, r_row, V);
-      min_cos = std::min(min_cos, m.cos);
-      const int32_t tg = argmax_vec(g_row, V);
-      const int32_t tr = argmax_vec(r_row, V);
-      if (tg != tr) tok_match = false;
-      if (tg == tr && m.cos <= 0.990 && m.cos > 0.980) {
-        warned_cos = true;
-        const Top3 gt = top3_vec(g_row, V);
-        const Top3 rt = top3_vec(r_row, V);
-        std::printf("  [WARN %s row=%d] exact top-1 match, lower cos: cos=%.6f got=%d ref=%d "
-                    "got_m12=%.4f ref_m12=%.4f\n",
-                    label, b, m.cos, tg, tr, gt.margin12(), rt.margin12());
-      } else if (!check_cross_path_row(label, b, m.cos, g_row, r_row, V, &warned)) {
-        rows_ok = false;
-      }
-    }
-    const double cos_floor = warned_cos ? 0.980 : (warned ? 0.985 : 0.990);
-    const bool pass = pos_ok && rows_ok && (min_cos > cos_floor);
-    if (!pass) ++failures;
-    const char* status = !pass ? "FAIL"
-                               : (warned_cos ? "PASS (WARN cos)"
-                                             : (warned ? "PASS (WARN near-tie)" : "PASS"));
-    const int n_chk = static_cast<int>(rows_to_check.size());
-    const double est_serial_ms = serial_ms * (static_cast<double>(kPB) / std::max(1, n_chk));
-    std::printf("[%s] B=%dx%d (%d tok) prefill_batch_slots vs %dx prefill_slot (checked=%d): "
-                "min_cos=%.6f tok_match=%s batch=%.2f ms (%.1f tok/s) "
-                "serial_ref=%.2f ms (est_full=%.2f ms speedup=%.2fx) -> %s\n",
-                label, kPB, kPLen, total_tok, n_chk, n_chk, min_cos, tok_match ? "YES" : "NO",
-                batch_ms, (total_tok * 1000.0) / std::max(batch_ms, 1e-6),
-                serial_ms, est_serial_ms, est_serial_ms / std::max(batch_ms, 1e-6), status);
+    if (!ok) ++failures;
+    std::printf("[%s] %d prompts, %d tokens: alone %.0f ms, shared %.0f ms (%.2fx) -> %s\n", label, n, total, alone_ms, shared_ms,
+                alone_ms / shared_ms, ok ? "PASS" : "FAIL");
   };
-  // Odd prompt length (35) exercises cr=2 carry + carry_ring on every prompt.
-  run_batched_prefill_test("TEST 6C", 8, 35, /*require_single_shot=*/false);
-  run_batched_prefill_test("TEST 6D", 16, 35, /*require_single_shot=*/true);
-  // Exact prompt length matching bench_concurrent_http.py B=16 single-shot (1040 tok).
-  // Check ALL 16 rows (was {0, 7, 15}).
-  run_batched_prefill_test("TEST 6E", 16, 65, /*require_single_shot=*/true);
+  run_shared_prefill_test("TEST 6C", std::vector<int>(8, 35));  // odd length: the compressor carries half a pair over
+  run_shared_prefill_test("TEST 6D", std::vector<int>(16, 65));
+  run_shared_prefill_test("TEST 6E", {5, 31, 32, 40, 63, 64, 128, 129, 200, 256});
+  run_shared_prefill_test("TEST 6F", {300, 50, 700, 33, 257, 513, 1100, 90});
 
   std::printf("[BATCH_GRAPH] DONE failures=%d\n", failures);
   return failures == 0 ? 0 : 1;

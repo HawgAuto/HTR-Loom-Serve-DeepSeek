@@ -81,6 +81,9 @@ class HtrW11Kernels {
 
   // numeric-parity override: force F16 activation paths in dense_linear/woa8.
   void set_force_f16_dense(bool v) { force_f16_dense_ = v; }
+  bool prefill_uses_int8() const;
+  // Use the dense prefill kernels at any row count, instead of the decode ones for a few rows.
+  void set_prefill_kernels(bool v) { prefill_kernels_ = v; }
   bool force_f16_dense() const { return force_f16_dense_; }
   void set_force_f16_woa8(bool v) { force_f16_woa8_ = v; }
   bool force_f16_woa8() const { return force_f16_woa8_; }
@@ -308,6 +311,7 @@ class HtrW11Kernels {
   bool has_soa_moe_pf_ = false;
   bool iu8_ready_ = false;
   bool force_f16_dense_ = false;
+  bool prefill_kernels_ = false;
   bool force_f16_woa8_ = false;
   bool has_gumbel_argmax_ = false;
   bool has_b1_w1_epi_ = false;
