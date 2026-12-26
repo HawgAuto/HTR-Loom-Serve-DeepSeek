@@ -123,6 +123,7 @@ int dspark_target_idx(int l) {
 //   - 1-token Q/O scratch buffers (128 KiB total) for aliasing-free multi-slot sparse_attn.
 //   - Separate L14 Engram staging buffer (sized to max_t_, 24 MiB @ 2048) so L1 and L14 need zero mid-forward sync.
 constexpr int kCarryRingSlots = 64; // covers up to 128 tokens (SLIDING_WINDOW) of exact cr=2 rollback
+constexpr int kTreeAttnParts = 8;  // most workgroups to split one tree node's keys over
 constexpr int kMaxVerifyGraphT = 48; // lazy 0-recapture HrxGraph sets for T in {1..48} (covers full Deep-SAM)
 constexpr int kMaxBatchGraphB = 32; // lazy 0-recapture HrxGraph sets for all B in {2..32}
 
@@ -427,6 +428,7 @@ struct EngineAux {
 
   int pending_graph_t = 1;
   std::array<GraphSetT, kMaxVerifyGraphT + 1> verify_graphs;
+  htr::HrxBuffer b_lane_rlogits, b_lane_sh_gate, b_lane_sh_up, b_lane_sh_mid;  // for layers that overlap the two expert paths
   struct BatchGraphKey {
     int32_t B = 0;
     int32_t layers = 0;
@@ -450,6 +452,7 @@ struct EngineAux {
   bool tree_ready = false;
   htr::HrxModule mod_tree_attn;
   htr::HrxBuffer b_tree_depths;         // I32 [16]
+  htr::HrxBuffer b_tree_part_o, b_tree_part_ml;  // unfinished sums when the keys are split over workgroups
   htr::HrxBuffer b_tree_parents;        // I32 [16]
   htr::HrxBuffer b_tree_win_mask;       // U32 [16] (hi16=pref_begin, lo16=anc_mask)
   htr::HrxBuffer b_tree_comp_mask_cr2;  // U32 [16]
@@ -1218,6 +1221,14 @@ void Dsv41Engine::ensure_graphs_slot0() {
   constexpr int K = Config::TOP_K;
 
   const bool use_fused_mhc = fused_mhc_enabled(ops_);
+  const bool lanes = T >= 9;  // makes these steps up to 6% faster, and shorter ones slightly slower
+  if (lanes && !aux.b_lane_sh_gate) {
+    const size_t rows = static_cast<size_t>(kMaxVerifyGraphT);
+    aux.b_lane_rlogits = ctx_->alloc_buffer(rows * E * sizeof(float), false, false);
+    aux.b_lane_sh_gate = ctx_->alloc_buffer(rows * INTER * sizeof(float), false, false);
+    aux.b_lane_sh_up = ctx_->alloc_buffer(rows * INTER * sizeof(float), false, false);
+    aux.b_lane_sh_mid = ctx_->alloc_buffer(rows * INTER * sizeof(uint16_t), false, false);
+  }
   for (int l = 0; l < n_layers; ++l) {
     const auto& lw = weights_.layer(l);
     const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0);
@@ -1258,8 +1269,18 @@ void Dsv41Engine::ensure_graphs_slot0() {
               lw.wq_a.is_soa && lw.wkv.is_soa && lw.wq_a.k4 == 20 && lw.wkv.k4 == 20) {
             auto sx_k = b_htr_sx_.alias_slice(x_f16_stride, x_f16_stride); htr_.b1_wqa_wkv_fused(*ctx_, b_qr_, b_kv_, b_htr_sx_, sx_k, lw.wq_a, lw.wkv);
           } else {
-            htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, T, true);
-            htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, lw.wkv, T, true);
+            if (lanes) {  // the K/V projection runs beside the query's two
+              ctx_->graph_lanes_begin();
+              ctx_->graph_lane(1);
+              htr_.swap_partial();
+              htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, lw.wkv, T, true);
+              htr_.swap_partial();
+              ctx_->graph_lane(0);
+              htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, T, true);
+            } else {
+              htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, T, true);
+              htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, lw.wkv, T, true);
+            }
           }
         } else {
           htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, T, true);
@@ -1267,7 +1288,9 @@ void Dsv41Engine::ensure_graphs_slot0() {
         }
         ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, T, QLR, Config::RMS_EPS);
         htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, T, true);
+        ctx_->graph_lane(1);
         ops_.rmsnorm(*ctx_, b_kv_, 0, b_kv_, 0, lw.kv_norm, T, HD, Config::RMS_EPS);
+        ctx_->graph_lanes_end();
       }
       g.instantiate(ctx_->compute_queue());
     }
@@ -1295,33 +1318,50 @@ void Dsv41Engine::ensure_graphs_slot0() {
         }
         ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
 
-        ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, T, E, D, false);
-        ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
-                         T, E, K, 0, /*route_scale=*/1.0f);
-
         static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
         const size_t x_f16_stride = static_cast<size_t>(T) * static_cast<size_t>(D) * 2u;
         const bool use_msu3_f16 = !no_msu_f16 && htr_.has_multi_su_f16() && D == 5120 &&
                                   lw.moe.w13.shared_layer_su && 
                                   b_htr_sx_.size() >= 2u * x_f16_stride &&
                                   b_moe_xrot_.size() >= x_f16_stride;
+        const bool side_by_side = lanes && use_msu3_f16;
+        // The arena gives these the same memory as the routed experts' buffers, so a layer that overlaps them needs its own.
+        const auto& rlogits = side_by_side ? aux.b_lane_rlogits : b_rlogits_;
+        const auto& sh_gate = side_by_side ? aux.b_lane_sh_gate : b_sh_gate_;
+        const auto& sh_up = side_by_side ? aux.b_lane_sh_up : b_sh_up_;
+        const auto& sh_mid = side_by_side ? aux.b_lane_sh_mid : b_sh_mid_;
+        auto route = [&] {
+          ops_.bf16_linear(*ctx_, rlogits, 0, b_x_, 0, lw.gate_w, 0, T, E, D, false);
+          ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, rlogits, lw.gate_bias,
+                           T, E, K, 0, /*route_scale=*/1.0f);
+        };
+        if (!side_by_side) route();
         if (use_msu3_f16) {
           htr_.rht128_multi_su_3_f16(*ctx_, b_x_, 0,
                                      lw.sh_w1.su, b_htr_sx_, 0,
                                      lw.sh_w3.su, b_htr_sx_, x_f16_stride,
                                      lw.moe.w13.su, b_moe_xrot_, 0, T, D);
+          if (side_by_side) {  // lane 0: routed experts; 1 to 3: shared expert
+            ctx_->graph_lanes_begin();
+            route();
+            ctx_->graph_lane(1);
+          }
           static const bool no_b1_sh_fus = env_flag_enabled("DSV41_NO_B1_FUSIONS");
           if (!no_b1_sh_fus && T == 1 && htr_.has_b1_fusions() &&
               lw.sh_w1.is_soa && lw.sh_w3.is_soa && lw.sh_w1.k4 == 20 && lw.sh_w3.k4 == 20) {
             auto sx_w3 = b_htr_sx_.alias_slice(x_f16_stride, x_f16_stride);
-            htr_.b1_sh_w1w3_swiglu_rht128_f16(*ctx_, b_sh_mid_, b_htr_sx_, sx_w3,
+            htr_.b1_sh_w1w3_swiglu_rht128_f16(*ctx_, sh_mid, b_htr_sx_, sx_w3,
                                               lw.sh_w1, lw.sh_w3, lw.sh_w2.su, Config::SWIGLU_LIMIT);
-            htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, T, false);
+            htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, sh_mid, 0, lw.sh_w2, T, false);
           } else {
-            htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
-            htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
-            ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
-            htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
+            htr_.dense_linear_prequant_f16(*ctx_, sh_gate, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
+            ctx_->graph_lane(2);
+            if (side_by_side) htr_.swap_partial();
+            htr_.dense_linear_prequant_f16(*ctx_, sh_up, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+            if (side_by_side) htr_.swap_partial();
+            ctx_->graph_lane(3, {1, 2});
+            ops_.swiglu_bf16(*ctx_, sh_mid, sh_gate, sh_up, nullptr, T, INTER, Config::SWIGLU_LIMIT);
+            htr_.dense_linear(*ctx_, b_ffn_acc_, 0, sh_mid, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
           }
         } else {
           htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
@@ -1330,10 +1370,12 @@ void Dsv41Engine::ensure_graphs_slot0() {
           htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
         }
 
+        ctx_->graph_lane(0);
         htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                                b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
                                T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
                                /*skip_rht_x=*/use_msu3_f16);
+        ctx_->graph_lanes_end();
 
         if (fuse_next_attn) {
           const auto& nlw = weights_.layer(l + 1);
@@ -5483,8 +5525,11 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
     aux.mod_tree_attn = ctx_->load_hsaco(opts_.kernel_dir + "/dsv41_tree_attn.hsaco");
     (void)aux.mod_tree_attn.get_export("k_rope_tree_inplace");
     (void)aux.mod_tree_attn.get_export("k_sparse_attn_mqa_wmma_tree");
+    (void)aux.mod_tree_attn.get_export("k_tree_attn_merge");
     (void)aux.mod_tree_attn.get_export("k_tree_comp_pack_nvfp4");
     auto alloc_t = [&](size_t bytes) { return ctx_->alloc_buffer(std::max<size_t>(64, bytes), true, true); };
+    aux.b_tree_part_o = ctx_->alloc_buffer(static_cast<size_t>(16 * kTreeAttnParts) * H * HD * sizeof(float), false, false);
+    aux.b_tree_part_ml = ctx_->alloc_buffer(static_cast<size_t>(16 * kTreeAttnParts) * H * 2 * sizeof(float), false, false);
     aux.b_tree_depths = alloc_t(16 * sizeof(int32_t));
     aux.b_tree_parents = alloc_t(16 * sizeof(int32_t));
     aux.b_tree_win_mask = alloc_t(16 * sizeof(uint32_t));
@@ -5721,11 +5766,17 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
       }
     }
 
-    // Exact WMMA Tree Sparse Attention (1 WG per tree node across ALL 64 heads + fused fwd Q-RoPE)
+    // Tree attention over all 64 heads, with the forward RoPE of Q built in
     {
       const htr::HrxBuffer& comp_mask_buf =
           (cr == 0) ? aux.b_tree_zero_mask : ((cr == 2) ? aux.b_tree_comp_mask_cr2 : aux.b_tree_comp_mask_cr1);
-      hrx_buffer_ref_t refs[12] = {
+      static const int max_parts = []() {
+        const char* v = std::getenv("DSV41_TREE_ATTN_PARTS");
+        return v && *v ? std::clamp(std::atoi(v), 1, kTreeAttnParts) : 4;
+      }();
+      const int pairs = (hist_len + n_pref_comp + 2 * T + 31) / 32;
+      const int parts = std::clamp(pairs / 2, 1, max_parts);
+      hrx_buffer_ref_t refs[14] = {
           b_attn_o_.ref(),
           b_q_.ref(),
           aux.b_win_hist.ref(),
@@ -5738,14 +5789,22 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
           aux.b_tree_depths.ref(),
           aux.b_tree_win_mask.ref(),
           comp_mask_buf.ref(),
+          aux.b_tree_part_o.ref(),
+          aux.b_tree_part_ml.ref(),
       };
       struct __attribute__((packed)) AC {
-        int32_t T, H, D, hist_len, n_prefix_comp, start_pos;
+        int32_t T, parts, hist_len, n_prefix_comp, start_pos;
         float scale;
-      } ac{T, H, HD, hist_len, n_pref_comp, rope_sp, attn_scale};
+      } ac{T, parts, hist_len, n_pref_comp, rope_sp, attn_scale};
       ctx_->dispatch(aux.mod_tree_attn, "k_sparse_attn_mqa_wmma_tree",
-                     static_cast<uint32_t>((H + 63) / 64), static_cast<uint32_t>(T), 1u,
-                     refs, 12, &ac, sizeof(ac), 512u, 1u, 1u);
+                     static_cast<uint32_t>(parts), static_cast<uint32_t>(T), 1u,
+                     refs, 14, &ac, sizeof(ac), 512u, 1u, 1u);
+      if (parts > 1) {
+        hrx_buffer_ref_t mrefs[4] = {b_attn_o_.ref(), aux.b_tree_part_o.ref(), aux.b_tree_part_ml.ref(), lw.attn_sink.ref()};
+        const int32_t mc = parts;
+        ctx_->dispatch(aux.mod_tree_attn, "k_tree_attn_merge", static_cast<uint32_t>(H), static_cast<uint32_t>(T), 1u,
+                       mrefs, 4, &mc, sizeof(mc), 128u, 1u, 1u);
+      }
     }
 
     {

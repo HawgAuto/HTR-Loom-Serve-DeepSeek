@@ -6030,54 +6030,63 @@ void k_npu_pack_x_dec8(
 // 16. Zero-Sync GPU DSpark-5 Markov + Top2 + Confidence Chain & Prefill Split
 // ---------------------------------------------------------------------------
 // Adds markov_embed[prev_tok] @ markov_head.T to row `step` of each chat's logits. All chats share one read of
-// markov_head. Bit c of `mask` says whether chat c drafts at this step (up to 4 chats).
+// markov_head, which is INT8 with one scale per token. Bit c of `mask` says whether chat c drafts at this step (up to 4).
 // Chat c's logits start at row c * rows; its tokens start at out_toks[c * 16], with the token before its first
-// draft in slot 5.
-// Grid: ((V + 7) / 8, 1, 1), Block: (256, 1, 1) -> one row per wave
+// draft in slot 5. row_max[step] ends up as the highest logit of chat 0; the host sets it to -1e30 first.
+// Grid: ((V + 15) / 16, 1, 1), Block: (256, 1, 1) -> two tokens per wave
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_markov_add_step(
     float* __restrict__ mtp_logits,
     const uint16_t* __restrict__ markov_embed,
-    const uint16_t* __restrict__ markov_head,
+    const uint32_t* __restrict__ head_q8,
+    const float* __restrict__ head_scale,
     const int32_t* __restrict__ out_toks,
-    int step, int mask, int rows, int V, int R) {
-  __shared__ uint32_t s_emb[4 * 128]; // R = 256 BF16 per chat
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int wave = tid >> 5;
-  const int r_u32 = R >> 1;
-  for (int j = tid; j < 4 * r_u32; j += 256) {
-    const int c = j / r_u32;
+    float* __restrict__ row_max,
+    int step, int mask, int rows, int V) {
+  constexpr int R = 256;
+  __shared__ uint32_t s_emb[4][R / 4];
+  __shared__ float s_top[4][8], s_scale[4], s_max[8];
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  for (int c = 0; c < 4; ++c) {
     if (!((mask >> c) & 1)) continue;
-    const int prev_tok = out_toks[c * 16 + (step == 0 ? 5 : step - 1)];
-    s_emb[j] = reinterpret_cast<const uint32_t*>(markov_embed + (size_t)prev_tok * R)[j - c * r_u32];
+    const float v = bf16_to_f32(markov_embed[(size_t)out_toks[c * 16 + (step == 0 ? 5 : step - 1)] * R + tid]);
+    float top = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor(top, o, 32));
+    if (lane == 0) s_top[c][wave] = top;
+    __syncthreads();
+    for (int w = 0; w < 8; ++w) top = fmaxf(top, s_top[c][w]);
+    __syncthreads();
+    const float scale = fmaxf(top, 1e-20f) / 127.0f;
+    reinterpret_cast<int8_t*>(s_emb[c])[tid] = (int8_t)rintf(v / scale);
+    if (tid == 0) s_scale[c] = scale;
   }
   __syncthreads();
 
-  const int row = blockIdx.x * 8 + wave;
-  if (row >= V) return;
-
-  const u32x4* wp = reinterpret_cast<const u32x4*>(markov_head + (size_t)row * R);
-  const int nvec = R >> 3; // 32 for R=256 -> exactly 1 u32x4 per lane
-  float a0[4] = {}, a1[4] = {};
-#pragma unroll 1
-  for (int j = lane; j < nvec; j += 32) {
-    u32x4 wv = wp[j];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      if (!((mask >> c) & 1)) continue;
-      const uint32_t* ep = s_emb + c * r_u32 + j * 4;
-      a0[c] = dot2_bf16(wv[0], ep[0], a0[c]);
-      a1[c] = dot2_bf16(wv[1], ep[1], a1[c]);
-      a0[c] = dot2_bf16(wv[2], ep[2], a0[c]);
-      a1[c] = dot2_bf16(wv[3], ep[3], a1[c]);
-    }
-  }
+  const int row = blockIdx.x * 16 + wave * 2 + (lane >> 4);
+  const int col = lane & 15;
+  float mx = -1e30f;
+  const u32x4 wv = reinterpret_cast<const u32x4*>(head_q8 + (size_t)min(row, V - 1) * (R / 4))[col];
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     if (!((mask >> c) & 1)) continue;
-    const float sum = wave32_sum_dpp(a0[c] + a1[c]);
-    if (lane == 0) mtp_logits[((size_t)c * rows + step) * V + row] += sum;
+    int acc = 0;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) acc = __builtin_amdgcn_sudot4(true, wv[q], true, s_emb[c][col * 4 + q], acc, false);
+    for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 32);
+    if (col == 0 && row < V) {
+      float* p = mtp_logits + ((size_t)c * rows + step) * V + row;
+      const float v = *p + (float)acc * s_scale[c] * head_scale[row];
+      *p = v;
+      if (c == 0) mx = v;
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+  if (lane == 0) s_max[wave] = mx;
+  __syncthreads();
+  if (tid == 0) {
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, s_max[w]);
+    mx = fmaxf(mx, s_max[0]);
+    atomicMax(row_max + step, mx);
   }
 }
 
@@ -6177,6 +6186,171 @@ void k_dspark_pick_conf_step(
     out_toks[step] = fi1;
     out_margins[step] = fv1 - fv2;
     out_confs[step] = fconf;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+  }
+}
+
+// Lists the tokens of one row of draft logits that can matter for the next pick: those within 18 of the best after
+// scaling by inv_t (0 = 1). The order varies from run to run; k_dspark_top8_step does not depend on it.
+// The host sets count[0] to 0 first.
+// Grid: ((V + 1023) / 1024, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_candidates(
+    int32_t* __restrict__ list,
+    int32_t* __restrict__ count,
+    const float* __restrict__ lg,
+    const float* __restrict__ row_max,
+    int step, int V, float inv_t) {
+  const int tid = threadIdx.x, lane = tid & 31;
+  const float cut = row_max[step] - (inv_t == 0.0f ? 18.0f : 18.0f / inv_t);
+  uint32_t keep = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = blockIdx.x * 1024 + j * 256 + tid;
+    if (i < V && lg[i] >= cut) keep |= 1u << j;
+  }
+  const int mine = __builtin_popcount(keep);
+  int before = 0, total = mine;
+  for (int o = 1; o < 32; o <<= 1) {  // running count of the lanes below this one
+    const int other = __shfl_xor(total, o, 32);
+    if (lane & o) before += other;
+    total += other;
+  }
+  if (total == 0) return;
+  int base = 0;
+  if (lane == 0) base = atomicAdd(count, total);
+  base = __shfl(base, 0, 32) + before;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if ((keep >> j) & 1) list[base++] = blockIdx.x * 1024 + j * 256 + tid;
+  }
+}
+
+// Eight best next tokens among those that k_dspark_candidates listed, best first. inv_t == 0: by logit, and out_scores[8] is the log of the
+// summed exponentials, so out_scores[i] - out_scores[8] is a log probability. inv_t != 0: by logit * inv_t + the verifier's
+// Gumbel noise, among the tokens that top_k, top_p and min_p keep. The cut is made in steps of 1/32, so it can keep a few
+// more tokens than the verifier does. The best token also becomes out_toks[step], which the next Markov step reads.
+// Grid: (1, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_top8_step(
+    int32_t* __restrict__ out_toks,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_scores,
+    const float* __restrict__ lg,
+    const float* __restrict__ row_max,
+    const int32_t* __restrict__ list,
+    const int32_t* __restrict__ count,
+    int step, float inv_t, float top_p, float min_p, int top_k,
+    uint32_t seed_lo, uint32_t seed_hi, uint32_t pos, uint32_t branch) {
+  constexpr int kBins = 512;
+  constexpr float kFixed = 4294967296.0f;
+  __shared__ float s_wave[8];
+  __shared__ unsigned long long s_mass[kBins], s_sum;  // fixed point, so that the order of the list does not matter
+  __shared__ int32_t s_id[8];
+  __shared__ uint32_t s_count[kBins];
+  __shared__ float s_cut;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+
+  const float mx = row_max[step];
+  const int n = count[0];
+
+  float cut = -1e30f;  // lowest logit kept
+  if (inv_t != 0.0f && (top_p < 0.9999f || top_k > 0 || min_p > 0.0f)) {
+    for (int i = tid; i < kBins; i += 256) { s_mass[i] = 0ull; s_count[i] = 0u; }
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+      const float z = (mx - lg[list[i]]) * inv_t;
+      if (z >= 16.0f) continue;
+      const int bin = (int)(z * 32.0f);
+      atomicAdd(&s_mass[bin], (unsigned long long)(__expf(-z) * kFixed));
+      atomicAdd(&s_count[bin], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      unsigned long long total = 0ull, mass = 0ull;
+      for (int b = 0; b < kBins; ++b) total += s_mass[b];
+      const uint32_t want = top_k > 0 ? (uint32_t)top_k : 0xFFFFFFFFu;
+      uint32_t count = 0u;
+      int b = 0;
+      for (; b < kBins - 1; ++b) {
+        mass += s_mass[b];
+        count += s_count[b];
+        if ((top_p < 0.9999f && (float)mass >= top_p * (float)total) || count >= want) break;
+      }
+      float z = (float)(b + 1) * (1.0f / 32.0f);
+      if (min_p > 0.0f) z = fminf(z, -logf(min_p));
+      s_cut = mx - z / inv_t;
+    }
+    __syncthreads();
+    cut = s_cut;
+    __syncthreads();
+  }
+
+  // Each thread keeps its own eight best, then the group merges the 256 sorted lists.
+  float v8[8];
+  int32_t i8[8];
+  for (int j = 0; j < 8; ++j) { v8[j] = -1e30f; i8[j] = 0; }
+  unsigned long long sum = 0ull;
+  for (int k = tid; k < n; k += 256) {
+    const int32_t i = list[k];
+    float v = lg[i];
+    if (inv_t == 0.0f) {
+      sum += (unsigned long long)(__expf(v - mx) * kFixed);
+    } else {
+      if (v < cut) continue;
+      v *= inv_t;
+      if (v + dsv41::kMaxPhiloxGumbel <= v8[7]) continue;  // cannot make the list even with the largest noise
+      v += dsv41::philox_gumbel_f32(seed_lo, seed_hi, pos, branch, (uint32_t)i);
+    }
+    if (v < v8[7] || (v == v8[7] && i > i8[7])) continue;
+    int32_t id = i;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (v > v8[j] || (v == v8[j] && id < i8[j])) {
+        const float tv = v8[j]; const int32_t ti = i8[j];
+        v8[j] = v; i8[j] = id;
+        v = tv; id = ti;
+      }
+    }
+  }
+  float hv = v8[0];
+  int32_t hi = i8[0];
+  int head = 0;
+  for (int j = 0; j < 8; ++j) {
+    float bv = hv;
+    int32_t bi = hi;
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(bv, o, 32);
+      const int32_t oi = __shfl_xor(bi, o, 32);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { s_wave[wave] = bv; s_id[wave] = bi; }
+    __syncthreads();
+    bv = s_wave[0];
+    bi = s_id[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_wave[w] > bv || (s_wave[w] == bv && s_id[w] < bi)) { bv = s_wave[w]; bi = s_id[w]; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      out_ids[j] = bi;
+      out_scores[j] = bv;
+      if (j == 0) out_toks[step] = bi;
+    }
+    if (hi == bi && hv == bv && hv > -1e30f) {
+      ++head;
+      hv = -1e30f;
+      hi = 0;
+#pragma unroll
+      for (int q = 1; q < 8; ++q) if (q == head) { hv = v8[q]; hi = i8[q]; }
+    }
+  }
+  if (tid == 0) s_sum = 0ull;
+  __syncthreads();
+  atomicAdd(&s_sum, sum);
+  __syncthreads();
+  if (tid == 0) {
+    out_scores[8] = inv_t == 0.0f ? mx + logf((float)((double)s_sum / kFixed)) : 0.0f;
     asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }

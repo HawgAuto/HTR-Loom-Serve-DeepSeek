@@ -371,7 +371,9 @@ void k_tree_comp_pack_nvfp4(
 // 4. WMMA-Accelerated Exact Tree Sparse MQA Attention (B_K=32, 1 WG per tree node across ALL 64 heads).
 //    Shares every SWA BF16 + NVFP4 K load across all 64 heads in LDS and computes QK^T & PV on RDNA 3.5 WMMA.
 //    Fuses in-register forward Q-RoPE at pos = start_pos + tree_depths[t]
-//    Grid: (H/64, T, 1), Block: (512, 1, 1). LDS = 65,192 B <= 65,536 B.
+//    The keys are split over `parts` workgroups, or one group per node would walk all 640 while most of the GPU idles.
+//    Each leaves its sums in part_o and part_ml, and k_tree_attn_merge joins them. With parts = 1 it writes the result.
+//    Grid: (parts, T, 1), Block: (512, 1, 1). LDS = 65,192 B <= 65,536 B.
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(4, 8)))
 void k_sparse_attn_mqa_wmma_tree(
     uint16_t* __restrict__ out_bf16,
@@ -386,9 +388,9 @@ void k_sparse_attn_mqa_wmma_tree(
     const int32_t* __restrict__ tree_depths,     // [T] I32
     const uint32_t* __restrict__ tree_win_mask,  // [T] (pref_begin << 16) | win_ancestor_bits
     const uint32_t* __restrict__ tree_comp_mask, // [T] comp_ancestor_bits
-    int T, int H, int D, int hist_len, int n_prefix_comp, int start_pos, float scale) {
-  (void)H;
-  (void)D;
+    float* __restrict__ part_o,                  // [T, parts, 64, 512] F32
+    float* __restrict__ part_ml,                 // [T, parts, 64, 2] F32: highest score, and the sum it scales
+    int T, int parts, int hist_len, int n_prefix_comp, int start_pos, float scale) {
   constexpr int kD = 512;
   constexpr size_t slot_bytes = 288;
 
@@ -418,7 +420,8 @@ void k_sparse_attn_mqa_wmma_tree(
     int32_t s_n_tree_comp;
   } smem;
 
-  const int h0 = blockIdx.x * 64;
+  constexpr int h0 = 0;
+  const int part = blockIdx.x;
   const int t = blockIdx.y;
   const int tid = threadIdx.x;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -512,8 +515,11 @@ void k_sparse_attn_mqa_wmma_tree(
   const int v_swiz_rd = (lane16 >> 1) & 3;
 
   // 2. Paired B_K=32 Loop (exact same WMMA QK^T + fused softmax + PV as k_sparse_attn_mqa_wmma_v2)
+  const int n_pairs = (total_tiles + 1) >> 1;
+  const int tile_begin = part * n_pairs / parts * 2;
+  const int tile_end = (part + 1) * n_pairs / parts * 2;
 #pragma unroll 1
-  for (int tile_p = 0; tile_p < total_tiles; tile_p += 2) {
+  for (int tile_p = tile_begin; tile_p < tile_end; tile_p += 2) {
     int sub_valid[2] = {0, 0};
 
     for (int sub = 0; sub < 2; ++sub) {
@@ -727,6 +733,23 @@ void k_sparse_attn_mqa_wmma_tree(
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
 
+  if (parts > 1) {
+    const size_t slot = static_cast<size_t>(t) * parts + part;
+    float* po = part_o + slot * 64 * kD;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+#pragma unroll
+      for (int di = 0; di < 8; ++di) {
+        po[static_cast<size_t>(mh0 + e * 2 + l_half) * kD + d_wave + di * 16 + lane16] = o_acc[di][e];
+      }
+    }
+    if (tid < 64) {
+      part_ml[(slot * 64 + tid) * 2] = smem.s_m[tid];
+      part_ml[(slot * 64 + tid) * 2 + 1] = smem.s_l[tid];
+    }
+    return;
+  }
+
   // 3. Finalize + Pure BF16 NT Store
   if (tid < 64) {
     const float sink_v = attn_sink[h0 + tid] * kLog2E;
@@ -765,4 +788,35 @@ void k_sparse_attn_mqa_wmma_tree(
       __builtin_nontemporal_store(v, dst);
     }
   }
+}
+
+// Joins the parts that k_sparse_attn_mqa_wmma_tree leaves when it splits the keys, and adds the attention sink.
+// Grid: (64, T, 1), Block: (128, 1, 1) -> one head per group
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_tree_attn_merge(
+    uint16_t* __restrict__ out_bf16,
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_ml,
+    const float* __restrict__ attn_sink,
+    int parts) {
+  constexpr float kLog2E = 1.4426950408889634f;
+  const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+  const float sink = attn_sink[h] * kLog2E;
+  const size_t slot0 = static_cast<size_t>(t) * parts;
+  float top = sink;
+  for (int p = 0; p < parts; ++p) top = fmaxf(top, part_ml[((slot0 + p) * 64 + h) * 2]);
+  float sum = exp2f(sink - top);
+  float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int p = 0; p < parts; ++p) {
+    const float* ml = part_ml + ((slot0 + p) * 64 + h) * 2;
+    if (ml[0] <= -1e29f) continue;  // no keys
+    const float a = exp2f(ml[0] - top);
+    sum += ml[1] * a;
+    const float4 v = reinterpret_cast<const float4*>(part_o + ((slot0 + p) * 64 + h) * 512)[tid];
+    o[0] += v.x * a; o[1] += v.y * a; o[2] += v.z * a; o[3] += v.w * a;
+  }
+  const float inv = fast_rcp(sum);
+  uint32_t lo = f32_to_bf16_rne(o[0] * inv) | (static_cast<uint32_t>(f32_to_bf16_rne(o[1] * inv)) << 16);
+  uint32_t hi = f32_to_bf16_rne(o[2] * inv) | (static_cast<uint32_t>(f32_to_bf16_rne(o[3] * inv)) << 16);
+  reinterpret_cast<uint2*>(out_bf16 + (static_cast<size_t>(t) * 64 + h) * 512)[tid] = make_uint2(lo, hi);
 }

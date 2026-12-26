@@ -1542,134 +1542,6 @@ float adaptive_tree_low_p() {
   return v;
 }
 
-void sched_topk_logprobs_greedy(const float* logits, int V, int k, int32_t* out_ids, float* out_lp) {
-  float mx = logits[0];
-  for (int i = 1; i < V; ++i) {
-    if (logits[i] > mx) mx = logits[i];
-  }
-  const float cut = mx - 18.0f;
-  double sum_exp = 0.0;
-  std::array<std::pair<float, int32_t>, 8> top{};
-  int ntop = 0;
-  float min_top = -1e30f;
-  for (int i = 0; i < V; ++i) {
-    const float v = logits[i];
-    if (v > cut) {
-      sum_exp += std::exp(static_cast<double>(v - mx));
-      if (ntop < k) {
-        top[static_cast<size_t>(ntop++)] = {v, i};
-        if (ntop == k) {
-          std::sort(top.begin(), top.begin() + k,
-                    [](const auto& a, const auto& b) { return a.first > b.first; });
-          min_top = top[static_cast<size_t>(k - 1)].first;
-        }
-      } else if (v > min_top) {
-        int pos = k - 1;
-        while (pos > 0 && v > top[static_cast<size_t>(pos - 1)].first) {
-          top[static_cast<size_t>(pos)] = top[static_cast<size_t>(pos - 1)];
-          --pos;
-        }
-        top[static_cast<size_t>(pos)] = {v, i};
-        min_top = top[static_cast<size_t>(k - 1)].first;
-      }
-    }
-  }
-  if (ntop > 1 && ntop < k) {
-    std::sort(top.begin(), top.begin() + ntop,
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-  }
-  const float lse = mx + static_cast<float>(std::log(std::max(sum_exp, 1e-30)));
-  for (int i = 0; i < k; ++i) {
-    if (i < ntop) {
-      out_ids[i] = top[static_cast<size_t>(i)].second;
-      out_lp[i] = top[static_cast<size_t>(i)].first - lse;
-    } else {
-      out_ids[i] = 0;
-      out_lp[i] = -30.0f;
-    }
-  }
-}
-
-void sched_topk_gumbel_dice(const float* logits, int V,
-                            const htr::SamplingParams& sp_draft,
-                            htr::SparseProbs& probs,
-                            htr::SamplerScratch& scratch,
-                            uint32_t seed_lo, uint32_t seed_hi, uint32_t pos, uint32_t branch_id,
-                            int k, int32_t* out_ids, float* out_lp) {
-  std::array<std::pair<float, int32_t>, 8> top{};
-  for (int i = 0; i < k; ++i) top[static_cast<size_t>(i)] = {-1e30f, 0};
-  auto try_insert = [&](float sc, int32_t id) {
-    if (sc <= top[static_cast<size_t>(k - 1)].first) return;
-    int p = k - 1;
-    while (p > 0 && sc > top[static_cast<size_t>(p - 1)].first) {
-      top[static_cast<size_t>(p)] = top[static_cast<size_t>(p - 1)];
-      --p;
-    }
-    top[static_cast<size_t>(p)] = {sc, id};
-  };
-
-  const bool has_filter = (sp_draft.top_k > 0) || (sp_draft.top_p < 0.9999f) || (sp_draft.min_p > 0.0f);
-  if (has_filter) {
-    (void)htr::compute_filtered_probs_sparse(logits, V, sp_draft, probs, scratch);
-    if (!probs.is_dense) {
-      for (const auto& e : probs.entries) {
-        if (e.prob <= 0.0f) continue;
-        const float sc = std::log(e.prob) +
-                         philox_gumbel_f32(seed_lo, seed_hi, pos, branch_id, static_cast<uint32_t>(e.id));
-        try_insert(sc, e.id);
-      }
-    } else {
-      for (int i = 0; i < V; ++i) {
-        const float p = probs.dense[static_cast<size_t>(i)];
-        if (p <= 0.0f) continue;
-        const float sc = std::log(p) +
-                         philox_gumbel_f32(seed_lo, seed_hi, pos, branch_id, static_cast<uint32_t>(i));
-        try_insert(sc, i);
-      }
-    }
-  } else {
-    const float inv_t_draft = 1.0f / std::max(1e-4f, sp_draft.temperature);
-    float mx = logits[0];
-    int32_t mx_id = 0;
-    for (int i = 1; i < V; ++i) {
-      if (logits[i] > mx) {
-        mx = logits[i];
-        mx_id = i;
-      }
-    }
-    {
-      const float sc0 = mx * inv_t_draft +
-                        philox_gumbel_f32(seed_lo, seed_hi, pos, branch_id, static_cast<uint32_t>(mx_id));
-      try_insert(sc0, mx_id);
-    }
-    const float pre_cut = mx - 12.0f;
-    for (int i = 0; i < V; ++i) {
-      if (i == mx_id) continue;
-      if (logits[i] > pre_cut) {
-        const float sc = logits[i] * inv_t_draft +
-                         philox_gumbel_f32(seed_lo, seed_hi, pos, branch_id, static_cast<uint32_t>(i));
-        try_insert(sc, i);
-      }
-    }
-    for (int i = 0; i < V; ++i) {
-      if (logits[i] > pre_cut || i == mx_id) continue;
-      const float z = logits[i] * inv_t_draft;
-      if (z + kMaxPhiloxGumbel > top[static_cast<size_t>(k - 1)].first) {
-        const float sc = z + philox_gumbel_f32(seed_lo, seed_hi, pos, branch_id, static_cast<uint32_t>(i));
-        try_insert(sc, i);
-      }
-    }
-  }
-  const float gmax = top[0].first;
-  double se = 0.0;
-  for (int i = 0; i < k; ++i) se += std::exp(static_cast<double>(top[static_cast<size_t>(i)].first - gmax));
-  const float lse = gmax + static_cast<float>(std::log(std::max(se, 1e-30)));
-  for (int i = 0; i < k; ++i) {
-    out_ids[i] = top[static_cast<size_t>(i)].second;
-    out_lp[i] = top[static_cast<size_t>(i)].first - lse;
-  }
-}
-
 }  // namespace
 
 void log_tree_spec_config() {
@@ -1684,7 +1556,6 @@ void log_tree_spec_config() {
 bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
                                      int max_depth,
                                      int budget,
-                                     std::vector<float>& tree_base_backup,
                                      std::vector<float>& logits_t,
                                      htr::SparseProbs& probs,
                                      htr::SamplerScratch& scratch) {
@@ -1694,73 +1565,51 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   const int K = std::min(max_depth, 5);
   int eff_budget = std::clamp(budget, 2, 16);
 
-  (void)ds->draft_backbone_only(eng_.context(), eng_.ops(), eng_.htr_kernels(), eng_.weights(),
-                                job->slot, job->next_tok, eng_.slot_pos(job->slot) - 1, K,
-                                eng_.rope_freq(0));
-  tree_base_backup.resize(static_cast<size_t>(K) * V);
-  float* gpu_lg = const_cast<float*>(ds->last_mtp_logits());
-  std::memcpy(tree_base_backup.data(), gpu_lg, static_cast<size_t>(K) * V * sizeof(float));
-
   const bool is_prob = job->is_prob();
   htr::SamplingParams sp_draft = job->sp;
   if (is_prob) {
     sp_draft.temperature = std::max(1e-4f, job->sp.temperature * configured_tree_tau());
   }
-  const uint32_t pos0 = static_cast<uint32_t>(job->cur_pos + 1);
+  const DraftSampling how{is_prob ? &sp_draft : nullptr, job->dice_lo, job->dice_hi,
+                          static_cast<uint32_t>(job->cur_pos + 1), job->branch_id};
+
+  // chain[d] holds the candidates for depth d + 1 when every token before it is the draft model's first choice.
+  std::array<DraftTop8, 5> chain;
+  if (!ds->draft_tree_chain(eng_.context(), eng_.ops(), eng_.htr_kernels(), eng_.weights(),
+                            job->slot, job->next_tok, eng_.slot_pos(job->slot) - 1, K,
+                            eng_.rope_freq(0), how, chain.data())) {
+    return false;
+  }
 
   struct Frontier {
     int node_id;
     int child_depth;
+    int32_t token;
     double parent_cum;
     int ptr;
-    int32_t c_ids[8];
-    float c_lp[8];
+    bool known;  // false: top is not there yet, and parent_cum is the most its candidates can score
+    DraftTop8 top;
   };
   std::vector<Frontier> frontier;
   frontier.reserve(16);
-  std::array<bool, 5> row_dirty{};
-
-  auto expand_parent = [&](int node_id, int child_dep, int32_t par_tok, double par_cum) {
-    if (row_dirty[static_cast<size_t>(child_dep)]) {
-      std::memcpy(gpu_lg + static_cast<size_t>(child_dep) * V,
-                  tree_base_backup.data() + static_cast<size_t>(child_dep) * V,
-                  static_cast<size_t>(V) * sizeof(float));
-    }
-    row_dirty[static_cast<size_t>(child_dep)] = true;
-    ds->dispatch_markov_add_gpu(eng_.context(), eng_.weights(), child_dep, par_tok);
-    const float* row = gpu_lg + static_cast<size_t>(child_dep) * V;
-
-    Frontier fr{};
-    fr.node_id = node_id;
-    fr.child_depth = child_dep;
-    fr.parent_cum = par_cum;
-    fr.ptr = 0;
-    if (!is_prob) {
-      sched_topk_logprobs_greedy(row, V, 8, fr.c_ids, fr.c_lp);
-    } else {
-      sched_topk_gumbel_dice(row, V, sp_draft, probs, scratch,
-                             job->dice_lo, job->dice_hi,
-                             pos0 + static_cast<uint32_t>(child_dep), job->branch_id,
-                             8, fr.c_ids, fr.c_lp);
-    }
-    frontier.push_back(fr);
-  };
 
   int32_t t_tokens[16]{};
   int32_t t_parents[16]{};
   int32_t t_depths[16]{};
+  std::array<bool, 16> on_chain{};
   int T = 1;
   t_tokens[0] = job->next_tok;
   t_parents[0] = -1;
   t_depths[0] = 0;
-  expand_parent(0, 0, job->next_tok, 0.0);
+  on_chain[0] = true;
+  frontier.push_back({0, 0, job->next_tok, 0.0, 0, true, chain[0]});
 
   const bool shrink_on = tree_shrink_enabled();
   const int shrink_min = std::min(eff_budget, tree_shrink_min_t());
   const float shrink_sc = tree_shrink_scale();
 
-  if (!shrink_on && adaptive_tree_enabled() && !frontier.empty()) {
-    const float p0 = std::exp(frontier[0].c_lp[0]);
+  if (!shrink_on && adaptive_tree_enabled()) {
+    const float p0 = std::exp(chain[0].lp[0]);
     if (p0 >= 0.25f && p0 < adaptive_tree_low_p() && K >= 3) {
       eff_budget = std::min(16, std::max(eff_budget, 8));
     }
@@ -1772,9 +1621,9 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
     int best_f = -1;
     double best_sc = -1e30;
     for (int fi = 0; fi < static_cast<int>(frontier.size()); ++fi) {
-      auto& f = frontier[static_cast<size_t>(fi)];
+      const auto& f = frontier[static_cast<size_t>(fi)];
       if (f.ptr >= 8) continue;
-      const double sc = f.parent_cum + static_cast<double>(f.c_lp[f.ptr]);
+      const double sc = f.parent_cum + (f.known ? static_cast<double>(f.top.lp[static_cast<size_t>(f.ptr)]) : 0.0);
       if (sc > best_sc) {
         best_sc = sc;
         best_f = fi;
@@ -1789,19 +1638,27 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
     }
 
     auto& wf = frontier[static_cast<size_t>(best_f)];
-    const int32_t ctok = wf.c_ids[wf.ptr];
+    if (!wf.known) {  // a side branch costs its own GPU round trip, so only look when it could be the best
+      wf.top = ds->draft_tree_branch(eng_.context(), eng_.weights(), wf.child_depth, wf.token, how);
+      wf.known = true;
+      continue;
+    }
+    const int32_t ctok = wf.top.id[static_cast<size_t>(wf.ptr)];
     const int cdep = wf.child_depth;
     const int par_id = wf.node_id;
+    const bool first_choice = wf.ptr == 0;
     wf.ptr += 1;
 
     const int nid = T++;
     t_tokens[nid] = ctok;
     t_parents[nid] = par_id;
     t_depths[nid] = cdep + 1;
+    on_chain[static_cast<size_t>(nid)] = on_chain[static_cast<size_t>(par_id)] && first_choice;
     expected_tokens += cand_p_hat;
 
     if (cdep + 1 < K && T < eff_budget) {
-      expand_parent(nid, cdep + 1, ctok, best_sc);
+      const bool known = on_chain[static_cast<size_t>(nid)];
+      frontier.push_back({nid, cdep + 1, ctok, best_sc, 0, known, known ? chain[static_cast<size_t>(cdep + 1)] : DraftTop8{}});
     }
   }
 
@@ -1894,7 +1751,6 @@ void Dsv41Scheduler::worker_loop() {
 
   std::vector<float> w_logits;
   std::vector<float> w_logits_batch;
-  std::vector<float> w_tree_backup;
   std::vector<int> w_slots;
   std::vector<int32_t> w_toks;
   std::vector<int32_t> w_argmax_ids;
@@ -2430,7 +2286,7 @@ void Dsv41Scheduler::worker_loop() {
           tree_bud >= 2 &&
           (!job->is_prob() || dice_enabled())) {
         const int k_req = std::min(k_tier, room);
-        const bool alive = run_tree_verify(job, k_req, tree_bud, w_tree_backup,
+        const bool alive = run_tree_verify(job, k_req, tree_bud,
                                            w_logits, w_probs, w_scratch);
         if (!alive) {
           drop_deferred_sam(job);

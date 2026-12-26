@@ -39,6 +39,18 @@ struct DSparkDraftJob {
   float* conf = nullptr;                      // out: chance each draft is right when those before it are
 };
 
+// How a chat picks its drafts. sp must already hold the draft temperature; null = greedy.
+struct DraftSampling {
+  const htr::SamplingParams* sp = nullptr;
+  uint32_t seed_lo = 0, seed_hi = 0, pos0 = 0, branch_id = 0;
+};
+
+// The eight best tokens for one place in a draft tree, best first, with their log probabilities.
+struct DraftTop8 {
+  std::array<int32_t, 8> id{};
+  std::array<float, 8> lp{};
+};
+
 // DSpark-5 HTR-W1.1 speculative drafter (1..3 MTP layers, 128E MoE top-3, FrSpec-16K+512dyn Q4
 // GL2-resident Markov head, zero-copy FrSpec-16K lm_head slice, async GPU rollback, GPU DICE).
 // Encapsulates all DSpark runtime buffers (zero overhead when opts_.dspark_k == 0).
@@ -79,15 +91,18 @@ class Dsv41DSpark {
     return static_cast<const uint16_t*>(b_x_.host_ptr());
   }
   htr::HrxBuffer& main_hiddens_buf_mut() { return b_main_hiddens_; }
-  bool draft_backbone_only(const htr::HrxContext& ctx,
-                           const Dsv41OpsHrx& ops,
-                           const HtrW11Kernels& htr,
-                           const Dsv41Weights& weights,
-                           int slot, int32_t last_tok, int main_pos, int K,
-                           const htr::HrxBuffer& cos0);
-  void dispatch_markov_add_gpu(const htr::HrxContext& ctx,
-                               const Dsv41Weights& weights,
-                               int step, int32_t prev_tok);
+  // Draft tree: runs the draft model once and fills out[0..K-1], where out[i] follows the best token of out[i - 1].
+  // The GPU does all of it in one go.
+  bool draft_tree_chain(const htr::HrxContext& ctx,
+                        const Dsv41OpsHrx& ops,
+                        const HtrW11Kernels& htr,
+                        const Dsv41Weights& weights,
+                        int slot, int32_t last_tok, int main_pos, int K,
+                        const htr::HrxBuffer& cos0,
+                        const DraftSampling& how, DraftTop8* out);
+  // The same for another token at place `step` of the tree that draft_tree_chain started.
+  DraftTop8 draft_tree_branch(const htr::HrxContext& ctx, const Dsv41Weights& weights,
+                              int step, int32_t prev_tok, const DraftSampling& how);
 
   // Async/invariant reset & rollback (no host std::memset stall on win_kv_ by default).
   void reset_slot(int slot);
@@ -159,6 +174,9 @@ class Dsv41DSpark {
 
  private:
   void init_frspec_markov_q4(const htr::HrxContext& ctx, const Dsv41Weights& weights);
+  void init_markov_q8(const Dsv41DSparkWeights& ds);
+  void dispatch_top8(const htr::HrxContext& ctx, int step, const DraftSampling& how);
+  DraftTop8 read_top8(int step, bool greedy) const;
   void dispatch_zero_win_kv(const htr::HrxContext& ctx, int slot, int start_row, int clear_cnt);
 
   bool ready_ = false;
@@ -235,6 +253,14 @@ class Dsv41DSpark {
   htr::HrxBuffer b_mtp_toks_;      // I32  [B + 1]
   htr::HrxBuffer b_mtp_margins_;   // F32  [B]
   htr::HrxBuffer b_mtp_confs_;     // F32  [B]
+  htr::HrxBuffer b_tree_base_;     // F32  [5, VOCAB_SIZE] draft logits before the Markov head
+  htr::HrxBuffer b_mkv_q8_;        // I8   [VOCAB_SIZE, 256] Markov head
+  htr::HrxBuffer b_mkv_scale_;     // F32  [VOCAB_SIZE]
+  htr::HrxBuffer b_row_max_;       // F32  [5] highest logit after the Markov head, chat 0
+  htr::HrxBuffer b_cand_;          // I32  [VOCAB_SIZE] tokens worth a look
+  htr::HrxBuffer b_cand_count_;    // I32  [5]
+  htr::HrxBuffer b_top_ids_;       // I32  [5, 16]
+  htr::HrxBuffer b_top_scores_;    // F32  [5, 16]
 
   htr::HrxBuffer b_htr_sx_;        // BF16/F16 scratch for HTR RHT-128
   htr::HrxBuffer b_htr_sy_;        // F32 scratch for HTR

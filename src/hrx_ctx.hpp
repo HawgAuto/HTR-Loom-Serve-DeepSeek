@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
+#include <initializer_list>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -98,29 +101,42 @@ class HrxGraph {
 
   void begin(hrx_device_t device);
   // Adds a kernel node depending on the current DAG frontier.
-  hrx_graph_node_t add_kernel(const HrxModule& mod, const std::string& kernel_name,
+  void add_kernel(const HrxModule& mod, const std::string& kernel_name,
                               uint32_t gx, uint32_t gy, uint32_t gz,
                               const hrx_buffer_ref_t* bindings, size_t binding_count,
                               const void* constants = nullptr, size_t constants_size = 0,
                               uint32_t wx = 0, uint32_t wy = 0, uint32_t wz = 0);
-  // Fork/Join DAG helpers: sibling branches share parent frontier with zero inter-branch barrier
-  void fork_begin();
-  void fork_branch();
-  void fork_join();
+  // Lanes run side by side. Between lanes_begin and lanes_end each kernel waits only for the one before it in its own
+  // lane, and a lane's first kernel for the lanes named in `after`. Kernels that can run together are placed together.
+  // Lanes must not share scratch memory.
+  void lanes_begin();
+  void lane(int id, std::initializer_list<int> after = {});
+  void lanes_end();
 
   void instantiate(hrx_queue_t queue);
   void launch(hrx_stream_t stream) const;
 
  private:
-  struct ForkFrame {
-    std::vector<hrx_graph_node_t> parent_frontier;
-    std::vector<hrx_graph_node_t> branch_leaves;
-    bool branch_has_nodes = false;
+  struct Pending {
+    const HrxModule* mod;
+    std::string name;
+    std::array<uint32_t, 6> size;
+    std::vector<hrx_buffer_ref_t> bindings;
+    std::vector<uint8_t> constants;
+    std::vector<int> deps;  // indices into pending_
+    int level;
+  };
+  struct Lane {
+    int last = -1;
+    std::vector<int> after;
   };
   hrx_graph_t graph_ = nullptr;
   hrx_graph_exec_t exec_ = nullptr;
   std::vector<hrx_graph_node_t> frontier_;
-  std::vector<ForkFrame> fork_stack_;
+  bool in_lanes_ = false;
+  int lane_ = 0;
+  std::map<int, Lane> lanes_;
+  std::vector<Pending> pending_;
 };
 
 struct HrxOptions {
@@ -211,9 +227,9 @@ class HrxContext {
 
   void set_capture_graph(HrxGraph* g) const { capture_graph_ = g; }
   bool capturing_graph() const { return capture_graph_ != nullptr; }
-  void graph_fork_begin() const { if (capture_graph_) capture_graph_->fork_begin(); }
-  void graph_fork_branch() const { if (capture_graph_) capture_graph_->fork_branch(); }
-  void graph_fork_join() const { if (capture_graph_) capture_graph_->fork_join(); }
+  void graph_lanes_begin() const { if (capture_graph_) capture_graph_->lanes_begin(); }
+  void graph_lane(int id, std::initializer_list<int> after = {}) const { if (capture_graph_) capture_graph_->lane(id, after); }
+  void graph_lanes_end() const { if (capture_graph_) capture_graph_->lanes_end(); }
   void barrier() const;
   void flush() const;
   // Submits queued work every n dispatches (0 = only when asked), so the GPU starts while the CPU still queues the rest.

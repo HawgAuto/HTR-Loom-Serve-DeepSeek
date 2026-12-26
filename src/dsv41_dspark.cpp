@@ -28,6 +28,8 @@ inline constexpr const char* kSymDsparkAttn =
 inline constexpr const char* kSymMhcPreOnly = "k_mhc_pre_only";
 inline constexpr const char* kSymMarkovAddStep = "k_dspark_markov_add_step";
 inline constexpr const char* kSymPickConfStep = "k_dspark_pick_conf_step";
+inline constexpr const char* kSymCandidates = "k_dspark_candidates";
+inline constexpr const char* kSymTop8Step = "k_dspark_top8_step";
 
 // Pure-Loom fast DSpark kernels (dsv41_dspark_fast.hsaco)
 inline constexpr const char* kSymSeedMtpH = "dspark_seed_mtp_h";
@@ -228,6 +230,8 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   (void)mod_ops_.get_export(kSymMhcPreOnly);
   (void)mod_ops_.get_export(kSymMarkovAddStep);
   (void)mod_ops_.get_export(kSymPickConfStep);
+  (void)mod_ops_.get_export(kSymCandidates);
+  (void)mod_ops_.get_export(kSymTop8Step);
 
   // Load pure-Loom fast DSpark kernels if present alongside ops hsaco (or override env).
   mod_fast_loaded_ = false;
@@ -342,6 +346,15 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   b_mtp_toks_     = alloc(chats * kChatStride);
   b_mtp_margins_  = alloc(chats * kChatStride);
   b_mtp_confs_    = alloc(chats * kChatStride);
+  b_tree_base_    = alloc(static_cast<size_t>(Config::DSPARK_BLOCK_SIZE) * Config::VOCAB_SIZE * sizeof(float));
+  b_mkv_q8_       = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * Config::DSPARK_MARKOV_RANK);
+  b_mkv_scale_    = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(float));
+  b_row_max_      = alloc(64);
+  b_cand_         = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(int32_t));
+  b_cand_count_   = alloc(64);
+  init_markov_q8(weights.dspark());
+  b_top_ids_      = alloc(static_cast<size_t>(Config::DSPARK_BLOCK_SIZE) * 16 * sizeof(int32_t));
+  b_top_scores_   = alloc(static_cast<size_t>(Config::DSPARK_BLOCK_SIZE) * 16 * sizeof(float));
 
   const size_t sx_elems = std::max(static_cast<size_t>(kSeedChunk) * 3 * D,
                                    rows * OG * (static_cast<size_t>(HD) * H / OG + 128));  // wo_a pads each group
@@ -356,6 +369,21 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   init_frspec_markov_q4(ctx, weights);
   reset_all();
   ready_ = true;
+}
+
+// The Markov head only adjusts drafts, so INT8 is plenty and halves what each drafted token has to read.
+void Dsv41DSpark::init_markov_q8(const Dsv41DSparkWeights& ds) {
+  constexpr int R = Config::DSPARK_MARKOV_RANK;
+  const auto* src = static_cast<const uint16_t*>(ds.markov_head.host_ptr());
+  auto* q8 = static_cast<int8_t*>(b_mkv_q8_.host_ptr());
+  auto* scale = static_cast<float*>(b_mkv_scale_.host_ptr());
+  for (int v = 0; v < Config::VOCAB_SIZE; ++v) {
+    const uint16_t* row = src + static_cast<size_t>(v) * R;
+    float top = 1e-20f;
+    for (int i = 0; i < R; ++i) top = std::max(top, std::fabs(bf16_to_f32_fast(row[i])));
+    scale[v] = top / 127.0f;
+    for (int i = 0; i < R; ++i) q8[static_cast<size_t>(v) * R + i] = static_cast<int8_t>(std::lrint(bf16_to_f32_fast(row[i]) / scale[v]));
+  }
 }
 
 void Dsv41DSpark::note_emitted_token(int slot, int32_t tok) {
@@ -1011,12 +1039,12 @@ void Dsv41DSpark::draft_group(const htr::HrxContext& ctx,
 
 void Dsv41DSpark::dispatch_markov_add(const htr::HrxContext& ctx, const Dsv41DSparkWeights& ds,
                                       int step, int mask, int rows) {
-  constexpr int V = Config::VOCAB_SIZE;
-  hrx_buffer_ref_t refs[4] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), ds.markov_head.ref(), b_mtp_toks_.ref()};
+  hrx_buffer_ref_t refs[6] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), b_mkv_q8_.ref(), b_mkv_scale_.ref(),
+                              b_mtp_toks_.ref(), b_row_max_.ref()};
   struct __attribute__((packed)) C {
-    int32_t step, mask, rows, V, R;
-  } c{step, mask, rows, V, Config::DSPARK_MARKOV_RANK};
-  ctx.dispatch(mod_ops_, kSymMarkovAddStep, cdiv(V, 8), 1, 1, refs, 4, &c, sizeof(c), 256, 1, 1);
+    int32_t step, mask, rows, V;
+  } c{step, mask, rows, Config::VOCAB_SIZE};
+  ctx.dispatch(mod_ops_, kSymMarkovAddStep, cdiv(Config::VOCAB_SIZE, 16), 1, 1, refs, 6, &c, sizeof(c), 256, 1, 1);
 }
 
 int Dsv41DSpark::draft_slot(const htr::HrxContext& ctx,
@@ -1060,29 +1088,89 @@ bool Dsv41DSpark::can_draft(const Dsv41Weights& weights, int slot, int K) const 
   return true;
 }
 
-bool Dsv41DSpark::draft_backbone_only(const htr::HrxContext& ctx,
-                                      const Dsv41OpsHrx& ops,
-                                      const HtrW11Kernels& htr,
-                                      const Dsv41Weights& weights,
-                                      int slot, int32_t last_tok, int main_pos, int K,
-                                      const htr::HrxBuffer& cos0) {
-  const auto& ds = weights.dspark();
-  if (!ready_ || !ds.loaded || K <= 0) return false;
-  const int take = std::min(K, Config::DSPARK_BLOCK_SIZE);
-  int mslot = 0;
-  DSparkDraftJob job{slot, last_tok, main_pos, take};
-  job.pos0 = static_cast<uint32_t>(main_pos + 1);
-  const bool use_frspec = run_backbone_and_head(ctx, ops, htr, weights, &job, 1, take, cos0, mslot);
-  ctx.sync();
-  return use_frspec;
+void Dsv41DSpark::dispatch_top8(const htr::HrxContext& ctx, int step, const DraftSampling& how) {
+  const size_t row = static_cast<size_t>(step);
+  const size_t logits = row * Config::VOCAB_SIZE * sizeof(float);
+  struct __attribute__((packed)) C {
+    int32_t step;
+    float inv_t, top_p, min_p;
+    int32_t top_k;
+    uint32_t seed_lo, seed_hi, pos, branch;
+  } c{step, 0.0f, 1.0f, 0.0f, 0,
+      how.seed_lo, how.seed_hi, how.pos0 + static_cast<uint32_t>(step), how.branch_id};
+  if (how.sp) {
+    c.inv_t = 1.0f / std::max(1e-4f, how.sp->temperature);
+    c.top_p = how.sp->top_p;
+    c.min_p = how.sp->min_p;
+    c.top_k = how.sp->top_k;
+  }
+  hrx_buffer_ref_t lrefs[4] = {b_cand_.ref(), b_cand_count_.ref(row * 4), b_mtp_logits_.ref(logits), b_row_max_.ref()};
+  struct __attribute__((packed)) L {
+    int32_t step, V;
+    float inv_t;
+  } l{step, Config::VOCAB_SIZE, c.inv_t};
+  ctx.dispatch(mod_ops_, kSymCandidates, cdiv(Config::VOCAB_SIZE, 1024), 1, 1, lrefs, 4, &l, sizeof(l), 256, 1, 1);
+  hrx_buffer_ref_t refs[7] = {b_mtp_toks_.ref(), b_top_ids_.ref(row * 64), b_top_scores_.ref(row * 64),
+                              b_mtp_logits_.ref(logits), b_row_max_.ref(), b_cand_.ref(), b_cand_count_.ref(row * 4)};
+  ctx.dispatch(mod_ops_, kSymTop8Step, 1, 1, 1, refs, 7, &c, sizeof(c), 256, 1, 1);
 }
 
-void Dsv41DSpark::dispatch_markov_add_gpu(const htr::HrxContext& ctx,
-                                          const Dsv41Weights& weights,
-                                          int step, int32_t prev_tok) {
-  static_cast<int32_t*>(b_mtp_toks_.host_ptr())[step > 0 ? step - 1 : Config::DSPARK_BLOCK_SIZE] = prev_tok;
-  dispatch_markov_add(ctx, weights.dspark(), step, /*mask=*/1, /*rows=*/0);
+DraftTop8 Dsv41DSpark::read_top8(int step, bool greedy) const {
+  const int32_t* id = static_cast<const int32_t*>(b_top_ids_.host_ptr()) + step * 16;
+  const float* score = static_cast<const float*>(b_top_scores_.host_ptr()) + step * 16;
+  float log_sum = score[8];
+  if (!greedy) {  // the odds among the eight, noise included
+    double sum = 0.0;
+    for (int i = 0; i < 8; ++i) sum += std::exp(static_cast<double>(score[i] - score[0]));
+    log_sum = score[0] + static_cast<float>(std::log(sum));
+  }
+  DraftTop8 t;
+  for (int i = 0; i < 8; ++i) {
+    t.id[static_cast<size_t>(i)] = id[i];
+    t.lp[static_cast<size_t>(i)] = std::max(score[i] - log_sum, -1e30f);
+  }
+  return t;
+}
+
+bool Dsv41DSpark::draft_tree_chain(const htr::HrxContext& ctx,
+                                   const Dsv41OpsHrx& ops,
+                                   const HtrW11Kernels& htr,
+                                   const Dsv41Weights& weights,
+                                   int slot, int32_t last_tok, int main_pos, int K,
+                                   const htr::HrxBuffer& cos0,
+                                   const DraftSampling& how, DraftTop8* out) {
+  if (!can_draft(weights, slot, K)) return false;
+  DSparkDraftJob job{slot, last_tok, main_pos, std::min(K, Config::DSPARK_BLOCK_SIZE)};
+  job.pos0 = static_cast<uint32_t>(main_pos + 1);
+  const bool no_frspec = std::exchange(frspec_disabled_, true);  // the tree needs logits for every token
+  int mslot = 0;
+  run_backbone_and_head(ctx, ops, htr, weights, &job, 1, job.K, cos0, mslot);
+  frspec_disabled_ = no_frspec;
+  for (int step = 0; step < job.K; ++step) {
+    static_cast<float*>(b_row_max_.host_ptr())[step] = -1e30f;
+    static_cast<int32_t*>(b_cand_count_.host_ptr())[step] = 0;
+  }
+  ctx.copy_d2d(b_mtp_logits_, 0, b_tree_base_, 0, static_cast<size_t>(job.K) * Config::VOCAB_SIZE * sizeof(float));
+  for (int step = 0; step < job.K; ++step) {
+    dispatch_markov_add(ctx, weights.dspark(), step, /*mask=*/1, job.K);
+    dispatch_top8(ctx, step, how);
+  }
   ctx.sync();
+  for (int step = 0; step < job.K; ++step) out[step] = read_top8(step, how.sp == nullptr);
+  return true;
+}
+
+DraftTop8 Dsv41DSpark::draft_tree_branch(const htr::HrxContext& ctx, const Dsv41Weights& weights,
+                                         int step, int32_t prev_tok, const DraftSampling& how) {
+  const size_t bytes = static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(float), off = static_cast<size_t>(step) * bytes;
+  static_cast<int32_t*>(b_mtp_toks_.host_ptr())[step > 0 ? step - 1 : Config::DSPARK_BLOCK_SIZE] = prev_tok;
+  static_cast<float*>(b_row_max_.host_ptr())[step] = -1e30f;
+  static_cast<int32_t*>(b_cand_count_.host_ptr())[step] = 0;
+  ctx.copy_d2d(b_tree_base_, off, b_mtp_logits_, off, bytes);
+  dispatch_markov_add(ctx, weights.dspark(), step, /*mask=*/1, /*rows=*/0);
+  dispatch_top8(ctx, step, how);
+  ctx.sync();
+  return read_top8(step, how.sp == nullptr);
 }
 
 }  // namespace dsv41

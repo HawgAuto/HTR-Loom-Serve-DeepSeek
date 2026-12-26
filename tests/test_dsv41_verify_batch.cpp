@@ -2,6 +2,7 @@
 // Run it again with DSV41_NO_FUSED_VERIFY_BATCH=1 to cover the fallback used above 16,384 tokens.
 #include "dsv41_dspark.hpp"
 #include "dsv41_engine.hpp"
+#include "philox_gumbel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -203,6 +205,61 @@ int main(int argc, char** argv) try {
     bad += !ok;
     std::printf("[%s] drafting together: %d of %d first drafts the same, confidence differs by %.4f, GPU picks match the sampler %d of %d\n",
                 ok ? "PASS" : "FAIL", alike, drafts, conf_diff / drafts, matched, picks);
+  }
+
+  // Draft tree: the GPU's eight best tokens must be the ones a CPU finds in the same logits.
+  if (e.dspark_ready()) {
+    auto* ds = e.dspark_raw();
+    int rows = 0, same8 = 0, same_first = 0, branches = 0, same_branch = 0;
+    double lp_diff = 0;
+    htr::SparseProbs probs;
+    htr::SamplerScratch scratch;
+    for (int s = 0; s < 40; ++s) {
+      htr::SamplingParams sp;
+      sp.temperature = 0.5f + 0.03f * static_cast<float>(s);
+      const int kind = s % 5;  // greedy, plain, top_p, top_k, min_p
+      if (kind == 2) sp.top_p = 0.9f;
+      if (kind == 3) sp.top_k = 40;
+      if (kind == 4) sp.min_p = 0.05f;
+      const dsv41::DraftSampling how{kind ? &sp : nullptr, static_cast<uint32_t>(s * 31), 5u, static_cast<uint32_t>(900 + s), 3u};
+      const int slot = s % 4;
+      const int32_t last = cont[slot][static_cast<size_t>(s % 30)];
+      dsv41::DraftTop8 top[5];
+      ds->draft_tree_chain(ctx, e.ops(), e.htr_kernels(), e.weights(), slot, last, e.slot_pos(slot) - 1, 5, e.rope_freq(0), how, top);
+      for (int i = 0; i < 5; ++i) {
+        const float* lg = ds->last_mtp_logits() + static_cast<size_t>(i) * V;
+        std::vector<std::pair<double, int32_t>> want;
+        double sum = 0;
+        if (kind == 0) {
+          const float mx = *std::max_element(lg, lg + V);
+          for (int v = 0; v < V; ++v) { want.push_back({lg[v], v}); sum += std::exp(static_cast<double>(lg[v] - mx)); }
+          sum = mx + std::log(sum);
+        } else {
+          htr::compute_filtered_probs_sparse(lg, V, sp, probs, scratch);
+          auto add = [&](double p, int32_t id) {
+            if (p > 0) want.push_back({std::log(p) + dsv41::philox_gumbel_f32(how.seed_lo, how.seed_hi, how.pos0 + static_cast<uint32_t>(i), how.branch_id, static_cast<uint32_t>(id)), id});
+          };
+          if (probs.is_dense) for (int v = 0; v < V; ++v) add(probs.dense[static_cast<size_t>(v)], v);
+          else for (const auto& x : probs.entries) add(x.prob, x.id);
+        }
+        std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        ++rows;
+        same_first += want[0].second == top[i].id[0];
+        if (kind == 0) lp_diff = std::max(lp_diff, std::fabs(want[0].first - sum - top[i].lp[0]));
+        const size_t n8 = std::min<size_t>(8, want.size());
+        bool all = true;
+        if (kind <= 1) for (size_t j = 0; j < n8; ++j) all &= want[j].second == top[i].id[j] || want[j].first < want[0].first - 15;
+        same8 += all;
+      }
+      const int step = 1 + s % 4;
+      const auto again = ds->draft_tree_branch(ctx, e.weights(), step, top[step - 1].id[0], how);
+      ++branches;
+      same_branch += again.id == top[step].id && again.lp == top[step].lp;
+    }
+    const bool ok = same8 == rows && same_first >= rows * 98 / 100 && same_branch == branches && lp_diff < 1e-3;
+    bad += !ok;
+    std::printf("[%s] draft tree: best token matches the CPU %d of %d, all eight %d of %d, log probability within %.1e, side branches repeat the main one %d of %d\n",
+                ok ? "PASS" : "FAIL", same_first, rows, same8, rows, lp_diff, same_branch, branches);
   }
   return bad ? 1 : 0;
 } catch (const std::exception& e) {

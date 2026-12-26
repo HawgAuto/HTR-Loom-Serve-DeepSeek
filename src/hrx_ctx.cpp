@@ -1,3 +1,4 @@
+#include <numeric>
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -139,7 +140,7 @@ void HrxModule::reset() {
 HrxGraph::~HrxGraph() { reset(); }
 
 HrxGraph::HrxGraph(HrxGraph&& o) noexcept
-    : graph_(o.graph_), exec_(o.exec_), frontier_(std::move(o.frontier_)), fork_stack_(std::move(o.fork_stack_)) {
+    : graph_(o.graph_), exec_(o.exec_), frontier_(std::move(o.frontier_)) {
   o.graph_ = nullptr;
   o.exec_ = nullptr;
 }
@@ -150,7 +151,6 @@ HrxGraph& HrxGraph::operator=(HrxGraph&& o) noexcept {
     graph_ = o.graph_;
     exec_ = o.exec_;
     frontier_ = std::move(o.frontier_);
-    fork_stack_ = std::move(o.fork_stack_);
     o.graph_ = nullptr;
     o.exec_ = nullptr;
   }
@@ -167,7 +167,6 @@ void HrxGraph::reset() {
     graph_ = nullptr;
   }
   frontier_.clear();
-  fork_stack_.clear();
 }
 
 void HrxGraph::begin(hrx_device_t device) {
@@ -175,12 +174,29 @@ void HrxGraph::begin(hrx_device_t device) {
   HRX_CHECK(hrx_graph_create(device, 0, &graph_));
 }
 
-hrx_graph_node_t HrxGraph::add_kernel(
+void HrxGraph::add_kernel(
     const HrxModule& mod, const std::string& kernel_name,
     uint32_t gx, uint32_t gy, uint32_t gz,
     const hrx_buffer_ref_t* bindings, size_t binding_count,
     const void* constants, size_t constants_size,
     uint32_t wx, uint32_t wy, uint32_t wz) {
+  if (in_lanes_) {
+    Pending p{&mod, kernel_name, {gx, gy, gz, wx, wy, wz}, {bindings, bindings + binding_count}, {}, {}, 0};
+    const auto* cb = static_cast<const uint8_t*>(constants);
+    if (cb) p.constants.assign(cb, cb + constants_size);
+    Lane& ln = lanes_[lane_];
+    if (ln.last >= 0) {
+      p.deps.push_back(ln.last);
+    } else {
+      for (int a : ln.after) {
+        if (lanes_[a].last >= 0) p.deps.push_back(lanes_[a].last);
+      }
+    }
+    for (int d : p.deps) p.level = std::max(p.level, pending_[static_cast<size_t>(d)].level + 1);
+    ln.last = static_cast<int>(pending_.size());
+    pending_.push_back(std::move(p));
+    return;
+  }
   const HrxKernelExport& exp = mod.get_export(kernel_name);
   hrx_graph_kernel_node_attrs_t attrs{
       .executable = mod.handle(),
@@ -205,40 +221,54 @@ hrx_graph_node_t HrxGraph::add_kernel(
       static_cast<uint32_t>(frontier_.size()), &attrs, &node));
   frontier_.clear();
   frontier_.push_back(node);
-  if (!fork_stack_.empty()) fork_stack_.back().branch_has_nodes = true;
-  return node;
 }
 
-void HrxGraph::fork_begin() {
-  ForkFrame f;
-  f.parent_frontier = frontier_;
-  f.branch_has_nodes = false;
-  fork_stack_.push_back(std::move(f));
+void HrxGraph::lanes_begin() {
+  in_lanes_ = true;
+  lane_ = 0;
+  lanes_.clear();
+  pending_.clear();
 }
 
-void HrxGraph::fork_branch() {
-  if (fork_stack_.empty()) return;
-  auto& f = fork_stack_.back();
-  if (f.branch_has_nodes) {
-    for (auto n : frontier_) f.branch_leaves.push_back(n);
-  }
-  frontier_ = f.parent_frontier;
-  f.branch_has_nodes = false;
+void HrxGraph::lane(int id, std::initializer_list<int> after) {
+  if (!in_lanes_) return;
+  lane_ = id;
+  if (after.size()) lanes_[id].after.assign(after);
 }
 
-void HrxGraph::fork_join() {
-  if (fork_stack_.empty()) return;
-  auto f = std::move(fork_stack_.back());
-  fork_stack_.pop_back();
-  if (f.branch_has_nodes) {
-    for (auto n : frontier_) f.branch_leaves.push_back(n);
+void HrxGraph::lanes_end() {
+  if (!in_lanes_) return;
+  in_lanes_ = false;
+  // The recorder puts a barrier before a kernel whose inputs came after the last barrier, so kernels of one level
+  // must be recorded next to each other to run together.
+  std::vector<int> order(pending_.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    return pending_[static_cast<size_t>(a)].level < pending_[static_cast<size_t>(b)].level;
+  });
+  const std::vector<hrx_graph_node_t> before = frontier_;
+  std::vector<hrx_graph_node_t> node(pending_.size());
+  for (int i : order) {
+    const Pending& p = pending_[static_cast<size_t>(i)];
+    if (p.deps.empty()) {
+      frontier_ = before;
+    } else {
+      frontier_.clear();
+      for (int d : p.deps) frontier_.push_back(node[static_cast<size_t>(d)]);
+    }
+    add_kernel(*p.mod, p.name, p.size[0], p.size[1], p.size[2], p.bindings.data(), p.bindings.size(),
+               p.constants.empty() ? nullptr : p.constants.data(), p.constants.size(), p.size[3], p.size[4], p.size[5]);
+    node[static_cast<size_t>(i)] = frontier_.back();
   }
-  if (f.branch_leaves.empty()) {
-    frontier_ = std::move(f.parent_frontier);
-  } else {
-    frontier_ = std::move(f.branch_leaves);
-    if (!fork_stack_.empty()) fork_stack_.back().branch_has_nodes = true;
+  frontier_ = before;
+  if (!pending_.empty()) {
+    frontier_.clear();
+    std::vector<bool> used(pending_.size());
+    for (const Pending& p : pending_) for (int d : p.deps) used[static_cast<size_t>(d)] = true;
+    for (size_t i = 0; i < pending_.size(); ++i) if (!used[i]) frontier_.push_back(node[i]);
   }
+  lanes_.clear();
+  pending_.clear();
 }
 
 void HrxGraph::instantiate(hrx_queue_t queue) {

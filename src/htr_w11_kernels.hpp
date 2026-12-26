@@ -171,6 +171,8 @@ class HtrW11Kernels {
                              const htr::HrxBuffer& su1, const htr::HrxBuffer& out1, size_t out1_off,
                              const htr::HrxBuffer& su2, const htr::HrxBuffer& out2, size_t out2_off,
                              int T, int N) const;
+  // Switches dense layers of up to 16 tokens to a second scratch buffer, and back when called again.
+  void swap_partial() const { std::swap(sk_partial_f32_, partial_spare_); }
   void dense_linear_prequant_f16(const htr::HrxContext& ctx,
                                  const htr::HrxBuffer& y, size_t y_off,
                                  const htr::HrxBuffer& x_f16, size_t x_off,
@@ -351,7 +353,8 @@ class HtrW11Kernels {
   htr::HrxBuffer wmma_gate_f32_;    // reusable gate/up F32 buffer for MoE prefill
   htr::HrxBuffer wmma_mid_bf16_;    // reusable SwiGLU BF16 buffer for MoE prefill
   htr::HrxBuffer wmma_y_f32_;       // reusable expert Y F32 buffer for MoE prefill
-  htr::HrxBuffer sk_partial_f32_;   // reusable Split-K partial accumulator buffer
+  mutable htr::HrxBuffer partial_spare_;  // for a second dense layer running at the same time
+  mutable htr::HrxBuffer sk_partial_f32_;   // reusable Split-K partial accumulator buffer
   // Reusable GPU MoE planner buffers (HrxGraph-safe, zero host syncs, up to T=512 * top_k=6 = 3072 slots)
   htr::HrxBuffer plan_grp_e_;       // I32 [4096]
   htr::HrxBuffer plan_grp_off_;     // I32 [4096]

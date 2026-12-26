@@ -710,6 +710,7 @@ void HtrW11Kernels::enable_wmma_prefill(const htr::HrxContext& ctx,
     if (!wmma_y_f32_) wmma_y_f32_ = ctx.alloc_buffer(kYTotalBytes, true, false);
   }
   if (!sk_partial_f32_) sk_partial_f32_ = ctx.alloc_buffer(kSkPartialBytes, false, false);
+  partial_spare_ = ctx.alloc_buffer(size_t(4) << 20, false, false);
   wmma_ready_ = true;
 }
 
@@ -2052,6 +2053,7 @@ void HtrW11Kernels::moe_routed_decode(const htr::HrxContext& ctx,
             scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
         };
         MoeCombineConsts cc{w2.M, top_k, std::bit_cast<uint32_t>(route_scale)};
+        ctx.graph_lanes_end();  // adds to what the shared expert wrote
         ctx.dispatch(mod_moe_, "htr_w11_moe_combine_acc_f32",
                      static_cast<uint32_t>(w2.M / 256), 1u, 1u, crefs, 3, &cc, sizeof(cc), 256u, 1u, 1u);
         return;
@@ -2147,6 +2149,7 @@ void HtrW11Kernels::moe_routed_decode(const htr::HrxContext& ctx,
             scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
         };
         MoeCombineConsts c{w2.M, top_k, std::bit_cast<uint32_t>(route_scale)};
+        ctx.graph_lanes_end();  // adds to what the shared expert wrote
         ctx.dispatch(mod_moe_, "htr_w11_moe_combine_acc_f32",
                      static_cast<uint32_t>(w2.M / 256),
                      1u, 1u, refs, 3, &c, sizeof(c), 256u, 1u, 1u);
@@ -2263,6 +2266,7 @@ void HtrW11Kernels::moe_routed_decode(const htr::HrxContext& ctx,
           scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
       };
       MoeCombineConsts cc{w2.M, top_k, route_scale_bits};
+      ctx.graph_lanes_end();  // adds to what the shared expert wrote
       ctx.dispatch(mod_moe_, "htr_w11_moe_combine_acc_f32",
                    static_cast<uint32_t>(w2.M / 256),
                    static_cast<uint32_t>(T),
@@ -2311,6 +2315,7 @@ void HtrW11Kernels::moe_routed_decode(const htr::HrxContext& ctx,
         scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
     };
     MoeCombineConsts c{w2.M, top_k, std::bit_cast<uint32_t>(route_scale)};
+    ctx.graph_lanes_end();  // adds to what the shared expert wrote
     ctx.dispatch(mod_moe_, "htr_w11_moe_combine_acc_f32",
                  static_cast<uint32_t>(w2.M / 256),
                  static_cast<uint32_t>(T),
