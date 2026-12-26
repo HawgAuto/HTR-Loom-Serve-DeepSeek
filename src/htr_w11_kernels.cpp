@@ -2499,6 +2499,13 @@ void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
       return;
     }
   }
+  if (fused_wmma_ready_ && T >= 9 && T <= 32 && (w.k4 == 16 || w.k4 == 20) && !no_qraw_t16_override()) {
+    hrx_buffer_ref_t refs[5] = {w.qweight.ref(), x_f16.ref(x_off), w.scales.ref(), w.sv.ref(), y.ref(y_off)};
+    QrawWmmaConsts qc{T, w.M, w.N, w.M, out_bf16 ? 1 : 0};
+    ctx.dispatch(mod_dense_, qraw_wmma_t16_name(w.k4), static_cast<uint32_t>((T + 15) / 16),
+                 static_cast<uint32_t>(w.M / 128), 1u, refs, 5, &qc, sizeof(qc), 256u, 1u, 1u);
+    return;
+  }
   const std::string sk_mt_k = gemv_sk_mT_name(w.k4);
   const std::string sk_1_k = gemv_sk_name(w.k4);
   const std::string gv_k = gemv_name(w.k4);

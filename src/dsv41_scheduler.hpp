@@ -8,6 +8,7 @@
 #include "sampler.hpp"
 #include "serve_metrics.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -289,23 +290,47 @@ class Dsv41Scheduler {
   std::unordered_map<WinKey, std::list<std::pair<WinKey, WinKvSnapshot>>::iterator, WinKeyHash> win_lru_map_;
 };
 
-// Live-measured gfx1151 Strix Halo 384-expert MoE + Engram verify latency (ms/step) vs tree size T.
-inline float tree_verify_latency_ms(int T) {
-  static constexpr float kLatMs[9] = {
-      47.63f, 47.63f, 57.31f, 62.43f, 69.76f, 76.67f, 83.59f, 88.22f, 92.85f};
-  if (T <= 1) return kLatMs[1];
-  if (T <= 8) return kLatMs[T];
-  return kLatMs[8] + 6.9f * static_cast<float>(T - 8);
+// Measured time (ms) to check `rows` tokens in one step, all chats together. Not smooth: some kernels work in blocks of 8 or 16.
+inline float tree_verify_latency_ms(int rows, int chats = 1) {
+  static constexpr float kLatMs[17] = {37.5f, 37.5f, 48.0f, 54.8f, 61.0f, 66.7f, 71.8f, 76.0f, 80.5f,
+                                       94.0f, 99.0f, 107.0f, 112.0f, 116.0f, 120.0f, 126.5f, 128.4f};
+  const float ms = rows <= 16 ? kLatMs[std::max(rows, 1)] : kLatMs[16] + 6.0f * static_cast<float>(rows - 16);
+  return ms + 4.5f * static_cast<float>(chats - 1);
 }
 
-// Pure marginal-rate stopping predicate for Dynamic Tree-Shrink DP.
-// Returns true when adding the next candidate node (at tree size T -> T+1) would not
-// increase expected tokens / verify_latency_ms.
-inline bool tree_shrink_dp_should_stop(int T, int min_t, float expected_tokens, float cand_p_hat) {
-  if (T < min_t) return false;
-  const float cur_rate = expected_tokens / tree_verify_latency_ms(T);
-  const float next_rate = (expected_tokens + cand_p_hat) / tree_verify_latency_ms(T + 1);
+// Measured time (ms) to draft for one chat. Chats are drafted one after another.
+inline constexpr float kDraftLatencyMs = 7.2f;
+
+// True when checking one more drafted token would lower the expected tokens per second.
+// rows: tokens in the step so far; expected_tokens: how many of them should be kept; cand_p_hat: chance the next one is.
+inline bool tree_shrink_dp_should_stop(int rows, int min_t, float expected_tokens, float cand_p_hat) {
+  if (rows < min_t) return false;
+  const float cur_rate = expected_tokens / (kDraftLatencyMs + tree_verify_latency_ms(rows));
+  const float next_rate = (expected_tokens + cand_p_hat) / (kDraftLatencyMs + tree_verify_latency_ms(rows + 1));
   return next_rate <= cur_rate;
+}
+
+// Shortens each chat's drafts to the ones worth checking. Adds the likeliest next draft of any chat, one at a time, and
+// keeps the number that gives the most expected tokens per second. conf[b][i] is the chance that draft i is right when
+// those before it are. lens[b] counts the chat's own next token too. Returns the new total.
+inline int keep_worthwhile_drafts(const float* const* conf, int* lens, int chats) {
+  const size_t n = static_cast<size_t>(chats);
+  std::vector<int> cur(n, 1), best(n, 1);
+  std::vector<float> p(n, 0.0f);  // chance the chat's next draft is kept
+  for (size_t b = 0; b < n; ++b) if (lens[b] > 1) p[b] = conf[b][0];
+  int rows = chats, best_rows = chats;
+  float expected = static_cast<float>(chats), best_rate = 0.0f;
+  while (true) {
+    const float rate = expected / (kDraftLatencyMs * static_cast<float>(chats) + tree_verify_latency_ms(rows, chats));
+    if (rate > best_rate) { best_rate = rate; best_rows = rows; best = cur; }
+    const size_t b = static_cast<size_t>(std::max_element(p.begin(), p.end()) - p.begin());
+    if (!(p[b] > 0.0f)) break;
+    expected += p[b];
+    ++rows;
+    p[b] = (++cur[b] < lens[b]) ? p[b] * conf[b][cur[b] - 1] : 0.0f;
+  }
+  std::copy(best.begin(), best.end(), lens);
+  return best_rows;
 }
 
 }  // namespace dsv41

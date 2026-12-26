@@ -522,10 +522,25 @@ int main(int argc, char** argv) {
     // High-confidence branch (p_hat=0.65) keeps expanding through T=2..5
     check(!dsv41::tree_shrink_dp_should_stop(2, 2, 1.65f, 0.65f), "tree_shrink_keeps_high_conf_t2");
     check(!dsv41::tree_shrink_dp_should_stop(5, 2, 3.60f, 0.65f), "tree_shrink_keeps_high_conf_t5");
-    // Low-confidence branch (p_hat=0.10 at T=3, E=2.3 -> 2.3/62.43=0.0368 vs 2.4/69.76=0.0344) stops early
+    // Low-confidence branches stop early
     check(dsv41::tree_shrink_dp_should_stop(3, 2, 2.30f, 0.10f), "tree_shrink_prunes_low_conf_t3");
-    // Near-zero branch at T=2 (E=1.3 -> 1.3/57.31=0.0227 vs 1.35/62.43=0.0216) stops at T=2
     check(dsv41::tree_shrink_dp_should_stop(2, 2, 1.30f, 0.05f), "tree_shrink_prunes_low_conf_t2");
+  }
+  // Drafts checked for several chats at once
+  {
+    const float sure[3] = {0.99f, 0.99f, 0.99f}, unsure[3] = {0.05f, 0.9f, 0.9f}, fades[3] = {0.95f, 0.9f, 0.02f};
+    const float* all_sure[2] = {sure, sure};
+    int a[2] = {4, 4};
+    check(dsv41::keep_worthwhile_drafts(all_sure, a, 2) == 8 && a[0] == 4 && a[1] == 4, "drafts_all_kept_when_sure");
+    const float* none[2] = {unsure, unsure};
+    int b[2] = {4, 4};
+    check(dsv41::keep_worthwhile_drafts(none, b, 2) == 2 && b[0] == 1 && b[1] == 1, "drafts_dropped_when_unsure");
+    const float* one_sure[2] = {sure, unsure};
+    int c[2] = {4, 4};
+    check(dsv41::keep_worthwhile_drafts(one_sure, c, 2) == 5 && c[0] == 4 && c[1] == 1, "drafts_kept_per_chat");
+    const float* fading[2] = {fades, nullptr};
+    int d[2] = {4, 1};  // the second chat has no drafts
+    check(dsv41::keep_worthwhile_drafts(fading, d, 2) == 4 && d[0] == 3 && d[1] == 1, "drafts_cut_where_they_fade");
   }
 
   std::printf("=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);

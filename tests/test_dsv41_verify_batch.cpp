@@ -114,6 +114,37 @@ int main(int argc, char** argv) try {
     std::printf("[%s] prompt of %d tokens: mean KL %.5f, worst %.5f, %d of %d drafts the same\n",
                 ok ? "PASS" : "FAIL", lens[b], mean, worst[b], same[b], kSteps * 3);
   }
+
+  // The server sends each chat a different number of drafts, so check every total from 5 to 15.
+  double worst_mean = 0;
+  for (int total = 5; total <= 15; ++total) {
+    int len[4], off[4], rows = 0;
+    for (int b = 0; b < 4; ++b) {
+      len[b] = total / 4 + (b < total % 4);
+      off[b] = rows;
+      rows += len[b];
+    }
+    double k_sum = 0;
+    for (int s = 0; s < 4; ++s) {
+      const int32_t* t[4];
+      std::vector<float> alone(static_cast<size_t>(rows) * V);
+      for (int b = 0; b < 4; ++b) {
+        t[b] = cont[b].data() + s * kLen;
+        e.verify_slot(b, t[b], len[b], alone.data() + static_cast<size_t>(off[b]) * V, true);
+        e.rollback_slot(b, len[b]);
+      }
+      e.verify_batch(slots, t, len, 4, out.data(), true);
+      for (int i = 0; i < rows; ++i) k_sum += kl(alone.data() + static_cast<size_t>(i) * V, out.data() + static_cast<size_t>(i) * V);
+      for (int b = 0; b < 4; ++b) e.rollback_slot(b, len[b]);
+    }
+    const double mean = k_sum / (4 * rows);
+    worst_mean = std::max(worst_mean, mean);
+    if (!(fallback ? mean == 0.0 : mean < 0.01)) {
+      ++bad;
+      std::printf("[FAIL] %d tokens across 4 sequences: mean KL %.5f\n", rows, mean);
+    }
+  }
+  std::printf("5 to 15 tokens across 4 sequences: highest mean KL %.5f\n", worst_mean);
   return bad ? 1 : 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "error: %s\n", e.what());

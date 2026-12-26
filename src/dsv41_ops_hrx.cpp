@@ -343,7 +343,7 @@ void Dsv41OpsHrx::bf16_linear(const htr::HrxContext& ctx,
                  refs, 3, &c, sizeof(c), static_cast<uint32_t>(wpg * 32), 1, 1);
     return;
   }
-  if (!no_bf16_opt && T >= 16 && (K & 63) == 0) {
+  if (!no_bf16_opt && T >= 9 && (K & 63) == 0) {  // unused rows of the 64-row tile are masked
     struct __attribute__((packed)) C { int32_t M, N, K; } c{T, N, K};
     // Default OFF: k_bf16_wmma_gemm_128 rotates K-start by (bx*5 + by*11)&15, causing
     // batch-position-dependent router tie flips between serial and batched prefills.

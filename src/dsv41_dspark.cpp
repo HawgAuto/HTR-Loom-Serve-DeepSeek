@@ -13,6 +13,10 @@ namespace dsv41 {
 
 namespace {
 
+// k_dspark_pick_conf_step returns the confidence head's raw score; the Loom version already returns a probability.
+inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+
 inline constexpr const char* kSymHcMeanStrided = "k_hc_mean_strided";
 inline constexpr const char* kSymDsparkAttn =
     "_ZN5dsv4112_GLOBAL__N_113k_dspark_attnEPtPKtS3_iS3_iPKfiiif";
@@ -970,7 +974,7 @@ int Dsv41DSpark::draft_slot(const htr::HrxContext& ctx,
   const auto* h_conf = static_cast<const float*>(b_mtp_confs_.host_ptr());
   for (int i = 0; i < take; ++i) {
     if (draft_toks) draft_toks[i] = h_toks[i];
-    if (draft_conf) draft_conf[i] = h_conf[i];
+    if (draft_conf) draft_conf[i] = use_q4_mkv ? h_conf[i] : sigmoid(h_conf[i]);
   }
   return take;
 }
@@ -1136,7 +1140,7 @@ int Dsv41DSpark::draft_slot_dice(const htr::HrxContext& ctx,
     const int32_t d_tok = h_hot ? h_hot[local_tok] : local_tok;
     h_toks[step] = d_tok;
     if (draft_toks) draft_toks[step] = d_tok;
-    if (draft_conf) draft_conf[step] = h_conf[step];
+    if (draft_conf) draft_conf[step] = sigmoid(h_conf[step]);
   }
   return take;
 }

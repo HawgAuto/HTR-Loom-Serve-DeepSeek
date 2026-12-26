@@ -21,7 +21,7 @@
 | `--kv-cache-gb N` | `32` | Disk cache size; `0` or `--no-kv-cache` turns it off |
 | `--dspark-k K` | `5` | Draft length, 0 to 5. `0` skips loading the 3.5 GiB draft model |
 | `--dspark-max-batch N` | `4` | Largest batch that uses the draft model |
-| `--dspark-conf-thresh F` | off | Drop draft tokens below this confidence |
+| `--dspark-conf-thresh F` | off | Drop draft tokens below this confidence, from 0 to 1. With several chats, this replaces the automatic choice |
 | `--think-budget N` | `0` | Reasoning token cap: negative is off, `0` is automatic |
 | `--vision-resident` | | Keep the 926 MiB vision model loaded. By default it loads for each request with images. `DSV41_VISION_RESIDENT=1` does the same |
 | `--no-graph` | | Disable captured decode graphs |
@@ -39,7 +39,7 @@ These are the useful ones. The source reads many more switches for kernel debugg
 |---|---|---|
 | `DSV41_CED_TAIL` | `256` | Prompt tokens that run through the upper 20 layers during prefill. `0` runs all of them: exact, but slower |
 | `DSV41_TREE_BUDGET` | `6` | Largest draft tree, in tokens. `0` uses a single draft sequence |
-| `DSV41_TREE_SHRINK` | `1` | Stop growing the tree when another token isn't worth its verify time |
+| `DSV41_TREE_SHRINK` | `1` | Only check drafted tokens that are worth their verify time |
 | `DSV41_TREE_MIN_T` | `2` | Smallest tree when shrinking |
 | `DSV41_TREE_SHRINK_SCALE` | `0.65` | Calibration for the shrink decision |
 | `DSV41_ADAPTIVE_TREE` | `1` | With `DSV41_TREE_SHRINK=0`, grow to 8 tokens at uncertain points |

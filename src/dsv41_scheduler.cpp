@@ -2512,10 +2512,10 @@ void Dsv41Scheduler::worker_loop() {
         v_slots.reserve(static_cast<size_t>(B));
         v_ptrs.reserve(static_cast<size_t>(B));
         v_lens.reserve(static_cast<size_t>(B));
+        std::vector<const float*> v_conf;  // confidence of each chat's drafts
+        v_conf.reserve(static_cast<size_t>(B));
 
         const float conf_thresh = g_dspark_conf_thresh.load(std::memory_order_relaxed);
-        const bool pav_on = g_pav_enabled.load(std::memory_order_relaxed);
-        const float pav_min = g_pav_min_prob.load(std::memory_order_relaxed);
         const int max_seq = eng_.max_seq_len();
         int total_v = 0;
 
@@ -2555,20 +2555,21 @@ void Dsv41Scheduler::worker_loop() {
                                    static_cast<uint32_t>(job->cur_pos + 1),
                                    w_probs, w_scratch, d.data(), c.data(), job->branch_id)
                 : eng_.dspark_draft_slot(job->slot, job->next_tok, k_req, d.data(), c.data());
-            got = spec_ctrl.prune(got, c.data(), conf_thresh, pav_on, pav_min);
-            d.resize(static_cast<size_t>(got));
-            c.resize(static_cast<size_t>(got));
+            if (conf_thresh > -1e8f) got = spec_ctrl.prune(got, c.data(), conf_thresh, false, 0.0f);
           }
           auto& vin = b_vin[static_cast<size_t>(bi)];
-          vin.resize(static_cast<size_t>(got + 1));
-          vin[0] = job->next_tok;
-          for (int i = 0; i < got; ++i) vin[static_cast<size_t>(i + 1)] = b_drafts[static_cast<size_t>(bi)][static_cast<size_t>(i)];
+          vin.assign(1, job->next_tok);
+          vin.insert(vin.end(), b_drafts[static_cast<size_t>(bi)].begin(), b_drafts[static_cast<size_t>(bi)].begin() + got);
 
           v_slots.push_back(job->slot);
           v_ptrs.push_back(vin.data());
           v_lens.push_back(got + 1);
+          v_conf.push_back(b_dconf[static_cast<size_t>(bi)].data());
           v_jobs.push_back(std::move(job));
           total_v += (got + 1);
+        }
+        if (tree_shrink_enabled() && conf_thresh <= -1e8f) {
+          total_v = keep_worthwhile_drafts(v_conf.data(), v_lens.data(), static_cast<int>(v_jobs.size()));
         }
 
         if (!v_jobs.empty()) {
