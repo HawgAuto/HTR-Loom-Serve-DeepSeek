@@ -191,8 +191,8 @@ $(BUILD)/test_htr_w11_perf: tests/test_htr_w11_perf.cpp $(BUILD)/hrx_ctx.o $(BUI
 $(BUILD)/test_dsv41_e2e_phase1: tests/test_dsv41_e2e_phase1.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
 
-$(BUILD)/test_dsv41_batch_graph: tests/test_dsv41_batch_graph.cpp $(RT_OBJS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) -fno-access-control $< $(RT_OBJS) $(LDFLAGS) -o $@
+$(BUILD)/test_dsv41_batch_graph: tests/test_dsv41_batch_graph.cpp tests/verify_passages.hpp $(BUILD)/dsv41_tokenizer.o $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -fno-access-control $< $(BUILD)/dsv41_tokenizer.o $(RT_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_dsv41_verify_batch: tests/test_dsv41_verify_batch.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@

@@ -29,7 +29,7 @@ build/bench_decode "$DSV41_MODEL_DIR" prompt.ids 256 1 greedy -   # token IDs in
 build/bench_prefill_depths --no-engram --depths 512,1024,2048,4096
 ```
 
-`TEST 3A` compares six tokens checked together with six decoded one at a time. The two use different kernels, so they round differently, and a rounding difference can swap two experts with nearly equal router scores. Its test prompt is sensitive to this: decode compared with itself, after flipping a few history bits, can drop below 0.99. The test therefore accepts agreement with the plain decode run or any of eight nudged ones. `TEST 3A-LAYER` feeds both paths the same input at every layer and holds each layer to a tight limit.
+`TEST 3A` checks the last six tokens of eight text passages (`tests/verify_passages.hpp`) together and one at a time. The two use different kernels, so they round differently, and a rounding difference can swap two experts with nearly equal router scores. A token may therefore agree with the plain decode run or any of eight whose history has a few bits flipped. The mean KL against the plain run must also stay under 0.001; losing a single history entry pushes it over. `TEST 3A-LAYER` feeds both paths the same input at every layer and holds each layer to a tight limit.
 
 ## Changing kernels
 

@@ -1,4 +1,6 @@
 #include "dsv41_engine.hpp"
+#include "dsv41_tokenizer.hpp"
+#include "verify_passages.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -54,6 +56,17 @@ Metrics compare_f32(const float* got, const float* ref, size_t n) {
   m.rel_l2 = std::sqrt(err2 / (nr + 1e-30));
   m.max_abs = max_abs;
   return m;
+}
+
+double kl_f32(const float* p, const float* q, int n) {
+  const double mp = *std::max_element(p, p + n), mq = *std::max_element(q, q + n);
+  double zp = 0.0, zq = 0.0, k = 0.0;
+  for (int i = 0; i < n; ++i) { zp += std::exp(p[i] - mp); zq += std::exp(q[i] - mq); }
+  for (int i = 0; i < n; ++i) {
+    const double a = p[i] - mp - std::log(zp);
+    k += std::exp(a) * (a - (q[i] - mq - std::log(zq)));
+  }
+  return k;
 }
 
 int32_t argmax_vec(const float* v, int n) {
@@ -647,50 +660,62 @@ int main(int argc, char** argv) {
     const double ver_off_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv_off0).count();
 
-    // Rounding alone can swap two experts with nearly equal router scores, and later layers amplify it: one
-    // decode run against itself, with a few history bits flipped, can drop below 0.99. So a row passes if it
-    // agrees with the plain decode run or with any of 8 nudged ones.
-    constexpr int kNudges = 8;
-    std::vector<double> best_cos(kK1, -1.0);
-    std::vector<bool> top_ok(kK1, false);
-    double plain_cos = 1.0;
-    auto score_ref = [&](const std::vector<float>& ref, bool plain) {
-      for (int i = 0; i < kK1; ++i) {
-        const float* g_row = ver_off_logits.data() + static_cast<size_t>(i) * V;
-        const float* r_row = ref.data() + static_cast<size_t>(i) * V;
-        const double c = compare_f32(g_row, r_row, V).cos;
-        if (plain) plain_cos = std::min(plain_cos, c);
-        best_cos[static_cast<size_t>(i)] = std::max(best_cos[static_cast<size_t>(i)], c);
-        if (argmax_vec(g_row, V) == argmax_vec(r_row, V)) top_ok[static_cast<size_t>(i)] = true;
-      }
-    };
-    score_ref(seq_logits, true);
+    // Test 3A on real text. Rounding alone can swap two experts with nearly equal router scores, so a row may agree
+    // with the plain decode run or with any of 8 whose history has a few bits flipped. The mean KL is against the
+    // plain run only. In 40 normal runs it stayed under 0.00084; losing one history entry gave at least 0.00106.
     {
-      const size_t hist_bytes = prompt.size() * static_cast<size_t>(dsv41::Config::HEAD_DIM) * sizeof(uint16_t);
-      auto stage = ctx.alloc_buffer(hist_bytes, true, true);
-      std::vector<float> ref(seq_logits.size());
-      for (int s = 0; s < kNudges; ++s) {
-        engine.prefill_slot(0, prompt.data(), static_cast<int>(prompt.size()), nullptr);
-        ctx.copy_d2d(engine.win_kv_pool_[0], 0, stage, 0, hist_bytes);
-        ctx.sync();
-        std::mt19937 rng(static_cast<unsigned>(s + 1));
-        auto* h = static_cast<uint16_t*>(stage.host_ptr());
-        for (int k = 0; k < 20; ++k) h[rng() % (hist_bytes / 2)] ^= 1;
-        ctx.copy_d2d(stage, 0, engine.win_kv_pool_[0], 0, hist_bytes);
-        ctx.sync();
-        for (int i = 0; i < kK1; ++i) {
-          (void)engine.decode_step(draft_seq[i], ref.data() + static_cast<size_t>(i) * V);
+      dsv41::Dsv41Tokenizer tok;
+      std::string tok_err;
+      if (!tok.load(opts.model_dir, &tok_err)) throw std::runtime_error("tokenizer: " + tok_err);
+      constexpr int kRefs = 9;
+      const size_t kv_row = static_cast<size_t>(dsv41::Config::HEAD_DIM) * sizeof(uint16_t);
+      auto stage = ctx.alloc_buffer(static_cast<size_t>(dsv41::Config::SLIDING_WINDOW) * kv_row, true, true);
+      std::vector<std::vector<float>> refs(kRefs, std::vector<float>(static_cast<size_t>(kK1) * V));
+      std::vector<float> got(static_cast<size_t>(kK1) * V);
+      double min_cos = 1.0, kl_sum = 0.0;
+      int rows = 0, wrong_top = 0;
+      for (const char* text : kVerifyPassages) {
+        const std::vector<int32_t> t = tok.encode(text, true);
+        const int n_hist = static_cast<int>(t.size()) - kK1;
+        const size_t hist_bytes = static_cast<size_t>(std::min(n_hist, dsv41::Config::SLIDING_WINDOW)) * kv_row;
+        for (int s = 0; s < kRefs; ++s) {
+          engine.prefill_slot(0, t.data(), n_hist, nullptr);
+          if (s > 0) {
+            ctx.copy_d2d(engine.win_kv_pool_[0], 0, stage, 0, hist_bytes);
+            ctx.sync();
+            std::mt19937 rng(static_cast<unsigned>(s));
+            auto* h = static_cast<uint16_t*>(stage.host_ptr());
+            for (int k = 0; k < 20; ++k) h[rng() % (hist_bytes / 2)] ^= 1;
+            ctx.copy_d2d(stage, 0, engine.win_kv_pool_[0], 0, hist_bytes);
+            ctx.sync();
+          }
+          for (int i = 0; i < kK1; ++i) {
+            (void)engine.decode_step(t[static_cast<size_t>(n_hist + i)], refs[static_cast<size_t>(s)].data() + static_cast<size_t>(i) * V);
+          }
         }
-        score_ref(ref, false);
+        engine.prefill_slot(1, t.data(), n_hist, nullptr);
+        engine.verify_slot(1, t.data() + n_hist, kK1, got.data());
+        for (int i = 0; i < kK1; ++i, ++rows) {
+          const float* g = got.data() + static_cast<size_t>(i) * V;
+          double best = -1.0;
+          bool top = false;
+          for (const auto& ref : refs) {
+            const float* r = ref.data() + static_cast<size_t>(i) * V;
+            best = std::max(best, compare_f32(g, r, V).cos);
+            top |= argmax_vec(g, V) == argmax_vec(r, V);
+          }
+          min_cos = std::min(min_cos, best);
+          wrong_top += !top;
+          kl_sum += kl_f32(refs[0].data() + static_cast<size_t>(i) * V, g, V);
+        }
       }
+      const double mean_kl = kl_sum / rows;
+      const bool pass = min_cos > 0.990 && wrong_top == 0 && mean_kl < 0.001;
+      if (!pass) ++failures;
+      std::printf("[TEST 3A] %d tokens of real text, 6 together vs one at a time: min_cos=%.6f mean_kl=%.6f "
+                  "wrong_top=%d ver=%.2f ms (seq=%.2f ms) -> %s\n",
+                  rows, min_cos, mean_kl, wrong_top, ver_off_ms, seq_ms, pass ? "PASS" : "FAIL");
     }
-    const double min_best = *std::min_element(best_cos.begin(), best_cos.end());
-    const bool tops = std::all_of(top_ok.begin(), top_ok.end(), [](bool b) { return b; });
-    const bool pass_3a = min_best > 0.990 && tops;
-    if (!pass_3a) ++failures;
-    std::printf("[TEST 3A] verify_slot(T=6) eager vs 6x T=1: min_cos=%.6f (plain run %.6f) tok_match=%s "
-                "ver=%.2f ms (seq=%.2f ms) -> %s\n",
-                min_best, plain_cos, tops ? "YES" : "NO", ver_off_ms, seq_ms, pass_3a ? "PASS" : "FAIL");
 
     // Test 3A-LAYER: every layer gets the T=1 run's input, so errors cannot build up and a wrong layer shows directly.
     {
