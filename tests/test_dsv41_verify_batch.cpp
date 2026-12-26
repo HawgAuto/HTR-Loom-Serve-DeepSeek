@@ -1,5 +1,6 @@
-// Checks drafted tokens for several sequences together and one at a time. Both must agree.
+// Drafts for several sequences, and checks drafted tokens, together and one at a time. Both must agree.
 // Run it again with DSV41_NO_FUSED_VERIFY_BATCH=1 to cover the fallback used above 16,384 tokens.
+#include "dsv41_dspark.hpp"
 #include "dsv41_engine.hpp"
 
 #include <algorithm>
@@ -145,6 +146,64 @@ int main(int argc, char** argv) try {
     }
   }
   std::printf("5 to 15 tokens across 4 sequences: highest mean KL %.5f\n", worst_mean);
+
+  // Drafting for 2 to 4 sequences in one pass must give the drafts each gets alone. Where the GPU picks the token, it
+  // must be the one the verifier's sampler takes from the same logits, or drafts are rejected for no reason.
+  if (e.dspark_ready()) {
+    int drafts = 0, alike = 0, picks = 0, matched = 0;
+    double conf_diff = 0;
+    htr::SparseProbs probs;
+    htr::SamplerScratch scratch;
+    const float tau = std::getenv("DSV41_DSPARK_TAU") ? std::strtof(std::getenv("DSV41_DSPARK_TAU"), nullptr) : 0.80f;
+    for (int s = 0; s < 24; ++s) {
+      const int chats = 2 + s % 3;
+      htr::SamplingParams plain, top_p;
+      plain.temperature = top_p.temperature = 0.6f + 0.05f * static_cast<float>(s);
+      top_p.top_p = 0.95f;
+      int32_t alone[4][3], together[4][3];
+      float conf_alone[4][3], conf_together[4][3];
+      std::vector<dsv41::DSparkDraftJob> jobs(static_cast<size_t>(chats));
+      for (int b = 0; b < chats; ++b) {
+        auto& j = jobs[static_cast<size_t>(b)];
+        j.slot = b;
+        j.last_tok = cont[b][static_cast<size_t>(s)];
+        j.K = 3 - (s + b) % 2;  // sequences near their token limit ask for fewer
+        const htr::SamplingParams* kinds[3] = {nullptr, &plain, &top_p};
+        j.sp = kinds[(s + b) % 3];
+        j.seed_lo = static_cast<uint32_t>(s * 31 + b);
+        j.seed_hi = 5;
+        j.pos0 = static_cast<uint32_t>(lens[b] + s);
+        j.branch_id = static_cast<uint32_t>(b);
+        auto one = j;
+        one.toks = alone[b];
+        one.conf = conf_alone[b];
+        e.dspark_draft_batch(&one, 1, probs, scratch);
+        j.toks = together[b];
+        j.conf = conf_together[b];
+      }
+      e.dspark_draft_batch(jobs.data(), chats, probs, scratch);
+      int longest = 0;
+      for (const auto& j : jobs) longest = std::max(longest, j.K);
+      for (int b = 0; b < chats; ++b) {
+        const auto& j = jobs[static_cast<size_t>(b)];
+        ++drafts;  // later drafts follow from the first, so one near-tie would count more than once
+        alike += alone[b][0] == together[b][0];
+        conf_diff += std::fabs(conf_alone[b][0] - conf_together[b][0]);
+        if (j.sp != &plain || !e.dspark_raw()->frspec_disabled()) continue;
+        for (int i = 0; i < j.K; ++i) {
+          htr::SamplingParams sp = plain;
+          sp.temperature *= tau;
+          htr::compute_filtered_probs_sparse(e.dspark_raw()->last_mtp_logits() + static_cast<size_t>(b * longest + i) * V, V, sp, probs, scratch);
+          ++picks;
+          matched += together[b][i] == htr::sample_gumbel_max_sparse(probs, j.seed_lo, j.seed_hi, j.pos0 + static_cast<uint32_t>(i), j.branch_id);
+        }
+      }
+    }
+    const bool ok = alike * 10 >= drafts * 9 && conf_diff / drafts < 0.02 && matched == picks;
+    bad += !ok;
+    std::printf("[%s] drafting together: %d of %d first drafts the same, confidence differs by %.4f, GPU picks match the sampler %d of %d\n",
+                ok ? "PASS" : "FAIL", alike, drafts, conf_diff / drafts, matched, picks);
+  }
   return bad ? 1 : 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "error: %s\n", e.what());

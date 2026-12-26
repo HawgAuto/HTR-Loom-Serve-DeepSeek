@@ -19,7 +19,7 @@
 | `--prefix-cache-mib N` | `2048` | RAM prefix cache; `0` turns prefix caching off |
 | `--kv-cache-dir DIR` | `$XDG_CACHE_HOME/dsv41-kv` or `~/.cache/dsv41-kv` | Prefix cache on disk, kept across restarts. Needs `O_DIRECT`; otherwise the server uses RAM only |
 | `--kv-cache-gb N` | `32` | Disk cache size; `0` or `--no-kv-cache` turns it off |
-| `--dspark-k K` | `5` | Draft length, 0 to 5. `0` skips loading the 3.5 GiB draft model |
+| `--dspark-k K` | `5` | Draft length, 0 to 5. Three or four chats use at most 3. `0` skips loading the 3.5 GiB draft model |
 | `--dspark-max-batch N` | `4` | Largest batch that uses the draft model |
 | `--dspark-conf-thresh F` | off | Drop draft tokens below this confidence, from 0 to 1. With several chats, this replaces the automatic choice |
 | `--think-budget N` | `0` | Reasoning token cap: negative is off, `0` is automatic |

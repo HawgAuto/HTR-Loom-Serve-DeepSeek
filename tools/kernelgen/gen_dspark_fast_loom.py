@@ -430,8 +430,8 @@ def gen_pick_conf_dice() -> str:
     e("^vid_ok(%vid_v: reg<amdgpu.vgpr>):")
     e("  %zt = v_mul_f32 %lv, %inv_t_v")
     e("  %pc0_0 = v_mov_b32_copy %vid_v")
-    e("  %pc1_0 = v_mov_b32_copy %dice_pos_v")
-    e("  %pc2_0 = v_mov_b32_copy %br_v_c")
+    e("  %pc1_0 = v_mov_b32_copy %br_v_c")
+    e("  %pc2_0 = v_mov_b32_copy %dice_pos_v")
     e("  %pc3_0 = v_mov_b32_copy %c_c3")
     for r in range(10):
         e(f"  %sk0_{r} = s_add_u32 %slo_s, %s_0" if r == 0 else f"  %sk0_{r} = s_add_u32 %sk0_{r-1}, %skw0")

@@ -8,13 +8,14 @@
 #include "sampler.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace dsv41 {
 
-// 24-byte host-mapped device metadata packet for zero-sync / 1-graph DSpark drafting.
+// Host-mapped device metadata packet for zero-sync / 1-graph DSpark drafting.
 struct alignas(8) DSparkDraftMeta {
   int32_t main_pos = 0;
   int32_t rope_pos = 0;
@@ -22,8 +23,21 @@ struct alignas(8) DSparkDraftMeta {
   uint32_t seed_lo = 0;
   uint32_t seed_hi = 0;
   uint32_t branch_id = 0;
+  float inv_t = 0.0f;  // 1 / draft temperature, 0 = greedy
 };
-static_assert(sizeof(DSparkDraftMeta) == 24, "DSparkDraftMeta must be exactly 24 bytes");
+static_assert(offsetof(DSparkDraftMeta, inv_t) == 24, "the kernels read DSparkDraftMeta by offset");
+
+// One chat's request in a draft batch.
+struct DSparkDraftJob {
+  int slot = 0;
+  int32_t last_tok = 0;
+  int main_pos = 0;
+  int K = 0;                                  // drafts wanted, 1..DSPARK_BLOCK_SIZE
+  const htr::SamplingParams* sp = nullptr;    // null = greedy
+  uint32_t seed_lo = 0, seed_hi = 0, pos0 = 0, branch_id = 0;
+  int32_t* toks = nullptr;                    // out: K drafts
+  float* conf = nullptr;                      // out: chance each draft is right when those before it are
+};
 
 // DSpark-5 HTR-W1.1 speculative drafter (1..3 MTP layers, 128E MoE top-3, FrSpec-16K+512dyn Q4
 // GL2-resident Markov head, zero-copy FrSpec-16K lm_head slice, async GPU rollback, GPU DICE).
@@ -33,6 +47,7 @@ class Dsv41DSpark {
   static constexpr int kFrSpecBase = 16384;  // exact 256 x 64-row Wave32-SoA blocks
   static constexpr int kFrSpecDyn = 512;
   static constexpr int kFrSpecMaxHot = kFrSpecBase + kFrSpecDyn;  // 16,896 (2.32 MiB Q4 g32)
+  static constexpr int kMaxDraftChats = 4;  // chats drafted in one pass
   static constexpr int kMarkovGroups = Config::DSPARK_MARKOV_RANK / 32;  // 8 groups of 32
 
   Dsv41DSpark() = default;
@@ -108,6 +123,16 @@ class Dsv41DSpark {
                     const htr::HrxBuffer& cos0,
                     int src_row_off = 0);
 
+  // Draft for several chats at once: the layers and the head read their weights once for all of them.
+  // probs and scratch are only needed when a chat samples with top_k or top_p.
+  void draft_batch(const htr::HrxContext& ctx,
+                   const Dsv41OpsHrx& ops,
+                   const HtrW11Kernels& htr,
+                   const Dsv41Weights& weights,
+                   const DSparkDraftJob* jobs, int n,
+                   const htr::HrxBuffer& cos0,
+                   htr::SparseProbs* probs, htr::SamplerScratch* scratch);
+
   // Propose up to K (1..5) greedy draft tokens + confidence scores for `slot`.
   int draft_slot(const htr::HrxContext& ctx,
                  const Dsv41OpsHrx& ops,
@@ -165,8 +190,8 @@ class Dsv41DSpark {
   int frspec_dyn_cursor_ = 0;
 
   // Double-buffered host-mapped draft metadata + last token embedding (0 extra sync before draft).
-  std::array<htr::HrxBuffer, 2> b_draft_meta_;  // 24 B each
-  std::array<htr::HrxBuffer, 2> b_last_emb_;    // BF16 [HIDDEN_SIZE] each
+  std::array<htr::HrxBuffer, 2> b_draft_meta_;  // DSparkDraftMeta per chat
+  std::array<htr::HrxBuffer, 2> b_last_emb_;    // BF16 [chats, HIDDEN_SIZE] each
   htr::HrxBuffer b_noise_emb_;                  // BF16 [HIDDEN_SIZE]
 
   // FrSpec-16K+512dyn Q4 (g32 F16 scales) GL2-resident markov_head (2.32 MiB total).
@@ -175,7 +200,7 @@ class Dsv41DSpark {
   htr::HrxBuffer b_mkv_hot_ids_;  // I32 [16896]     (66 KiB)
   int frspec_n_hot_ = 0;
 
-  // Shared staging & B=5 draft scratch buffers
+  // Shared staging & draft scratch buffers. B = 5 rows for each chat drafted together.
   htr::HrxBuffer b_zero_bail_;     // 64 B all-zero bail flag for k_hc_mean_strided
   htr::HrxBuffer b_main_hiddens_;  // BF16 [max_mh_rows_, 3 * HIDDEN_SIZE]
   htr::HrxBuffer b_main_x_;        // BF16 [8, HIDDEN_SIZE]
@@ -218,26 +243,35 @@ class Dsv41DSpark {
   htr::HrxBuffer b_moe_h_;         // BF16 [B * DSPARK_TOP_K, MOE_INTER_SIZE]
   htr::HrxBuffer b_moe_out_;       // F32  [B * DSPARK_TOP_K, HIDDEN_SIZE]
 
-  // Position-independent HrxGraph DAGs (1..3 active draft layers, bridged by eager RoPE/attn/inv-RoPE).
-  bool graph_ready_ = false;
-  bool graph_fused_mhc_ = false;
-  bool graph_frspec_mode_ = false;
-  int graph_active_layers_ = 0;
-  htr::HrxGraph g_pre0_;
-  htr::HrxGraph g_mid01_;
-  htr::HrxGraph g_mid12_;
-  std::array<htr::HrxGraph, Config::DSPARK_BLOCK_SIZE + 1> g_post_head_;
-  std::array<bool, Config::DSPARK_BLOCK_SIZE + 1> g_post_ready_{};
+  // Position-independent HrxGraph DAGs (1..3 active draft layers, bridged by eager RoPE/attn/inv-RoPE),
+  // one set per number of chats.
+  struct DraftGraphs {
+    bool ready = false;
+    bool fused_mhc = false;
+    bool frspec_mode = false;
+    int active_layers = 0;
+    htr::HrxGraph pre0, mid01, mid12;
+    std::array<htr::HrxGraph, Config::DSPARK_BLOCK_SIZE + 1> post_head;
+    std::array<bool, Config::DSPARK_BLOCK_SIZE + 1> post_ready{};
+  };
+  std::array<DraftGraphs, kMaxDraftChats> graphs_;
 
   bool run_backbone_and_head(const htr::HrxContext& ctx,
                              const Dsv41OpsHrx& ops,
                              const HtrW11Kernels& htr,
                              const Dsv41Weights& weights,
-                             int slot, int32_t last_tok, int main_pos, int take,
+                             const DSparkDraftJob* jobs, int n, int take,
                              const htr::HrxBuffer& cos0,
-                             uint32_t seed_lo, uint32_t seed_hi,
-                             uint32_t dice_pos0, uint32_t branch_id,
                              int& out_meta_slot);
+  void dispatch_markov_add(const htr::HrxContext& ctx, const Dsv41DSparkWeights& ds, int step, int mask, int rows);
+  bool can_draft(const Dsv41Weights& weights, int slot, int K) const;
+  void draft_group(const htr::HrxContext& ctx,
+                   const Dsv41OpsHrx& ops,
+                   const HtrW11Kernels& htr,
+                   const Dsv41Weights& weights,
+                   const DSparkDraftJob* jobs, int n,
+                   const htr::HrxBuffer& cos0,
+                   htr::SparseProbs* probs, htr::SamplerScratch* scratch);
 };
 
 }  // namespace dsv41

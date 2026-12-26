@@ -298,29 +298,34 @@ float compute_filtered_probs_sparse(const float* logits, int V, const SamplingPa
     std::nth_element(cands.begin(), cands.begin() + params.top_k, cands.end(), cand_cmp);
     cands.resize(static_cast<size_t>(params.top_k));
   }
-  if (need_topp) {
-    std::sort(cands.begin(), cands.end(), cand_cmp);
-  }
-
   auto& exps = scratch.exps;
   exps.resize(cands.size());
   double sum = 0.0;
-  for (size_t k = 0; k < cands.size(); ++k) {
-    float e = std::exp(cands[k].z - max_z);
-    exps[k] = e;
-    sum += static_cast<double>(e);
-  }
   size_t keep = cands.size();
-  if (need_topp && sum > 0.0) {
-    double thresh = static_cast<double>(params.top_p) * sum;
+  if (need_topp) {
+    for (const auto& c : cands) sum += static_cast<double>(std::exp(c.z - max_z));
+    const double thresh = static_cast<double>(params.top_p) * sum;
+    // Only the likeliest tokens are kept, so sort in slices from the top and stop once they reach top_p.
     double cum = 0.0;
+    size_t sorted = 0;
     keep = 0;
-    for (size_t k = 0; k < cands.size(); ++k) {
-      cum += static_cast<double>(exps[k]);
-      ++keep;
-      if (cum >= thresh) break;
+    for (float depth = 3.0f; keep == sorted && sorted < cands.size() && (cum < thresh || keep == 0); depth *= 2.0f) {
+      const float floor_z = max_z - depth;
+      const auto from = cands.begin() + static_cast<std::ptrdiff_t>(sorted);
+      const auto to = depth > 18.0f ? cands.end() : std::partition(from, cands.end(), [&](const SamplerScratch::Cand& c) { return c.z >= floor_z; });
+      std::sort(from, to, cand_cmp);
+      sorted = static_cast<size_t>(to - cands.begin());
+      while (keep < sorted && (cum < thresh || keep == 0)) {
+        exps[keep] = std::exp(cands[keep].z - max_z);
+        cum += static_cast<double>(exps[keep++]);
+      }
     }
     sum = cum;
+  } else {
+    for (size_t k = 0; k < cands.size(); ++k) {
+      exps[k] = std::exp(cands[k].z - max_z);
+      sum += static_cast<double>(exps[k]);
+    }
   }
 
   float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 1.0f;

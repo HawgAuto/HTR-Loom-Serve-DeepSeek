@@ -13,6 +13,11 @@ namespace dsv41 {
 
 namespace {
 
+// True for temperature sampling without top_k or top_p, which the GPU picks by itself.
+inline bool gpu_sampled(const DSparkDraftJob& job) {
+  return job.sp && job.sp->top_k == 0 && job.sp->top_p >= 0.9999f && job.sp->temperature > 1e-6f;
+}
+
 // k_dspark_pick_conf_step returns the confidence head's raw score; the Loom version already returns a probability.
 inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -29,6 +34,9 @@ inline constexpr const char* kSymSeedMtpH = "dspark_seed_mtp_h";
 inline constexpr const char* kSymZeroWinKv = "dspark_zero_win_kv";
 inline constexpr const char* kSymMarkovFrSpecQ4Add = "dspark_markov_frspec_q4_add";
 inline constexpr const char* kSymMarkovFrSpecPickConf = "dspark_markov_frspec_pick_conf";
+
+// Bytes between chats in the small per-chat buffers (tokens, margins, confidences, metadata).
+inline constexpr size_t kChatStride = 64;
 
 inline uint32_t cdiv(int n, int d) {
   return static_cast<uint32_t>((n + d - 1) / d);
@@ -281,9 +289,9 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   }
 
   for (int i = 0; i < 2; ++i) {
-    b_draft_meta_[static_cast<size_t>(i)] = alloc(64);
-    std::memset(b_draft_meta_[static_cast<size_t>(i)].host_ptr(), 0, 64);
-    b_last_emb_[static_cast<size_t>(i)] = alloc(static_cast<size_t>(D) * sizeof(uint16_t));
+    b_draft_meta_[static_cast<size_t>(i)] = alloc(kMaxDraftChats * kChatStride);
+    std::memset(b_draft_meta_[static_cast<size_t>(i)].host_ptr(), 0, kMaxDraftChats * kChatStride);
+    b_last_emb_[static_cast<size_t>(i)] = alloc(static_cast<size_t>(kMaxDraftChats) * D * sizeof(uint16_t));
   }
   b_noise_emb_ = alloc(static_cast<size_t>(D) * sizeof(uint16_t));
   std::memcpy(b_noise_emb_.host_ptr(), noise_emb_.data(), static_cast<size_t>(D) * sizeof(uint16_t));
@@ -295,53 +303,55 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   b_main_x_       = alloc(static_cast<size_t>(kSeedChunk) * D * sizeof(uint16_t));
   b_kv_seed_      = alloc(static_cast<size_t>(kSeedChunk) * HD * sizeof(uint16_t));
 
-  b_mtp_h_        = alloc(static_cast<size_t>(B) * Config::HC_DIM * sizeof(uint16_t));
-  b_x_            = alloc(static_cast<size_t>(B) * D * sizeof(uint16_t));
-  b_sub_          = alloc(static_cast<size_t>(B) * D * sizeof(uint16_t));
+  const size_t chats = static_cast<size_t>(std::min(max_seqs_, kMaxDraftChats));
+  const size_t rows = chats * B;
+  b_mtp_h_        = alloc(rows * Config::HC_DIM * sizeof(uint16_t));
+  b_x_            = alloc(rows * D * sizeof(uint16_t));
+  b_sub_          = alloc(rows * D * sizeof(uint16_t));
   // mt (2<=T<=6) fused mhc_post_mixes_nt writes 40 splits/token
-  b_mhc_pmix_     = alloc(static_cast<size_t>(B) * Config::HC_MIX * 40 * sizeof(float));
-  b_mhc_pss_      = alloc(static_cast<size_t>(B) * 40 * sizeof(float));
-  b_mhc_pre_      = alloc(static_cast<size_t>(B) * Config::HC_MULT * sizeof(float));
-  b_mhc_pre_next_ = alloc(static_cast<size_t>(B) * Config::HC_MULT * sizeof(float));
-  b_mhc_id_pre_   = alloc(static_cast<size_t>(B) * Config::HC_MULT * sizeof(float));
+  b_mhc_pmix_     = alloc(rows * Config::HC_MIX * 40 * sizeof(float));
+  b_mhc_pss_      = alloc(rows * 40 * sizeof(float));
+  b_mhc_pre_      = alloc(rows * Config::HC_MULT * sizeof(float));
+  b_mhc_pre_next_ = alloc(rows * Config::HC_MULT * sizeof(float));
+  b_mhc_id_pre_   = alloc(rows * Config::HC_MULT * sizeof(float));
   {
     auto* p = static_cast<float*>(b_mhc_id_pre_.host_ptr());
-    for (int t = 0; t < B; ++t) {
+    for (int t = 0; t < static_cast<int>(rows); ++t) {
       p[t * Config::HC_MULT + 0] = 1.0f;
       for (int m = 1; m < Config::HC_MULT; ++m) p[t * Config::HC_MULT + m] = 0.0f;
     }
   }
-  b_mhc_post_     = alloc(static_cast<size_t>(B) * Config::HC_MULT * sizeof(float));
-  b_mhc_comb_     = alloc(static_cast<size_t>(B) * Config::HC_MULT * Config::HC_MULT * sizeof(float));
+  b_mhc_post_     = alloc(rows * Config::HC_MULT * sizeof(float));
+  b_mhc_comb_     = alloc(rows * Config::HC_MULT * Config::HC_MULT * sizeof(float));
 
-  b_qr_           = alloc(static_cast<size_t>(B) * QLR * sizeof(uint16_t));
-  b_q_            = alloc(static_cast<size_t>(B) * H * HD * sizeof(uint16_t));
-  b_kv_           = alloc(static_cast<size_t>(B) * HD * sizeof(uint16_t));
-  b_attn_o_       = alloc(static_cast<size_t>(B) * H * HD * sizeof(uint16_t));
-  b_oa_           = alloc(static_cast<size_t>(B) * OG * OLR * sizeof(uint16_t));
+  b_qr_           = alloc(rows * QLR * sizeof(uint16_t));
+  b_q_            = alloc(rows * H * HD * sizeof(uint16_t));
+  b_kv_           = alloc(rows * HD * sizeof(uint16_t));
+  b_attn_o_       = alloc(rows * H * HD * sizeof(uint16_t));
+  b_oa_           = alloc(rows * OG * OLR * sizeof(uint16_t));
 
-  b_rlogits_      = alloc(static_cast<size_t>(B) * E * sizeof(float));
-  b_topk_idx_     = alloc(static_cast<size_t>(B) * K * sizeof(int32_t));
-  b_topk_w_       = alloc(static_cast<size_t>(B) * K * sizeof(float));
-  b_sh_gate_      = alloc(static_cast<size_t>(B) * INTER * sizeof(float));
-  b_sh_up_        = alloc(static_cast<size_t>(B) * INTER * sizeof(float));
-  b_sh_mid_       = alloc(static_cast<size_t>(B) * INTER * sizeof(uint16_t));
-  b_ffn_acc_      = alloc(static_cast<size_t>(B) * D * sizeof(float));
+  b_rlogits_      = alloc(rows * E * sizeof(float));
+  b_topk_idx_     = alloc(rows * K * sizeof(int32_t));
+  b_topk_w_       = alloc(rows * K * sizeof(float));
+  b_sh_gate_      = alloc(rows * INTER * sizeof(float));
+  b_sh_up_        = alloc(rows * INTER * sizeof(float));
+  b_sh_mid_       = alloc(rows * INTER * sizeof(uint16_t));
+  b_ffn_acc_      = alloc(rows * D * sizeof(float));
 
-  b_mtp_logits_   = alloc(static_cast<size_t>(B) * Config::VOCAB_SIZE * sizeof(float));
-  b_mtp_toks_     = alloc(static_cast<size_t>(B + 1) * sizeof(int32_t));
-  b_mtp_margins_  = alloc(static_cast<size_t>(B) * sizeof(float));
-  b_mtp_confs_    = alloc(static_cast<size_t>(B) * sizeof(float));
+  b_mtp_logits_   = alloc(rows * Config::VOCAB_SIZE * sizeof(float));
+  b_mtp_toks_     = alloc(chats * kChatStride);
+  b_mtp_margins_  = alloc(chats * kChatStride);
+  b_mtp_confs_    = alloc(chats * kChatStride);
 
   const size_t sx_elems = std::max(static_cast<size_t>(kSeedChunk) * 3 * D,
-                                   static_cast<size_t>(B) * H * HD);
+                                   rows * OG * (static_cast<size_t>(HD) * H / OG + 128));  // wo_a pads each group
   b_htr_sx_       = alloc(sx_elems * sizeof(uint16_t));
-  b_htr_sy_       = alloc(std::max(static_cast<size_t>(B) * H * HD,
-                                   static_cast<size_t>(B) * Config::VOCAB_SIZE) * sizeof(float));
-  b_moe_xrot_     = alloc(static_cast<size_t>(B) * D * sizeof(uint16_t));
-  b_moe_mid_      = alloc(static_cast<size_t>(B) * K * (2 * INTER) * sizeof(float));
-  b_moe_h_        = alloc(static_cast<size_t>(B) * K * INTER * sizeof(uint16_t));
-  b_moe_out_      = alloc(static_cast<size_t>(B) * K * D * sizeof(float));
+  b_htr_sy_       = alloc(std::max(rows * H * HD,
+                                   rows * Config::VOCAB_SIZE) * sizeof(float));
+  b_moe_xrot_     = alloc(rows * D * sizeof(uint16_t));
+  b_moe_mid_      = alloc(rows * K * (2 * INTER) * sizeof(float));
+  b_moe_h_        = alloc(rows * K * INTER * sizeof(uint16_t));
+  b_moe_out_      = alloc(rows * K * D * sizeof(float));
 
   init_frspec_markov_q4(ctx, weights);
   reset_all();
@@ -581,10 +591,8 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
                                         const Dsv41OpsHrx& ops,
                                         const HtrW11Kernels& htr,
                                         const Dsv41Weights& weights,
-                                        int slot, int32_t last_tok, int main_pos, int take,
+                                        const DSparkDraftJob* jobs, int n, int take,
                                         const htr::HrxBuffer& cos0,
-                                        uint32_t seed_lo, uint32_t seed_hi,
-                                        uint32_t dice_pos0, uint32_t branch_id,
                                         int& out_meta_slot) {
   const auto& ds = weights.dspark();
   constexpr int D = Config::HIDDEN_SIZE;
@@ -597,13 +605,13 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
   constexpr int TOPK = Config::DSPARK_TOP_K;
 
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-  const int rope_pos = main_pos + 1;
+  const int rows = n * B;
   const bool use_fused_mhc = dspark_fused_mhc_enabled(ops);
   const bool use_graph = !dspark_graph_disabled() && htr.has_moe_dedup();
 
   // Decide FrSpec-16K zero-copy lm_head slice (52.4 MB vs 413.7 MB full K5 head).
   const bool use_frspec = !frspec_disabled_ && frspec_ready_ && mod_fast_loaded_ && frspec_contiguous_ &&
-                          !frspec_oov_fallback(slot) &&
+                          n == 1 && !frspec_oov_fallback(jobs[0].slot) &&
                           weights.head().is_soa && weights.head().k4 == 20 &&
                           weights.head().M >= kFrSpecBase;
   const HtrW11Linear& head_ref = weights.head();
@@ -621,25 +629,31 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
   ++meta_ring_idx_;
   out_meta_slot = mslot;
   {
-    auto* dm = static_cast<DSparkDraftMeta*>(b_draft_meta_[static_cast<size_t>(mslot)].host_ptr());
-    dm->main_pos = main_pos;
-    dm->rope_pos = static_cast<int32_t>(dice_pos0);
-    dm->last_tok = last_tok;
-    dm->seed_lo = seed_lo;
-    dm->seed_hi = seed_hi;
-    dm->branch_id = branch_id;
+    auto* meta = static_cast<uint8_t*>(b_draft_meta_[static_cast<size_t>(mslot)].host_ptr());
+    auto* emb = static_cast<uint16_t*>(b_last_emb_[static_cast<size_t>(mslot)].host_ptr());
+    for (int b = 0; b < n; ++b) {
+      const DSparkDraftJob& job = jobs[b];
+      auto* dm = reinterpret_cast<DSparkDraftMeta*>(meta + static_cast<size_t>(b) * kChatStride);
+      dm->main_pos = job.main_pos;
+      dm->rope_pos = static_cast<int32_t>(job.pos0);
+      dm->last_tok = job.last_tok;
+      dm->seed_lo = job.seed_lo;
+      dm->seed_hi = job.seed_hi;
+      dm->branch_id = job.branch_id;
+      dm->inv_t = gpu_sampled(job) ? 1.0f / (job.sp->temperature * draft_tau_) : 0.0f;
+      weights.embed().gather_bf16(&job.last_tok, 1, emb + static_cast<size_t>(b) * D);
+    }
   }
-  weights.embed().gather_bf16(&last_tok, 1,
-                              static_cast<uint16_t*>(b_last_emb_[static_cast<size_t>(mslot)].host_ptr()));
 
-  auto emit_seed_mtp_h = [&]() {
+  auto emit_seed_mtp_h = [&](int b) {
+    const size_t h_off = static_cast<size_t>(b) * B * Config::HC_DIM;
     if (mod_fast_loaded_ && !(carry_bf16_ && carry_alpha_ > 0.0f)) {
       hrx_buffer_ref_t refs[5] = {
-          b_mtp_h_.ref(),
-          b_last_emb_[static_cast<size_t>(mslot)].ref(),
+          b_mtp_h_.ref(h_off * sizeof(uint16_t)),
+          b_last_emb_[static_cast<size_t>(mslot)].ref(static_cast<size_t>(b) * D * sizeof(uint16_t)),
           b_noise_emb_.ref(),
-          b_mtp_toks_.ref(),
-          b_draft_meta_[static_cast<size_t>(mslot)].ref(),
+          b_mtp_toks_.ref(static_cast<size_t>(b) * kChatStride),
+          b_draft_meta_[static_cast<size_t>(mslot)].ref(static_cast<size_t>(b) * kChatStride),
       };
       struct __attribute__((packed)) C {
         int32_t D, B, HC;
@@ -647,8 +661,8 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
       ctx.dispatch(mod_fast_, kSymSeedMtpH, 1u, 1u, 1u, refs, 5, &c, sizeof(c), 256u, 1u, 1u);
     } else {
       ctx.sync();
-      auto* mh = static_cast<uint16_t*>(b_mtp_h_.host_ptr());
-      const auto* emb0 = static_cast<const uint16_t*>(b_last_emb_[static_cast<size_t>(mslot)].host_ptr());
+      auto* mh = static_cast<uint16_t*>(b_mtp_h_.host_ptr()) + h_off;
+      const auto* emb0 = static_cast<const uint16_t*>(b_last_emb_[static_cast<size_t>(mslot)].host_ptr()) + static_cast<size_t>(b) * D;
       for (int m = 0; m < Config::HC_MULT; ++m) {
         std::memcpy(mh + static_cast<size_t>(m) * D, emb0, static_cast<size_t>(D) * sizeof(uint16_t));
       }
@@ -668,10 +682,10 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
         } else {
           const uint16_t* crow = carry_bf16_ + static_cast<size_t>(t - 1) * D;
           const float a = carry_alpha_;
-          const float b = 1.0f - a;
+          const float keep = 1.0f - a;
           uint16_t* dst0 = mh + (static_cast<size_t>(t) * Config::HC_MULT + 0) * D;
           for (int d = 0; d < D; ++d) {
-            const float v = b * bf16_to_f32_fast(noise_emb_[static_cast<size_t>(d)]) +
+            const float v = keep * bf16_to_f32_fast(noise_emb_[static_cast<size_t>(d)]) +
                             a * bf16_to_f32_fast(crow[d]);
             dst0[d] = f32_to_bf16(v);
           }
@@ -681,63 +695,63 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
           }
         }
       }
-      static_cast<int32_t*>(b_mtp_toks_.host_ptr())[B] = last_tok;
+      static_cast<int32_t*>(b_mtp_toks_.host_ptr())[static_cast<size_t>(b) * (kChatStride / 4) + B] = jobs[b].last_tok;
     }
   };
 
   auto emit_pre_attn = [&](int dl, bool mhc_ready) {
     const auto& lw = ds.layers[static_cast<size_t>(dl)];
     if (!mhc_ready) {
-      ops.mhc_mixes_part(ctx, b_mhc_pmix_, b_mhc_pss_, b_mtp_h_, lw.hc_attn_fn, B, D);
+      ops.mhc_mixes_part(ctx, b_mhc_pmix_, b_mhc_pss_, b_mtp_h_, lw.hc_attn_fn, rows, D);
       ops.mhc_sinkhorn_finish(ctx, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
                               b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
-                              B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+                              rows, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
     }
     const auto& prev_pre = (dl == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
-    ops.mhc_pre_rmsnorm(ctx, b_x_, b_mtp_h_, prev_pre, lw.attn_norm, B, D, Config::RMS_EPS);
-    htr.dense_linear(ctx, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_htr_sy_, B, true);
-    ops.rmsnorm(ctx, b_qr_, 0, b_qr_, 0, lw.q_norm, B, QLR, Config::RMS_EPS);
-    htr.dense_linear(ctx, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_htr_sy_, B, true);
-    htr.dense_linear(ctx, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_htr_sy_, B, true);
-    ops.rmsnorm(ctx, b_kv_, 0, b_kv_, 0, lw.kv_norm, B, HD, Config::RMS_EPS);
+    ops.mhc_pre_rmsnorm(ctx, b_x_, b_mtp_h_, prev_pre, lw.attn_norm, rows, D, Config::RMS_EPS);
+    htr.dense_linear(ctx, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_htr_sy_, rows, true);
+    ops.rmsnorm(ctx, b_qr_, 0, b_qr_, 0, lw.q_norm, rows, QLR, Config::RMS_EPS);
+    htr.dense_linear(ctx, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_htr_sy_, rows, true);
+    htr.dense_linear(ctx, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_htr_sy_, rows, true);
+    ops.rmsnorm(ctx, b_kv_, 0, b_kv_, 0, lw.kv_norm, rows, HD, Config::RMS_EPS);
   };
 
   auto emit_post_attn_ffn = [&](int dl, bool fuse_next_attn) {
     const auto& lw = ds.layers[static_cast<size_t>(dl)];
     if (lw.wo_a_packed.valid() && htr.has_woa8_packed()) {
-      htr.woa_8group_packed(ctx, b_oa_, b_attn_o_, lw.wo_a_packed, b_htr_sx_, b_htr_sy_, B);
+      htr.woa_8group_packed(ctx, b_oa_, b_attn_o_, lw.wo_a_packed, b_htr_sx_, b_htr_sy_, rows);
     } else {
-      htr.woa_8group(ctx, b_oa_, b_attn_o_, lw.wo_a, b_htr_sx_, b_htr_sy_, B);
+      htr.woa_8group(ctx, b_oa_, b_attn_o_, lw.wo_a, b_htr_sx_, b_htr_sy_, rows);
     }
-    htr.dense_linear(ctx, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_htr_sy_, B, true);
+    htr.dense_linear(ctx, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_htr_sy_, rows, true);
     if (use_fused_mhc) {
       ops.mhc_post_mixes_nt(ctx, b_mtp_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
                             b_mhc_pmix_, b_mhc_pss_,
                             b_sub_, b_mtp_h_, b_mhc_post_, b_mhc_comb_,
                             lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                            B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                            rows, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                             /*sub_is_f32=*/false);
     } else {
-      ops.mhc_post(ctx, b_mtp_h_, b_sub_, b_mtp_h_, b_mhc_post_, b_mhc_comb_, B, D);
-      ops.mhc_mixes_part(ctx, b_mhc_pmix_, b_mhc_pss_, b_mtp_h_, lw.hc_ffn_fn, B, D);
+      ops.mhc_post(ctx, b_mtp_h_, b_sub_, b_mtp_h_, b_mhc_post_, b_mhc_comb_, rows, D);
+      ops.mhc_mixes_part(ctx, b_mhc_pmix_, b_mhc_pss_, b_mtp_h_, lw.hc_ffn_fn, rows, D);
       ops.mhc_sinkhorn_finish(ctx, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
                               b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
-                              B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+                              rows, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
     }
-    ops.mhc_pre_rmsnorm(ctx, b_x_, b_mtp_h_, b_mhc_pre_next_, lw.ffn_norm, B, D, Config::RMS_EPS);
+    ops.mhc_pre_rmsnorm(ctx, b_x_, b_mtp_h_, b_mhc_pre_next_, lw.ffn_norm, rows, D, Config::RMS_EPS);
 
-    ops.bf16_linear(ctx, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, B, E, D, false);
+    ops.bf16_linear(ctx, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, rows, E, D, false);
     ops.router_topk(ctx, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
-                    B, E, TOPK, 0, /*route_scale=*/1.0f);
+                    rows, E, TOPK, 0, /*route_scale=*/1.0f);
 
-    htr.dense_linear(ctx, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_htr_sy_, B, false);
-    htr.dense_linear(ctx, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_htr_sy_, B, false);
-    ops.swiglu_bf16(ctx, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, B, INTER, Config::SWIGLU_LIMIT);
-    htr.dense_linear(ctx, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_htr_sy_, B, false);
+    htr.dense_linear(ctx, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_htr_sy_, rows, false);
+    htr.dense_linear(ctx, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_htr_sy_, rows, false);
+    ops.swiglu_bf16(ctx, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, rows, INTER, Config::SWIGLU_LIMIT);
+    htr.dense_linear(ctx, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_htr_sy_, rows, false);
 
     htr.moe_routed_decode(ctx, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                           b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
-                          B, TOPK, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
+                          rows, TOPK, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
 
     if (fuse_next_attn) {
       const auto& nlw = ds.layers[static_cast<size_t>(dl + 1)];
@@ -745,19 +759,22 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
                             b_mhc_pmix_, b_mhc_pss_,
                             b_ffn_acc_, b_mtp_h_, b_mhc_post_, b_mhc_comb_,
                             nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
-                            B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                            rows, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                             /*sub_is_f32=*/true);
     } else if (ops.has_mhc_post_f32()) {
-      ops.mhc_post_f32(ctx, b_mtp_h_, b_ffn_acc_, b_mtp_h_, b_mhc_post_, b_mhc_comb_, B, D);
+      ops.mhc_post_f32(ctx, b_mtp_h_, b_ffn_acc_, b_mtp_h_, b_mhc_post_, b_mhc_comb_, rows, D);
     } else {
-      ops.f32_to_bf16(ctx, b_sub_, b_ffn_acc_, static_cast<size_t>(B) * D);
-      ops.mhc_post(ctx, b_mtp_h_, b_sub_, b_mtp_h_, b_mhc_post_, b_mhc_comb_, B, D);
+      ops.f32_to_bf16(ctx, b_sub_, b_ffn_acc_, static_cast<size_t>(rows) * D);
+      ops.mhc_post(ctx, b_mtp_h_, b_sub_, b_mtp_h_, b_mhc_post_, b_mhc_comb_, rows, D);
     }
   };
 
   auto emit_final_head = [&](int tk) {
-    {
-      hrx_buffer_ref_t refs[3] = {b_sub_.ref(), b_mtp_h_.ref(), b_mhc_pre_.ref()};
+    for (int b = 0; b < n; ++b) {  // keeps only the rows to draft from, chats back to back
+      const size_t row0 = static_cast<size_t>(b) * B;
+      hrx_buffer_ref_t refs[3] = {b_sub_.ref(static_cast<size_t>(b * tk) * D * sizeof(uint16_t)),
+                                  b_mtp_h_.ref(row0 * Config::HC_DIM * sizeof(uint16_t)),
+                                  b_mhc_pre_.ref(row0 * Config::HC_MULT * sizeof(float))};
       struct __attribute__((packed)) C {
         int32_t T, D;
       } c{tk, D};
@@ -765,24 +782,28 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
                    cdiv(D, 256), static_cast<uint32_t>(tk), 1,
                    refs, 3, &c, sizeof(c), 256, 1, 1);
     }
-    ops.rmsnorm(ctx, b_x_, 0, b_sub_, 0, ds.final_norm, tk, D, Config::RMS_EPS);
+    ops.rmsnorm(ctx, b_x_, 0, b_sub_, 0, ds.final_norm, n * tk, D, Config::RMS_EPS);
     HeadMGuard hmg(const_cast<HtrW11Linear&>(head_ref), use_frspec, kFrSpecBase);
     htr.dense_linear(ctx, b_mtp_logits_, 0, b_x_, 0, head_ref,
-                     b_htr_sx_, b_htr_sy_, tk, /*out_bf16=*/false);
+                     b_htr_sx_, b_htr_sy_, n * tk, /*out_bf16=*/false);
   };
 
   auto run_attn_bridge = [&](int dl) {
     const auto& lw = ds.layers[static_cast<size_t>(dl)];
-    ops.rope_inplace(ctx, b_q_, 0, cos0, B, H, HD, Config::ROPE_DIM,
-                     rope_pos, 1, /*inverse=*/false);
-    ops.rope_inplace(ctx, b_kv_, 0, cos0, B, 1, HD, Config::ROPE_DIM,
-                     rope_pos, 1, /*inverse=*/false);
-    {
+    constexpr size_t kQBytes = static_cast<size_t>(B) * H * HD * sizeof(uint16_t);
+    constexpr size_t kKvBytes = static_cast<size_t>(B) * HD * sizeof(uint16_t);
+    for (int b = 0; b < n; ++b) {
+      const size_t q_off = static_cast<size_t>(b) * kQBytes, kv_off = static_cast<size_t>(b) * kKvBytes;
+      const int main_pos = jobs[b].main_pos, rope_pos = main_pos + 1;
+      ops.rope_inplace(ctx, b_q_, q_off, cos0, B, H, HD, Config::ROPE_DIM,
+                       rope_pos, 1, /*inverse=*/false);
+      ops.rope_inplace(ctx, b_kv_, kv_off, cos0, B, 1, HD, Config::ROPE_DIM,
+                       rope_pos, 1, /*inverse=*/false);
       hrx_buffer_ref_t refs[5] = {
-          b_attn_o_.ref(),
-          b_q_.ref(),
-          win_kv_[static_cast<size_t>(slot)][static_cast<size_t>(dl)].ref(),
-          b_kv_.ref(),
+          b_attn_o_.ref(q_off),
+          b_q_.ref(q_off),
+          win_kv_[static_cast<size_t>(jobs[b].slot)][static_cast<size_t>(dl)].ref(),
+          b_kv_.ref(kv_off),
           lw.attn_sink.ref(),
       };
       struct __attribute__((packed)) C {
@@ -792,48 +813,47 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
       ctx.dispatch(mod_ops_, kSymDsparkAttn,
                    static_cast<uint32_t>(H), static_cast<uint32_t>(B), 1,
                    refs, 5, &c, sizeof(c), 128, 1, 1);
+      ops.rope_inplace(ctx, b_attn_o_, q_off, cos0, B, H, HD, Config::ROPE_DIM,
+                       rope_pos, 1, /*inverse=*/true);
     }
-    ops.rope_inplace(ctx, b_attn_o_, 0, cos0, B, H, HD, Config::ROPE_DIM,
-                     rope_pos, 1, /*inverse=*/true);
   };
 
-  // NOTE: No ctx.sync() before seed dspark_seed_mtp_h runs directly on GPU stream from
-  // double-buffered host-mapped b_last_emb_[mslot] + 24-B b_draft_meta_[mslot].
+  for (int b = 0; b < n; ++b) emit_seed_mtp_h(b);
   if (use_graph && active_layers_ >= 1 && active_layers_ <= 3) {
-    emit_seed_mtp_h();
-    if (!graph_ready_ || graph_fused_mhc_ != use_fused_mhc ||
-        graph_frspec_mode_ != use_frspec || graph_active_layers_ != active_layers_) {
-      g_pre0_.begin(ctx.gpu());
-      { DsparkCaptureGuard cg(ctx, &g_pre0_); emit_pre_attn(0, false); }
-      g_pre0_.instantiate(ctx.compute_queue());
+    DraftGraphs& gs = graphs_[static_cast<size_t>(n - 1)];
+    if (!gs.ready || gs.fused_mhc != use_fused_mhc ||
+        gs.frspec_mode != use_frspec || gs.active_layers != active_layers_) {
+      gs.pre0.begin(ctx.gpu());
+      { DsparkCaptureGuard cg(ctx, &gs.pre0); emit_pre_attn(0, false); }
+      gs.pre0.instantiate(ctx.compute_queue());
 
       if (active_layers_ >= 2) {
-        g_mid01_.begin(ctx.gpu());
+        gs.mid01.begin(ctx.gpu());
         {
-          DsparkCaptureGuard cg(ctx, &g_mid01_);
+          DsparkCaptureGuard cg(ctx, &gs.mid01);
           emit_post_attn_ffn(0, use_fused_mhc);
           emit_pre_attn(1, use_fused_mhc);
         }
-        g_mid01_.instantiate(ctx.compute_queue());
+        gs.mid01.instantiate(ctx.compute_queue());
       }
       if (active_layers_ >= 3) {
-        g_mid12_.begin(ctx.gpu());
+        gs.mid12.begin(ctx.gpu());
         {
-          DsparkCaptureGuard cg(ctx, &g_mid12_);
+          DsparkCaptureGuard cg(ctx, &gs.mid12);
           emit_post_attn_ffn(1, use_fused_mhc);
           emit_pre_attn(2, use_fused_mhc);
         }
-        g_mid12_.instantiate(ctx.compute_queue());
+        gs.mid12.instantiate(ctx.compute_queue());
       }
 
-      g_post_ready_.fill(false);
-      graph_fused_mhc_ = use_fused_mhc;
-      graph_frspec_mode_ = use_frspec;
-      graph_active_layers_ = active_layers_;
-      graph_ready_ = true;
+      gs.post_ready.fill(false);
+      gs.fused_mhc = use_fused_mhc;
+      gs.frspec_mode = use_frspec;
+      gs.active_layers = active_layers_;
+      gs.ready = true;
     }
-    if (!g_post_ready_[static_cast<size_t>(take)]) {
-      auto& gp = g_post_head_[static_cast<size_t>(take)];
+    if (!gs.post_ready[static_cast<size_t>(take)]) {
+      auto& gp = gs.post_head[static_cast<size_t>(take)];
       gp.begin(ctx.gpu());
       {
         DsparkCaptureGuard cg(ctx, &gp);
@@ -841,21 +861,20 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
         emit_final_head(take);
       }
       gp.instantiate(ctx.compute_queue());
-      g_post_ready_[static_cast<size_t>(take)] = true;
+      gs.post_ready[static_cast<size_t>(take)] = true;
     }
-    g_pre0_.launch(ctx.stream());
+    gs.pre0.launch(ctx.stream());
     run_attn_bridge(0);
     if (active_layers_ >= 2) {
-      g_mid01_.launch(ctx.stream());
+      gs.mid01.launch(ctx.stream());
       run_attn_bridge(1);
     }
     if (active_layers_ >= 3) {
-      g_mid12_.launch(ctx.stream());
+      gs.mid12.launch(ctx.stream());
       run_attn_bridge(2);
     }
-    g_post_head_[static_cast<size_t>(take)].launch(ctx.stream());
+    gs.post_head[static_cast<size_t>(take)].launch(ctx.stream());
   } else {
-    emit_seed_mtp_h();
     for (int dl = 0; dl < active_layers_; ++dl) {
       const bool mhc_ready = (dl > 0) && use_fused_mhc;
       const bool fuse_next = (dl + 1 < active_layers_) && use_fused_mhc;
@@ -868,6 +887,138 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
   return use_frspec;
 }
 
+void Dsv41DSpark::draft_batch(const htr::HrxContext& ctx,
+                              const Dsv41OpsHrx& ops,
+                              const HtrW11Kernels& htr,
+                              const Dsv41Weights& weights,
+                              const DSparkDraftJob* jobs, int n,
+                              const htr::HrxBuffer& cos0,
+                              htr::SparseProbs* probs, htr::SamplerScratch* scratch) {
+  // The 16K-token head is chosen per chat, so it only drafts one chat at a time.
+  const int group = frspec_disabled_ ? std::min(max_seqs_, kMaxDraftChats) : 1;
+  for (int b = 0; b < n; b += group) {
+    draft_group(ctx, ops, htr, weights, jobs + b, std::min(group, n - b), cos0, probs, scratch);
+  }
+}
+
+void Dsv41DSpark::draft_group(const htr::HrxContext& ctx,
+                              const Dsv41OpsHrx& ops,
+                              const HtrW11Kernels& htr,
+                              const Dsv41Weights& weights,
+                              const DSparkDraftJob* jobs, int n,
+                              const htr::HrxBuffer& cos0,
+                              htr::SparseProbs* probs, htr::SamplerScratch* scratch) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int V = Config::VOCAB_SIZE;
+  constexpr int R = Config::DSPARK_MARKOV_RANK;
+  const auto& ds = weights.dspark();
+
+  int take = 0;
+  for (int b = 0; b < n; ++b) take = std::max(take, jobs[b].K);
+  int mslot = 0;
+  const bool use_frspec = run_backbone_and_head(ctx, ops, htr, weights, jobs, n, take, cos0, mslot);
+
+  const bool use_q4_mkv = !frspec_disabled_ && mod_fast_loaded_ && frspec_ready_ && !frspec_oov_fallback(jobs[0].slot);
+  const int V_eff = use_frspec ? kFrSpecBase : V;
+  const int n_hot_eff = use_frspec ? kFrSpecBase : frspec_n_hot_;
+  const int out_mode = use_frspec ? 0 : 1;
+
+  // Each step adds the Markov head for the previous token to one row of logits, then picks a token and scores it.
+  // Greedy and plain temperature sampling pick on the GPU, so a whole batch needs one sync. top_k and top_p pick
+  // on the CPU, which needs a sync for each step.
+  auto on_cpu = [&](const DSparkDraftJob& job) { return job.sp && !gpu_sampled(job); };
+  const bool q4_pick = use_q4_mkv && !on_cpu(jobs[0]);  // the 16K-token kernels; their confidence is a probability
+
+  auto* h_toks = static_cast<int32_t*>(b_mtp_toks_.host_ptr());
+  const auto* h_conf = static_cast<const float*>(b_mtp_confs_.host_ptr());
+  const auto* h_logits = static_cast<const float*>(b_mtp_logits_.host_ptr());
+  const auto* h_hot = use_frspec ? static_cast<const int32_t*>(b_mkv_hot_ids_.host_ptr()) : nullptr;
+  constexpr size_t kStride = kChatStride / 4;
+
+  for (int step = 0; step < take; ++step) {
+    int32_t mask = 0;
+    bool any_cpu = false;
+    for (int b = 0; b < n; ++b) {
+      if (step >= jobs[b].K) continue;
+      mask |= 1 << b;
+      any_cpu |= on_cpu(jobs[b]);
+    }
+    if (use_q4_mkv) {
+      hrx_buffer_ref_t refs[6] = {
+          b_mtp_logits_.ref(), ds.markov_embed.ref(), b_mkv_q_u4_.ref(),
+          b_mkv_q_sc_.ref(), b_mkv_hot_ids_.ref(), b_mtp_toks_.ref(),
+      };
+      struct __attribute__((packed)) C {
+        int32_t step, init_tok, n_hot, V_eff, out_mode, num_wg;
+      } c{step, jobs[0].last_tok, n_hot_eff, V_eff, out_mode, 40};
+      ctx.dispatch(mod_fast_, kSymMarkovFrSpecQ4Add,
+                   40u, 1u, 1u, refs, 6, &c, sizeof(c), 256u, 1u, 1u);
+    } else {
+      dispatch_markov_add(ctx, ds, step, mask, take);
+    }
+    if (q4_pick) {
+      hrx_buffer_ref_t refs[9] = {
+          b_mtp_toks_.ref(), b_mtp_margins_.ref(), b_mtp_confs_.ref(), b_mtp_logits_.ref(),
+          b_mkv_hot_ids_.ref(), ds.conf_proj.ref(), b_sub_.ref(), ds.markov_embed.ref(),
+          b_draft_meta_[static_cast<size_t>(mslot)].ref(),
+      };
+      struct __attribute__((packed)) C {
+        int32_t step, V_eff, D, R, use_hot_ids;
+        float inv_t;
+      } c{step, V_eff, D, R, use_frspec ? 1 : 0,
+          gpu_sampled(jobs[0]) ? 1.0f / (jobs[0].sp->temperature * draft_tau_) : 0.0f};
+      ctx.dispatch(mod_fast_, kSymMarkovFrSpecPickConf,
+                   1u, 1u, 1u, refs, 9, &c, sizeof(c), 256u, 1u, 1u);
+    } else {
+      hrx_buffer_ref_t refs[8] = {
+          b_mtp_toks_.ref(), b_mtp_margins_.ref(), b_mtp_confs_.ref(), b_mtp_logits_.ref(),
+          ds.conf_proj.ref(), b_sub_.ref(), ds.markov_embed.ref(),
+          b_draft_meta_[static_cast<size_t>(mslot)].ref(),
+      };
+      struct __attribute__((packed)) C {
+        int32_t step, mask, rows, V, D, R;
+      } c{step, mask, take, V_eff, D, R};
+      ctx.dispatch(mod_ops_, kSymPickConfStep,
+                   static_cast<uint32_t>(n), 1, 1, refs, 8, &c, sizeof(c), 256, 1, 1);
+    }
+    if (!any_cpu) continue;
+    ctx.sync();
+    for (int b = 0; b < n; ++b) {
+      const DSparkDraftJob& job = jobs[b];
+      if (step >= job.K || !on_cpu(job)) continue;
+      const float* row = h_logits + (static_cast<size_t>(b) * static_cast<size_t>(take) + static_cast<size_t>(step)) *
+                                        static_cast<size_t>(V_eff);
+      htr::SamplingParams sp = *job.sp;
+      if (sp.temperature > 1e-6f) sp.temperature *= draft_tau_;
+      (void)htr::compute_filtered_probs_sparse(row, V_eff, sp, *probs, *scratch);
+      const int32_t tok = htr::sample_gumbel_max_sparse(
+          *probs, job.seed_lo, job.seed_hi, job.pos0 + static_cast<uint32_t>(step), job.branch_id);
+      h_toks[static_cast<size_t>(b) * kStride + static_cast<size_t>(step)] = h_hot ? h_hot[tok] : tok;
+    }
+  }
+  ctx.sync();
+
+  for (int b = 0; b < n; ++b) {
+    const DSparkDraftJob& job = jobs[b];
+    const int32_t* t = h_toks + static_cast<size_t>(b) * kStride;
+    const float* c = h_conf + static_cast<size_t>(b) * kStride;
+    for (int i = 0; i < job.K; ++i) {
+      if (job.toks) job.toks[i] = t[i];
+      if (job.conf) job.conf[i] = q4_pick ? c[i] : sigmoid(c[i]);
+    }
+  }
+}
+
+void Dsv41DSpark::dispatch_markov_add(const htr::HrxContext& ctx, const Dsv41DSparkWeights& ds,
+                                      int step, int mask, int rows) {
+  constexpr int V = Config::VOCAB_SIZE;
+  hrx_buffer_ref_t refs[4] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), ds.markov_head.ref(), b_mtp_toks_.ref()};
+  struct __attribute__((packed)) C {
+    int32_t step, mask, rows, V, R;
+  } c{step, mask, rows, V, Config::DSPARK_MARKOV_RANK};
+  ctx.dispatch(mod_ops_, kSymMarkovAddStep, cdiv(V, 8), 1, 1, refs, 4, &c, sizeof(c), 256, 1, 1);
+}
+
 int Dsv41DSpark::draft_slot(const htr::HrxContext& ctx,
                             const Dsv41OpsHrx& ops,
                             const HtrW11Kernels& htr,
@@ -875,108 +1026,13 @@ int Dsv41DSpark::draft_slot(const htr::HrxContext& ctx,
                             int slot, int32_t last_tok, int main_pos, int K,
                             const htr::HrxBuffer& cos0,
                             int32_t* draft_toks, float* draft_conf) {
-  const auto& ds = weights.dspark();
-  if (!ready_ || !ds.loaded || K <= 0) return 0;
-  if (slot < 0 || slot >= max_seqs_) {
-    throw std::runtime_error("Dsv41DSpark::draft_slot: slot out of range");
-  }
-  if (!weights.head().valid()) {
-    throw std::runtime_error("Dsv41DSpark::draft_slot: LM head not loaded");
-  }
-
-  constexpr int D = Config::HIDDEN_SIZE;
-  constexpr int B = Config::DSPARK_BLOCK_SIZE;
-  constexpr int V = Config::VOCAB_SIZE;
-  constexpr int R = Config::DSPARK_MARKOV_RANK;
-
-  const int take = std::min(K, B);
-  int mslot = 0;
-  const bool use_frspec = run_backbone_and_head(
-      ctx, ops, htr, weights, slot, last_tok, main_pos, take, cos0,
-      0u, 0u, static_cast<uint32_t>(main_pos + 1), 0u, mslot);
-
-  const bool use_q4_mkv = !frspec_disabled_ && mod_fast_loaded_ && frspec_ready_ && !frspec_oov_fallback(slot);
-  const int V_eff = use_frspec ? kFrSpecBase : V;
-  const int n_hot_eff = use_frspec ? kFrSpecBase : frspec_n_hot_;
-  const int out_mode = use_frspec ? 0 : 1;
-
-  // Chained Markov head addition + argmax + confidence head (ZERO intermediate CPU syncs).
-  for (int step = 0; step < take; ++step) {
-    if (use_q4_mkv) {
-      hrx_buffer_ref_t refs[6] = {
-          b_mtp_logits_.ref(),
-          ds.markov_embed.ref(),
-          b_mkv_q_u4_.ref(),
-          b_mkv_q_sc_.ref(),
-          b_mkv_hot_ids_.ref(),
-          b_mtp_toks_.ref(),
-      };
-      struct __attribute__((packed)) C {
-        int32_t step, init_tok, n_hot, V_eff, out_mode, num_wg;
-      } c{step, last_tok, n_hot_eff, V_eff, out_mode, 40};
-      ctx.dispatch(mod_fast_, kSymMarkovFrSpecQ4Add,
-                   40u, 1u, 1u, refs, 6, &c, sizeof(c), 256u, 1u, 1u);
-
-      hrx_buffer_ref_t prefs[9] = {
-          b_mtp_toks_.ref(),
-          b_mtp_margins_.ref(),
-          b_mtp_confs_.ref(),
-          b_mtp_logits_.ref(),
-          b_mkv_hot_ids_.ref(),
-          ds.conf_proj.ref(),
-          b_sub_.ref(),
-          ds.markov_embed.ref(),
-          b_draft_meta_[static_cast<size_t>(mslot)].ref(),
-      };
-      struct __attribute__((packed)) PC {
-        int32_t step, V_eff, D, R, use_hot_ids, inv_temp_bits;
-      } pc{step, V_eff, D, R, use_frspec ? 1 : 0, 0};
-      ctx.dispatch(mod_fast_, kSymMarkovFrSpecPickConf,
-                   1u, 1u, 1u, prefs, 9, &pc, sizeof(pc), 256u, 1u, 1u);
-    } else {
-      {
-        hrx_buffer_ref_t refs[4] = {
-            b_mtp_logits_.ref(),
-            ds.markov_embed.ref(),
-            ds.markov_head.ref(),
-            b_mtp_toks_.ref(),
-        };
-        struct __attribute__((packed)) C {
-          int32_t step, init_tok, V, R;
-        } c{step, last_tok, V, R};
-        ctx.dispatch(mod_ops_, kSymMarkovAddStep,
-                     cdiv(V, 8), 1, 1,
-                     refs, 4, &c, sizeof(c), 256, 1, 1);
-      }
-      {
-        hrx_buffer_ref_t refs[7] = {
-            b_mtp_toks_.ref(),
-            b_mtp_margins_.ref(),
-            b_mtp_confs_.ref(),
-            b_mtp_logits_.ref(),
-            ds.conf_proj.ref(),
-            b_sub_.ref(),
-            ds.markov_embed.ref(),
-        };
-        struct __attribute__((packed)) C {
-          int32_t step, init_tok, V, D, R;
-        } c{step, last_tok, V, D, R};
-        ctx.dispatch(mod_ops_, kSymPickConfStep,
-                     1, 1, 1,
-                     refs, 7, &c, sizeof(c), 256, 1, 1);
-      }
-    }
-  }
-
-  ctx.sync();
-
-  const auto* h_toks = static_cast<const int32_t*>(b_mtp_toks_.host_ptr());
-  const auto* h_conf = static_cast<const float*>(b_mtp_confs_.host_ptr());
-  for (int i = 0; i < take; ++i) {
-    if (draft_toks) draft_toks[i] = h_toks[i];
-    if (draft_conf) draft_conf[i] = use_q4_mkv ? h_conf[i] : sigmoid(h_conf[i]);
-  }
-  return take;
+  if (!can_draft(weights, slot, K)) return 0;
+  DSparkDraftJob job{slot, last_tok, main_pos, std::min(K, Config::DSPARK_BLOCK_SIZE)};
+  job.pos0 = static_cast<uint32_t>(main_pos + 1);
+  job.toks = draft_toks;
+  job.conf = draft_conf;
+  draft_group(ctx, ops, htr, weights, &job, 1, cos0, nullptr, nullptr);
+  return job.K;
 }
 
 int Dsv41DSpark::draft_slot_dice(const htr::HrxContext& ctx,
@@ -990,159 +1046,18 @@ int Dsv41DSpark::draft_slot_dice(const htr::HrxContext& ctx,
                                  htr::SparseProbs& probs, htr::SamplerScratch& scratch,
                                  int32_t* draft_toks, float* draft_conf,
                                  uint32_t branch_id) {
-  const auto& ds = weights.dspark();
-  if (!ready_ || !ds.loaded || K <= 0) return 0;
-  if (slot < 0 || slot >= max_seqs_) {
-    throw std::runtime_error("Dsv41DSpark::draft_slot_dice: slot out of range");
-  }
-  if (!weights.head().valid()) {
-    throw std::runtime_error("Dsv41DSpark::draft_slot_dice: LM head not loaded");
-  }
+  if (!can_draft(weights, slot, K)) return 0;
+  const DSparkDraftJob job{slot, last_tok, main_pos, std::min(K, Config::DSPARK_BLOCK_SIZE), &sp,
+                           seed_lo, seed_hi, draft_pos0, branch_id, draft_toks, draft_conf};
+  draft_group(ctx, ops, htr, weights, &job, 1, cos0, &probs, &scratch);
+  return job.K;
+}
 
-  constexpr int D = Config::HIDDEN_SIZE;
-  constexpr int B = Config::DSPARK_BLOCK_SIZE;
-  constexpr int V = Config::VOCAB_SIZE;
-  constexpr int R = Config::DSPARK_MARKOV_RANK;
-
-  const int take = std::min(K, B);
-  int mslot = 0;
-  const bool use_frspec = run_backbone_and_head(
-      ctx, ops, htr, weights, slot, last_tok, main_pos, take, cos0,
-      seed_lo, seed_hi, draft_pos0, branch_id, mslot);
-
-  const bool use_q4_mkv = !frspec_disabled_ && mod_fast_loaded_ && frspec_ready_ && !frspec_oov_fallback(slot);
-  const bool gpu_dice_ok = mod_fast_loaded_ && (sp.top_k == 0) && (sp.top_p >= 0.9999f) &&
-                           (sp.temperature > 1e-6f);
-
-  // Fast 100% GPU Philox-Gumbel DICE loop: ZERO ctx.sync() inside the 5-step loop
-  if (gpu_dice_ok && (use_q4_mkv || !use_frspec)) {
-    const int V_eff = use_frspec ? kFrSpecBase : V;
-    const int n_hot_eff = use_frspec ? kFrSpecBase : frspec_n_hot_;
-    const int out_mode = use_frspec ? 0 : 1;
-    const float inv_t = 1.0f / (sp.temperature * draft_tau_);
-    int32_t inv_t_bits = 0;
-    std::memcpy(&inv_t_bits, &inv_t, sizeof(inv_t_bits));
-
-    for (int step = 0; step < take; ++step) {
-      if (use_q4_mkv) {
-        hrx_buffer_ref_t refs[6] = {
-            b_mtp_logits_.ref(),
-            ds.markov_embed.ref(),
-            b_mkv_q_u4_.ref(),
-            b_mkv_q_sc_.ref(),
-            b_mkv_hot_ids_.ref(),
-            b_mtp_toks_.ref(),
-        };
-        struct __attribute__((packed)) C {
-          int32_t step, init_tok, n_hot, V_eff, out_mode, num_wg;
-        } c{step, last_tok, n_hot_eff, V_eff, out_mode, 40};
-        ctx.dispatch(mod_fast_, kSymMarkovFrSpecQ4Add,
-                     40u, 1u, 1u, refs, 6, &c, sizeof(c), 256u, 1u, 1u);
-      } else {
-        hrx_buffer_ref_t refs[4] = {
-            b_mtp_logits_.ref(),
-            ds.markov_embed.ref(),
-            ds.markov_head.ref(),
-            b_mtp_toks_.ref(),
-        };
-        struct __attribute__((packed)) C {
-          int32_t step, init_tok, V, R;
-        } c{step, last_tok, V, R};
-        ctx.dispatch(mod_ops_, kSymMarkovAddStep,
-                     cdiv(V, 8), 1, 1, refs, 4, &c, sizeof(c), 256, 1, 1);
-      }
-      hrx_buffer_ref_t prefs[9] = {
-          b_mtp_toks_.ref(),
-          b_mtp_margins_.ref(),
-          b_mtp_confs_.ref(),
-          b_mtp_logits_.ref(),
-          (use_frspec ? b_mkv_hot_ids_ : b_mtp_toks_).ref(),
-          ds.conf_proj.ref(),
-          b_sub_.ref(),
-          ds.markov_embed.ref(),
-          b_draft_meta_[static_cast<size_t>(mslot)].ref(),
-      };
-      struct __attribute__((packed)) PC {
-        int32_t step, V_eff, D, R, use_hot_ids, inv_temp_bits;
-      } pc{step, V_eff, D, R, use_frspec ? 1 : 0, inv_t_bits};
-      ctx.dispatch(mod_fast_, kSymMarkovFrSpecPickConf,
-                   1u, 1u, 1u, prefs, 9, &pc, sizeof(pc), 256u, 1u, 1u);
-    }
-
-    ctx.sync();
-    const auto* h_toks = static_cast<const int32_t*>(b_mtp_toks_.host_ptr());
-    const auto* h_conf = static_cast<const float*>(b_mtp_confs_.host_ptr());
-    for (int i = 0; i < take; ++i) {
-      if (draft_toks) draft_toks[i] = h_toks[i];
-      if (draft_conf) draft_conf[i] = h_conf[i];
-    }
-    return take;
-  }
-
-  // Fallback for top_k > 0 / top_p < 1.0 (filtered sparse probabilities on CPU, exact branch_id).
-  auto* h_logits = static_cast<const float*>(b_mtp_logits_.host_ptr());
-  auto* h_toks = static_cast<int32_t*>(b_mtp_toks_.host_ptr());
-  auto* h_conf = static_cast<const float*>(b_mtp_confs_.host_ptr());
-  const auto* h_hot = use_frspec ? static_cast<const int32_t*>(b_mkv_hot_ids_.host_ptr()) : nullptr;
-  const int V_eff = use_frspec ? kFrSpecBase : V;
-
-  for (int step = 0; step < take; ++step) {
-    if (use_q4_mkv) {
-      hrx_buffer_ref_t refs[6] = {
-          b_mtp_logits_.ref(),
-          ds.markov_embed.ref(),
-          b_mkv_q_u4_.ref(),
-          b_mkv_q_sc_.ref(),
-          b_mkv_hot_ids_.ref(),
-          b_mtp_toks_.ref(),
-      };
-      struct __attribute__((packed)) C {
-        int32_t step, init_tok, n_hot, V_eff, out_mode, num_wg;
-      } c{step, last_tok, use_frspec ? kFrSpecBase : frspec_n_hot_, V_eff, use_frspec ? 0 : 1, 40};
-      ctx.dispatch(mod_fast_, kSymMarkovFrSpecQ4Add,
-                   40u, 1u, 1u, refs, 6, &c, sizeof(c), 256u, 1u, 1u);
-    } else {
-      hrx_buffer_ref_t refs[4] = {
-          b_mtp_logits_.ref(),
-          ds.markov_embed.ref(),
-          ds.markov_head.ref(),
-          b_mtp_toks_.ref(),
-      };
-      struct __attribute__((packed)) C {
-        int32_t step, init_tok, V, R;
-      } c{step, last_tok, V, R};
-      ctx.dispatch(mod_ops_, kSymMarkovAddStep,
-                   cdiv(V, 8), 1, 1, refs, 4, &c, sizeof(c), 256, 1, 1);
-    }
-    {
-      hrx_buffer_ref_t refs[7] = {
-          b_mtp_toks_.ref(),
-          b_mtp_margins_.ref(),
-          b_mtp_confs_.ref(),
-          b_mtp_logits_.ref(),
-          ds.conf_proj.ref(),
-          b_sub_.ref(),
-          ds.markov_embed.ref(),
-      };
-      struct __attribute__((packed)) C {
-        int32_t step, init_tok, V, D, R;
-      } c{step, last_tok, V_eff, D, R};
-      ctx.dispatch(mod_ops_, kSymPickConfStep,
-                   1, 1, 1, refs, 7, &c, sizeof(c), 256, 1, 1);
-    }
-    ctx.sync();
-    const float* row = h_logits + static_cast<size_t>(step) * V_eff;
-    htr::SamplingParams sp_draft = sp;
-    if (sp_draft.temperature > 1e-6f) sp_draft.temperature *= draft_tau_;
-    (void)htr::compute_filtered_probs_sparse(row, V_eff, sp_draft, probs, scratch);
-    const int32_t local_tok = htr::sample_gumbel_max_sparse(
-        probs, seed_lo, seed_hi, draft_pos0 + static_cast<uint32_t>(step), branch_id);
-    const int32_t d_tok = h_hot ? h_hot[local_tok] : local_tok;
-    h_toks[step] = d_tok;
-    if (draft_toks) draft_toks[step] = d_tok;
-    if (draft_conf) draft_conf[step] = sigmoid(h_conf[step]);
-  }
-  return take;
+bool Dsv41DSpark::can_draft(const Dsv41Weights& weights, int slot, int K) const {
+  if (!ready_ || !weights.dspark().loaded || K <= 0) return false;
+  if (slot < 0 || slot >= max_seqs_) throw std::runtime_error("Dsv41DSpark: slot out of range");
+  if (!weights.head().valid()) throw std::runtime_error("Dsv41DSpark: LM head not loaded");
+  return true;
 }
 
 bool Dsv41DSpark::draft_backbone_only(const htr::HrxContext& ctx,
@@ -1155,9 +1070,9 @@ bool Dsv41DSpark::draft_backbone_only(const htr::HrxContext& ctx,
   if (!ready_ || !ds.loaded || K <= 0) return false;
   const int take = std::min(K, Config::DSPARK_BLOCK_SIZE);
   int mslot = 0;
-  const bool use_frspec = run_backbone_and_head(
-      ctx, ops, htr, weights, slot, last_tok, main_pos, take, cos0,
-      0u, 0u, static_cast<uint32_t>(main_pos + 1), 0u, mslot);
+  DSparkDraftJob job{slot, last_tok, main_pos, take};
+  job.pos0 = static_cast<uint32_t>(main_pos + 1);
+  const bool use_frspec = run_backbone_and_head(ctx, ops, htr, weights, &job, 1, take, cos0, mslot);
   ctx.sync();
   return use_frspec;
 }
@@ -1165,23 +1080,8 @@ bool Dsv41DSpark::draft_backbone_only(const htr::HrxContext& ctx,
 void Dsv41DSpark::dispatch_markov_add_gpu(const htr::HrxContext& ctx,
                                           const Dsv41Weights& weights,
                                           int step, int32_t prev_tok) {
-  const auto& ds = weights.dspark();
-  constexpr int V = Config::VOCAB_SIZE;
-  constexpr int R = Config::DSPARK_MARKOV_RANK;
-  auto* h_toks = static_cast<int32_t*>(b_mtp_toks_.host_ptr());
-  if (step > 0) h_toks[step - 1] = prev_tok;
-  hrx_buffer_ref_t refs[4] = {
-      b_mtp_logits_.ref(),
-      ds.markov_embed.ref(),
-      ds.markov_head.ref(),
-      b_mtp_toks_.ref(),
-  };
-  struct __attribute__((packed)) C {
-    int32_t step, init_tok, V, R;
-  } c{step, prev_tok, V, R};
-  ctx.dispatch(mod_ops_, kSymMarkovAddStep,
-               cdiv(V, 8), 1, 1,
-               refs, 4, &c, sizeof(c), 256, 1, 1);
+  static_cast<int32_t*>(b_mtp_toks_.host_ptr())[step > 0 ? step - 1 : Config::DSPARK_BLOCK_SIZE] = prev_tok;
+  dispatch_markov_add(ctx, weights.dspark(), step, /*mask=*/1, /*rows=*/0);
   ctx.sync();
 }
 

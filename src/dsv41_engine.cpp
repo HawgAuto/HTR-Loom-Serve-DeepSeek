@@ -4565,6 +4565,18 @@ int Dsv41Engine::dspark_draft_slot_dice(int slot, int32_t last_tok, int K,
                                   draft_toks, draft_conf, branch_id);
 }
 
+void Dsv41Engine::dspark_draft_batch(DSparkDraftJob* jobs, int n, htr::SparseProbs& probs,
+                                     htr::SamplerScratch& scratch) {
+  if (!dspark_ready() || n <= 0) return;
+  for (int b = 0; b < n; ++b) {
+    if (jobs[b].slot < 0 || jobs[b].slot >= max_seqs_ || jobs[b].K < 1 || jobs[b].K > Config::DSPARK_BLOCK_SIZE) {
+      throw std::runtime_error("Dsv41Engine::dspark_draft_batch: bad slot or draft count");
+    }
+    jobs[b].main_pos = slot_pos(jobs[b].slot) - 1;
+  }
+  dspark_->draft_batch(*ctx_, ops_, htr_, weights_, jobs, n, b_cos_[0], &probs, &scratch);
+}
+
 void Dsv41Engine::dspark_seed_after_verify(int slot, int accepted_plus_1) {
   if (!dspark_ready() || accepted_plus_1 <= 0) return;
   if (slot < 0 || slot >= max_seqs_) return;

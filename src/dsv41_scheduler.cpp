@@ -433,7 +433,7 @@ int Dsv41Scheduler::effective_k_for_batch(int B) const {
   const int cfg_k = (ov >= 0) ? ov : eng_.options().dspark_k;
   const int max_batch = g_dspark_max_batch.load(std::memory_order_relaxed);
   if (cfg_k <= 0 || !eng_.dspark_ready() || B > max_batch) return 0;
-  if (B <= 1) return std::min(cfg_k, 5);
+  if (B <= 2) return std::min(cfg_k, 5);
   if (B <= 4) return std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary
   if (B <= 8) return std::min(cfg_k, 2);
   return std::min(cfg_k, 1);
@@ -2500,10 +2500,10 @@ void Dsv41Scheduler::worker_loop() {
 
     // 3) Multi-slot continuous batching (B >= 2):
     //    When verify_batch is available and B <= max_batch (e.g. B=4, K=3 -> T=16 sweet spot),
-    //    draft per slot then verify ALL B*(1+K) tokens in ONE batched forward pass
+    //    draft for all slots together, then verify ALL B*(1+K) tokens in ONE batched forward pass
     if constexpr (HasVerifyBatch<Dsv41Engine>) {
       if (k_tier > 0 && eng_.dspark_ready()) {
-        std::vector<std::vector<int32_t>> b_drafts(static_cast<size_t>(B));
+        std::vector<DSparkDraftJob> d_jobs;
         std::vector<std::vector<float>> b_dconf(static_cast<size_t>(B));
         std::vector<std::vector<int32_t>> b_vin(static_cast<size_t>(B));
         std::vector<int> v_slots;
@@ -2543,30 +2543,37 @@ void Dsv41Scheduler::worker_loop() {
           const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
           const int rem_ctx = max_seq - job->cur_pos - 1;
           const int k_req = std::min({k_tier, rem_tok - 1, rem_ctx});
-          int got = 0;
-          if (k_req >= 1) {
-            auto& d = b_drafts[static_cast<size_t>(bi)];
-            auto& c = b_dconf[static_cast<size_t>(bi)];
-            d.resize(static_cast<size_t>(k_req));
-            c.resize(static_cast<size_t>(k_req));
-            got = (job->is_prob() && dice_enabled())
-                ? call_dspark_dice(eng_, job->slot, job->next_tok, k_req, job->sp,
-                                   job->dice_lo, job->dice_hi,
-                                   static_cast<uint32_t>(job->cur_pos + 1),
-                                   w_probs, w_scratch, d.data(), c.data(), job->branch_id)
-                : eng_.dspark_draft_slot(job->slot, job->next_tok, k_req, d.data(), c.data());
-            if (conf_thresh > -1e8f) got = spec_ctrl.prune(got, c.data(), conf_thresh, false, 0.0f);
+          auto& vin = b_vin[static_cast<size_t>(bi)];  // the chat's next token, then its drafts
+          auto& conf = b_dconf[static_cast<size_t>(bi)];
+          const int k = std::max(k_req, 0);
+          vin.assign(static_cast<size_t>(k + 1), job->next_tok);
+          conf.assign(static_cast<size_t>(k), 0.0f);
+          if (k > 0) {
+            DSparkDraftJob dj;
+            dj.slot = job->slot;
+            dj.last_tok = job->next_tok;
+            dj.K = k;
+            dj.pos0 = static_cast<uint32_t>(job->cur_pos + 1);
+            if (job->is_prob() && dice_enabled()) {
+              dj.sp = &job->sp;
+              dj.seed_lo = job->dice_lo;
+              dj.seed_hi = job->dice_hi;
+              dj.branch_id = job->branch_id;
+            }
+            dj.toks = vin.data() + 1;
+            dj.conf = conf.data();
+            d_jobs.push_back(dj);
           }
-          auto& vin = b_vin[static_cast<size_t>(bi)];
-          vin.assign(1, job->next_tok);
-          vin.insert(vin.end(), b_drafts[static_cast<size_t>(bi)].begin(), b_drafts[static_cast<size_t>(bi)].begin() + got);
-
           v_slots.push_back(job->slot);
           v_ptrs.push_back(vin.data());
-          v_lens.push_back(got + 1);
-          v_conf.push_back(b_dconf[static_cast<size_t>(bi)].data());
+          v_lens.push_back(k + 1);
+          v_conf.push_back(conf.data());
           v_jobs.push_back(std::move(job));
-          total_v += (got + 1);
+        }
+        eng_.dspark_draft_batch(d_jobs.data(), static_cast<int>(d_jobs.size()), w_probs, w_scratch);
+        for (size_t vi = 0; vi < v_jobs.size(); ++vi) {
+          if (conf_thresh > -1e8f) v_lens[vi] = 1 + spec_ctrl.prune(v_lens[vi] - 1, v_conf[vi], conf_thresh, false, 0.0f);
+          total_v += v_lens[vi];
         }
         if (tree_shrink_enabled() && conf_thresh <= -1e8f) {
           total_v = keep_worthwhile_drafts(v_conf.data(), v_lens.data(), static_cast<int>(v_jobs.size()));

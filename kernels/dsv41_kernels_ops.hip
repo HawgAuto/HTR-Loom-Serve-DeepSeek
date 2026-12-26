@@ -6029,24 +6029,29 @@ void k_npu_pack_x_dec8(
 // ---------------------------------------------------------------------------
 // 16. Zero-Sync GPU DSpark-5 Markov + Top2 + Confidence Chain & Prefill Split
 // ---------------------------------------------------------------------------
-// Fuses markov_embed[prev_tok] @ markov_head.T + in-place add into mtp_logits[step],
-// reading prev_tok = (step == 0) ? init_tok : out_toks[step - 1] directly on GPU
-// Grid: ((V + 7) / 8, 1, 1), Block: (256, 1, 1) -> 8 waves/WG, 512 B LDS for R=256
+// Adds markov_embed[prev_tok] @ markov_head.T to row `step` of each chat's logits. All chats share one read of
+// markov_head. Bit c of `mask` says whether chat c drafts at this step (up to 4 chats).
+// Chat c's logits start at row c * rows; its tokens start at out_toks[c * 16], with the token before its first
+// draft in slot 5.
+// Grid: ((V + 7) / 8, 1, 1), Block: (256, 1, 1) -> one row per wave
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_markov_add_step(
     float* __restrict__ mtp_logits,
     const uint16_t* __restrict__ markov_embed,
     const uint16_t* __restrict__ markov_head,
     const int32_t* __restrict__ out_toks,
-    int step, int init_tok, int V, int R) {
-  __shared__ uint32_t s_emb[256]; // up to R=512 BF16 (1 KiB LDS)
+    int step, int mask, int rows, int V, int R) {
+  __shared__ uint32_t s_emb[4 * 128]; // R = 256 BF16 per chat
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int wave = tid >> 5;
-  const int prev_tok = (step == 0) ? init_tok : out_toks[step - 1];
-  const uint32_t* ep = reinterpret_cast<const uint32_t*>(markov_embed + (size_t)prev_tok * R);
   const int r_u32 = R >> 1;
-  for (int j = tid; j < r_u32; j += 256) s_emb[j] = ep[j];
+  for (int j = tid; j < 4 * r_u32; j += 256) {
+    const int c = j / r_u32;
+    if (!((mask >> c) & 1)) continue;
+    const int prev_tok = out_toks[c * 16 + (step == 0 ? 5 : step - 1)];
+    s_emb[j] = reinterpret_cast<const uint32_t*>(markov_embed + (size_t)prev_tok * R)[j - c * r_u32];
+  }
   __syncthreads();
 
   const int row = blockIdx.x * 8 + wave;
@@ -6054,24 +6059,32 @@ void k_dspark_markov_add_step(
 
   const u32x4* wp = reinterpret_cast<const u32x4*>(markov_head + (size_t)row * R);
   const int nvec = R >> 3; // 32 for R=256 -> exactly 1 u32x4 per lane
-  float a0 = 0.0f, a1 = 0.0f;
+  float a0[4] = {}, a1[4] = {};
 #pragma unroll 1
   for (int j = lane; j < nvec; j += 32) {
     u32x4 wv = wp[j];
-    a0 = dot2_bf16(wv[0], s_emb[j * 4 + 0], a0);
-    a1 = dot2_bf16(wv[1], s_emb[j * 4 + 1], a1);
-    a0 = dot2_bf16(wv[2], s_emb[j * 4 + 2], a0);
-    a1 = dot2_bf16(wv[3], s_emb[j * 4 + 3], a1);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (!((mask >> c) & 1)) continue;
+      const uint32_t* ep = s_emb + c * r_u32 + j * 4;
+      a0[c] = dot2_bf16(wv[0], ep[0], a0[c]);
+      a1[c] = dot2_bf16(wv[1], ep[1], a1[c]);
+      a0[c] = dot2_bf16(wv[2], ep[2], a0[c]);
+      a1[c] = dot2_bf16(wv[3], ep[3], a1[c]);
+    }
   }
-  float sum = wave32_sum_dpp(a0 + a1);
-  if (lane == 0) {
-    mtp_logits[(size_t)step * V + row] += sum;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    if (!((mask >> c) & 1)) continue;
+    const float sum = wave32_sum_dpp(a0[c] + a1[c]);
+    if (lane == 0) mtp_logits[((size_t)c * rows + step) * V + row] += sum;
   }
 }
 
-// Computes top-2 (token, margin) over mtp_logits[step] AND confidence score in ONE launch,
-// writing directly to out_toks[step], out_margins[step], out_confs[step] (0 CPU syncs).
-// Grid: (1, 1, 1), Block: (256, 1, 1)
+// Picks each chat's token from row `step` of its logits and scores it: the best logit, or the best logit / temperature
+// + Gumbel noise when the chat samples (inv_t != 0). The noise is the verifier's, so both pick the same token when they
+// agree on the odds. Chats are laid out as above, with 64 bytes of DSparkDraftMeta each. out_confs is the raw score.
+// Grid: (chats, 1, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_pick_conf_step(
     int32_t* __restrict__ out_toks,
@@ -6081,22 +6094,43 @@ void k_dspark_pick_conf_step(
     const uint16_t* __restrict__ conf_proj,
     const uint16_t* __restrict__ x_bf16,
     const uint16_t* __restrict__ markov_embed,
-    int step, int init_tok, int V, int D, int R) {
+    const uint32_t* __restrict__ draft_meta,
+    int step, int mask, int rows, int V, int D, int R) {
   __shared__ float s_v1[8], s_v2[8], s_conf[8];
   __shared__ int32_t s_i1[8];
+  const int c = blockIdx.x;
+  if (!((mask >> c) & 1)) return;
+  out_toks += c * 16;
+  out_margins += c * 16;
+  out_confs += c * 16;
+  mtp_logits += (size_t)c * rows * V;
+  x_bf16 += (size_t)c * rows * D;
+  const uint32_t* meta = draft_meta + c * 16;
+  const uint32_t pos = meta[1] + (uint32_t)step, seed_lo = meta[3], seed_hi = meta[4], branch = meta[5];
+  const float inv_t = __uint_as_float(meta[6]);
   const int tid = threadIdx.x;
   const int wave = tid >> 5;
   const int lane = tid & 31;
-  const int prev_tok = (step == 0) ? ((init_tok < 0) ? out_toks[5] : init_tok) : out_toks[step - 1];
+  const int prev_tok = out_toks[step == 0 ? 5 : step - 1];
 
-  // 1. Top-2 over mtp_logits[step * V .. (step + 1) * V - 1]
+  // 1. Top-2 over the row
   const float* lg = mtp_logits + (size_t)step * V;
   float v1 = -1e30f, v2 = -1e30f;
   int32_t i1 = 0;
-  for (int i = tid; i < V; i += 256) {
-    float v = lg[i];
-    if (v > v1) { v2 = v1; v1 = v; i1 = i; }
-    else if (v > v2) { v2 = v; }
+  if (inv_t == 0.0f) {
+    for (int i = tid; i < V; i += 256) {
+      float v = lg[i];
+      if (v > v1) { v2 = v1; v1 = v; i1 = i; }
+      else if (v > v2) { v2 = v; }
+    }
+  } else {
+    for (int i = tid; i < V; i += 256) {
+      float v = lg[i] * inv_t;
+      if (v + dsv41::kMaxPhiloxGumbel <= v2) continue;  // cannot win even with the largest noise
+      v += dsv41::philox_gumbel_f32(seed_lo, seed_hi, pos, branch, (uint32_t)i);
+      if (v > v1) { v2 = v1; v1 = v; i1 = i; }
+      else if (v > v2) { v2 = v; }
+    }
   }
   for (int o = 16; o > 0; o >>= 1) {
     float ov1 = __shfl_xor(v1, o, 32);

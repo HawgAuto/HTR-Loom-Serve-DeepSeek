@@ -9,12 +9,15 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <thread>
 #include <stdexcept>
@@ -525,6 +528,41 @@ int main(int argc, char** argv) {
     // Low-confidence branches stop early
     check(dsv41::tree_shrink_dp_should_stop(3, 2, 2.30f, 0.10f), "tree_shrink_prunes_low_conf_t3");
     check(dsv41::tree_shrink_dp_should_stop(2, 2, 1.30f, 0.05f), "tree_shrink_prunes_low_conf_t2");
+  }
+  // The top_p filter sorts only as far as it needs to. A full sort must give the same answer.
+  {
+    std::mt19937 rng(11);
+    std::normal_distribution<float> noise(0.0f, 1.0f);
+    htr::SparseProbs got;
+    htr::SamplerScratch scratch;
+    bool same = true;
+    for (int t = 0; t < 60; ++t) {
+      std::vector<float> x(20000);
+      const float spread = 0.5f + 0.15f * static_cast<float>(t);  // from nearly flat to one clear winner
+      for (float& v : x) v = spread * noise(rng);
+      htr::SamplingParams sp;
+      sp.temperature = 0.7f;
+      sp.top_p = (t % 3 == 0) ? 0.5f : (t % 3 == 1 ? 0.95f : 0.999f);
+      if (t % 4 == 3) sp.top_k = 50;
+      const float inv_t = 1.0f / sp.temperature, top = *std::max_element(x.begin(), x.end()) * inv_t;
+      std::vector<std::pair<float, int>> all;  // -z, id: likeliest first, then lowest id
+      for (int i = 0; i < 20000; ++i) if (x[static_cast<size_t>(i)] * inv_t >= top - 18.0f) all.push_back({-x[static_cast<size_t>(i)] * inv_t, i});
+      std::sort(all.begin(), all.end());
+      if (sp.top_k > 0) all.resize(std::min<size_t>(all.size(), 50));
+      double sum = 0.0, cum = 0.0;
+      for (const auto& c : all) sum += static_cast<double>(std::exp(-c.first - top));
+      std::vector<int> ids;
+      for (const auto& c : all) {
+        cum += static_cast<double>(std::exp(-c.first - top));
+        ids.push_back(c.second);
+        if (cum >= static_cast<double>(sp.top_p) * sum) break;
+      }
+      std::sort(ids.begin(), ids.end());
+      (void)htr::compute_filtered_probs_sparse(x.data(), 20000, sp, got, scratch);
+      same = same && got.entries.size() == ids.size();
+      for (size_t i = 0; same && i < ids.size(); ++i) same = got.entries[i].id == ids[i];
+    }
+    check(same, "top_p_filter_matches_full_sort");
   }
   // Drafts checked for several chats at once
   {

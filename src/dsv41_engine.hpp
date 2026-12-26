@@ -44,6 +44,7 @@ using StageDumpHook = std::function<void(
     int layer, const char* stage, const void* host_ptr, int T, int dim, bool is_f32)>;
 
 class Dsv41DSpark;
+struct DSparkDraftJob;
 class Dsv41NpuSharedExpert;
 struct KvPage128;
 
@@ -170,6 +171,9 @@ class Dsv41Engine {
                              htr::SparseProbs& probs, htr::SamplerScratch& scratch,
                              int32_t* draft_toks, float* draft_conf,
                              uint32_t branch_id = 0u);
+
+  // Draft for several chats at once. Fills each job's toks and conf; main_pos is set here.
+  void dspark_draft_batch(DSparkDraftJob* jobs, int n, htr::SparseProbs& probs, htr::SamplerScratch& scratch);
 
   // post-verify DSpark KV seed (accepted+1 only) + FrSpec OOV tracker.
   void dspark_seed_after_verify(int slot, int accepted_plus_1);

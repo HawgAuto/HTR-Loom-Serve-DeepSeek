@@ -428,8 +428,8 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dspark_markov_frspec_p
 ^vid_ok(%vid_v: reg<amdgpu.vgpr>):
   %zt = v_mul_f32 %lv, %inv_t_v
   %pc0_0 = v_mov_b32_copy %vid_v
-  %pc1_0 = v_mov_b32_copy %dice_pos_v
-  %pc2_0 = v_mov_b32_copy %br_v_c
+  %pc1_0 = v_mov_b32_copy %br_v_c
+  %pc2_0 = v_mov_b32_copy %dice_pos_v
   %pc3_0 = v_mov_b32_copy %c_c3
   %sk0_0 = s_add_u32 %slo_s, %s_0
   %sk1_0 = s_add_u32 %shi_s, %s_0

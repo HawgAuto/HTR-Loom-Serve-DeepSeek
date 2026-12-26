@@ -298,15 +298,15 @@ inline float tree_verify_latency_ms(int rows, int chats = 1) {
   return ms + 4.5f * static_cast<float>(chats - 1);
 }
 
-// Measured time (ms) to draft for one chat. Chats are drafted one after another.
-inline constexpr float kDraftLatencyMs = 7.2f;
+// Measured time (ms) to draft three tokens for each chat, all chats together.
+inline float draft_latency_ms(int chats = 1) { return 6.8f + 2.0f * static_cast<float>(chats - 1); }
 
 // True when checking one more drafted token would lower the expected tokens per second.
 // rows: tokens in the step so far; expected_tokens: how many of them should be kept; cand_p_hat: chance the next one is.
 inline bool tree_shrink_dp_should_stop(int rows, int min_t, float expected_tokens, float cand_p_hat) {
   if (rows < min_t) return false;
-  const float cur_rate = expected_tokens / (kDraftLatencyMs + tree_verify_latency_ms(rows));
-  const float next_rate = (expected_tokens + cand_p_hat) / (kDraftLatencyMs + tree_verify_latency_ms(rows + 1));
+  const float cur_rate = expected_tokens / (draft_latency_ms() + tree_verify_latency_ms(rows));
+  const float next_rate = (expected_tokens + cand_p_hat) / (draft_latency_ms() + tree_verify_latency_ms(rows + 1));
   return next_rate <= cur_rate;
 }
 
@@ -321,7 +321,7 @@ inline int keep_worthwhile_drafts(const float* const* conf, int* lens, int chats
   int rows = chats, best_rows = chats;
   float expected = static_cast<float>(chats), best_rate = 0.0f;
   while (true) {
-    const float rate = expected / (kDraftLatencyMs * static_cast<float>(chats) + tree_verify_latency_ms(rows, chats));
+    const float rate = expected / (draft_latency_ms(chats) + tree_verify_latency_ms(rows, chats));
     if (rate > best_rate) { best_rate = rate; best_rows = rows; best = cur; }
     const size_t b = static_cast<size_t>(std::max_element(p.begin(), p.end()) - p.begin());
     if (!(p[b] > 0.0f)) break;

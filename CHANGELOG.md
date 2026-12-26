@@ -16,8 +16,12 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
 - **Fewer wasted draft checks with 2-4 chats:** the server used to check three drafted tokens for every chat, even when the draft model expected them to be wrong. It now checks only the ones worth their time. Decode is 6-9% faster with two chats. With four it is 6% faster at temperature 0 and unchanged at 0.7.
   - The draft model's confidence was a raw score for some requests and a probability for others. It is now always a probability, so `--dspark-conf-thresh` takes a value from 0 to 1.
   - The step times behind the decision, also used for a single chat, were out of date and have been measured again.
+- **Drafting for all chats at once:** with 2-4 chats, the draft model used to run once per chat. Now one pass covers them all, which takes about 12 ms instead of 27 for four chats. With the fix below, decode is 10-16% faster with two chats and 10-19% with four, on top of the gain above.
+  - Two chats now get up to five drafts each instead of three.
+- **Fixed drafts that were rejected for no reason:** at a temperature above 0 with no `top_p` or `top_k`, which is the default, drafts for 2-4 chats were picked with different random numbers than the final check uses. Answers were still correct, only slower. The same bug affected single chats when `DSV41_TREE_BUDGET=0`.
+- **Faster `top_p`:** filtering one token's candidates takes 0.12 ms instead of 0.72, with the same result.
 - **Faster steps of 9 to 15 tokens:** 2-4% faster. Router scores and four dense layers fell back to slower kernels at these sizes.
-- **Tests:** `TEST 3A` now uses eight real-text passages and also limits the mean KL. Its old six-token prompt had two experts tied almost exactly, so rounding alone could fail it. `test_dsv41_verify_batch` now covers sequences with different numbers of drafts.
+- **Tests:** `TEST 3A` now uses eight real-text passages and also limits the mean KL. Its old six-token prompt had two experts tied almost exactly, so rounding alone could fail it. `test_dsv41_verify_batch` now covers sequences with different numbers of drafts, drafting together, and whether the GPU picks the same token as the sampler.
 - **Faster long-prompt attention, on by default:** same output, bit for bit. It also no longer risks reading an earlier prompt's history when two prompts have the same length (only possible before with `DSV41_USE_COMP_BF16=1`, which is gone).
 - **Prefill work reaches the GPU sooner:** submitting it in small groups makes prefill 4-10% faster in both formats, with identical output.
 
