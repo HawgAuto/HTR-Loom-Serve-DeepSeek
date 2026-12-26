@@ -250,6 +250,7 @@ int main(int argc, char** argv) {
       },
       [&]() { return scheduler.health(); });
   server.set_context_limit(opts.max_seq_len);
+  server.set_on_request([&]() { scheduler.note_request(); });
   server.set_think_budget(think_budget);
   server.set_keepalive_ms(static_cast<int>(keep_alive_sec * 1000.0));
 

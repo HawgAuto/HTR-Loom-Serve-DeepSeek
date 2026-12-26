@@ -156,6 +156,8 @@ class Dsv41HttpServer {
                   std::string model_id,
                   GenerateFn gen_fn,
                   HealthFn health_fn = {});
+  // Called as soon as a POST has been read, before parsing. Set before start().
+  void set_on_request(std::function<void()> fn) { on_request_ = std::move(fn); }
   ~Dsv41HttpServer();
 
   Dsv41HttpServer(const Dsv41HttpServer&) = delete;
@@ -228,6 +230,7 @@ class Dsv41HttpServer {
   std::string model_id_;
   GenerateFn gen_fn_;
   HealthFn health_fn_;
+  std::function<void()> on_request_;
   int64_t context_limit_ = 0;
   int default_think_budget_ = 0;
   size_t max_conns_ = kMaxActiveConns;

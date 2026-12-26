@@ -926,6 +926,7 @@ GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const Tok
     std::atomic<bool> aborted{false};
   };
 
+  note_request();
   auto job = std::make_shared<Job>();
   auto emit_state = std::make_shared<AsyncEmitState>();
   emit_state->pending.reserve(64);
@@ -1041,6 +1042,7 @@ GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const Tok
     }
     if (done_now) break;
   }
+  note_request();  // the next message of this chat usually follows soon
   return job->stats;
 }
 

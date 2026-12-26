@@ -1759,6 +1759,7 @@ void Dsv41HttpServer::handle_client(int fd) {
       return;
     }
     if (rs != ReadReqStatus::Ok) return;
+    if (method == "POST" && on_request_) on_request_();
 
     const bool anthropic_path = (path.rfind("/v1/messages", 0) == 0 || path.rfind("/messages", 0) == 0);
     const bool is_head = (method == "HEAD");

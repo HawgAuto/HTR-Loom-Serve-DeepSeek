@@ -125,6 +125,7 @@ class Dsv41Scheduler {
   Dsv41Scheduler& operator=(const Dsv41Scheduler&) = delete;
 
   void start();
+  void note_request() { eng_.npu_touch(); }  // a request is coming in: start waking the NPU
   void stop();
 
   void set_deep_sam_enabled(bool enabled) { deep_sam_enabled_.store(enabled, std::memory_order_relaxed); }

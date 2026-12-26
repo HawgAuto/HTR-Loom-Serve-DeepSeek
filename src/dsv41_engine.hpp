@@ -207,6 +207,7 @@ class Dsv41Engine {
   int dspark_active_layers() const;
   Dsv41DSpark* dspark_raw() { return dspark_.get(); }
   bool npu_shared_ready() const;
+  void npu_touch() const;  // a request arrived: start waking the NPU (any thread)
   bool graph_enabled() const { return opts_.use_graph; }
 
   // Image input. Patches come from Dsv41Vision::preprocess_source().

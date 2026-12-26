@@ -1,11 +1,18 @@
 #include "dsv41_npu_shared.hpp"
 
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -135,6 +142,80 @@ inline void unrepack_wave32_soa_to_aos(const uint32_t* src_soa, uint32_t* dst_ao
 }
 
 }  // namespace
+
+int64_t NpuKeepAwake::now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool NpuKeepAwake::query() {
+  // DRM_IOCTL_AMDXDNA_GET_INFO / DRM_AMDXDNA_QUERY_AIE_VERSION from the kernel's amdxdna_accel.h
+  struct { uint32_t major, minor; } ver{};
+  struct { uint32_t param, buffer_size; uint64_t buffer; } info{2u, sizeof(ver), reinterpret_cast<uintptr_t>(&ver)};
+  static_assert(sizeof(info) == 16);
+  int rc;
+  do { rc = ::ioctl(fd_, _IOWR('d', 0x40 + 7, info), &info); } while (rc != 0 && errno == EINTR);
+  return rc == 0;
+}
+
+void NpuKeepAwake::start() {
+  if (const char* e = std::getenv("DSV41_NPU_KEEP_AWAKE_S"); e && *e) keep_ms_ = std::atoll(e) * 1000;
+  if (keep_ms_ <= 0 || th_.joinable()) return;
+  std::error_code ec;
+  for (const auto& d : std::filesystem::directory_iterator("/sys/class/accel", ec)) {
+    const auto dev = d.path() / "device";
+    if (std::filesystem::read_symlink(dev / "driver", ec).filename() != "amdxdna") continue;
+    std::string control;
+    long long delay = -1;
+    std::ifstream(dev / "power/control") >> control;
+    std::ifstream(dev / "power/autosuspend_delay_ms") >> delay;
+    if (control != "auto" || delay < 0) return;  // never sleeps
+    delay_ms_ = std::max<int64_t>(delay, 500);
+    fd_ = ::open(("/dev/accel/" + d.path().filename().string()).c_str(), O_RDWR | O_CLOEXEC);
+    break;
+  }
+  if (fd_ < 0 || !query()) {
+    if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+    std::printf("[NPU ShExp] Cannot keep the NPU awake; the first prompt after an idle spell may be slower\n");
+    return;
+  }
+  used();
+  awake_until_ms_ = now_ms() + delay_ms_ * 3 / 4;
+  managed_ = true;
+  th_ = std::thread(&NpuKeepAwake::loop, this);
+}
+
+void NpuKeepAwake::stop() {
+  if (th_.joinable()) {
+    { std::lock_guard<std::mutex> lk(mu_); quit_ = true; }
+    cv_.notify_all();
+    th_.join();
+  }
+  if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+}
+
+void NpuKeepAwake::touch() {
+  if (!managed_) return;
+  used();
+  { std::lock_guard<std::mutex> lk(mu_); poke_ = true; }
+  cv_.notify_one();
+}
+
+void NpuKeepAwake::loop() {
+  std::unique_lock<std::mutex> lk(mu_);
+  while (!quit_) {
+    const auto woken = [&] { return quit_ || poke_; };
+    if (now_ms() - last_ms_.load(std::memory_order_relaxed) > keep_ms_) cv_.wait(lk, woken);
+    else cv_.wait_for(lk, std::chrono::milliseconds(std::min<int64_t>(delay_ms_ / 3, 2000)), woken);
+    if (quit_) break;
+    poke_ = false;
+    lk.unlock();
+    const int64_t t = now_ms();  // the driver restarts its idle timer after this, so counting from here is safe
+    if (query()) awake_until_ms_.store(t + delay_ms_ * 3 / 4, std::memory_order_release);
+    else managed_ = false;
+    lk.lock();
+  }
+}
 
 bool Dsv41NpuSharedExpert::init(const htr::HrxContext& ctx, const std::string& kernel_dir,
                                 const Dsv41Weights& weights, const HtrW11Kernels& htr,
@@ -301,6 +382,7 @@ bool Dsv41NpuSharedExpert::init(const htr::HrxContext& ctx, const std::string& k
     ctx.sync_npu();
     ctx.sync();
   }
+  keep_.start();
   const double act_mib = static_cast<double>(
       static_cast<size_t>(max_mblks) * (kLhs13BlkBytes + kLhs2BlkBytes + 2ULL * kOutBlkBytes) +
       2ULL * static_cast<size_t>(max_T_pad_) * sizeof(float)) / (1024.0 * 1024.0);
@@ -314,6 +396,8 @@ bool Dsv41NpuSharedExpert::init(const htr::HrxContext& ctx, const std::string& k
 
 void Dsv41NpuSharedExpert::launch_async(int layer_idx, const htr::HrxBuffer& x_bf16, int T) {
   if (!can_run(layer_idx, T)) return;
+  keep_.used();
+  ++launches_;
   const int m_blks = (T + 511) / 512;
   const auto& lm = layers_[static_cast<size_t>(layer_idx)];
   const uint32_t T_u32 = static_cast<uint32_t>(T);

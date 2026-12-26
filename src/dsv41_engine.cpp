@@ -528,6 +528,10 @@ bool Dsv41Engine::npu_shared_ready() const {
   return npu_sh_ != nullptr && npu_sh_->ready();
 }
 
+void Dsv41Engine::npu_touch() const {
+  if (npu_sh_) npu_sh_->touch();
+}
+
 void Dsv41Engine::set_ced_tail(int n) {
   if (n <= 0) ced_tail_ = 0;
   else if (n > kMaxCedTail) ced_tail_ = kMaxCedTail;
@@ -1955,7 +1959,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     }();
     const bool use_npu_sh = !hook && npu_sh_ && npu_sh_->can_run(l, T) &&
                             T >= npu_sh_min_t && htr_.moe_one_pass(lw.moe) &&
-                            lw.moe.w13.shared_layer_su;
+                            lw.moe.w13.shared_layer_su && npu_sh_->awake();
     if (use_npu_sh) {
       npu_sh_->launch_async(l, b_x_, T);
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
@@ -3271,7 +3275,7 @@ void Dsv41Engine::forward_shared(const std::vector<SharedSeq>& seqs, int total_T
     }();
     const bool use_npu_sh_b = npu_sh_ && npu_sh_->can_run(l, total_T) &&
                               total_T >= npu_sh_min_t_b && htr_.moe_one_pass(lw.moe) &&
-                              lw.moe.w13.shared_layer_su;
+                              lw.moe.w13.shared_layer_su && npu_sh_->awake();
     bool moe_skipped_comb_b = false;
     bool sh_w2_bf16_b = false;
     if (use_npu_sh_b) {
