@@ -2,7 +2,7 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
-## Unreleased
+## 0.0.6 — 2026-12-26
 
 - **Prefill runs in FP16 by default:** new FP16 kernels for the MoE and dense layers replace INT8. Against an FP64 reference, each layer's error drops from 1.1-2.0% to about 0.17%. Speed is within 3% of INT8 on long prompts, and about 10% faster at 100 tokens. `DSV41_IU8_WMMA=1` brings INT8 back.
 - **Faster short prompts:** about 33% faster at 64-100 tokens, 25% at 128-256, 12% at 512-600, 8% at 1,024 and 5% at 2,048. Output is bit-identical from 128 tokens up; shorter prompts round slightly differently, with the same accuracy.
