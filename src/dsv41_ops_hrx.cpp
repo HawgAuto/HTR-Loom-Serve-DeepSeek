@@ -1633,19 +1633,21 @@ void Dsv41OpsHrx::woa8_inv_rope_ragged(const htr::HrxContext& ctx,
   ctx.dispatch(mod_attn_b2_, "dsv41_woa_8group_packed_inv_rope_ragged_loom", 1u, static_cast<uint32_t>(total_T), 8u, refs, 7, &c, sizeof(c), 256u, 1u, 1u);
 }
 
-void Dsv41OpsHrx::sparse_attn_mqa_wmma_v2_ragged(const htr::HrxContext& ctx,
-                                                 const htr::HrxBuffer& out_bf16, const htr::HrxBuffer& q_bf16,
-                                                 const htr::HrxBuffer& win_kv, const htr::HrxBuffer& comp_kv,
-                                                 const htr::HrxBuffer& comp_idxs, const htr::HrxBuffer& attn_sink,
-                                                 const htr::HrxBuffer& inv_freq_div2pi_f64, const htr::HrxBuffer& meta_buf,
-                                                 int total_T, int G, int win_size, bool win_is_ring,
-                                                 int H, int D, int rope_dim, float scale,
-                                                 int out_stride, int q_stride, bool use_tail) const {
-  if (total_T <= 0 || G <= 0 || H <= 0) return;
-  uint32_t sb = 0; std::memcpy(&sb, &scale, 4);
-  hrx_buffer_ref_t refs[8] = {out_bf16.ref(), q_bf16.ref(), win_kv.ref(), comp_kv.ref(), comp_idxs.ref(), attn_sink.ref(), inv_freq_div2pi_f64.ref(), meta_buf.ref()};
-  struct __attribute__((packed)) C { int32_t G, ws, wir, H, D, rd; uint32_t sb; int32_t os, qs, ut; } c{G, win_size, win_is_ring ? 1 : 0, H, D, rope_dim, sb, out_stride, q_stride, use_tail ? 1 : 0};
-  ctx.dispatch(mod_attn_b2_, "dsv41_sparse_attn_mqa_wmma_v2_ragged_loom", static_cast<uint32_t>(H / 64), static_cast<uint32_t>(total_T), 1u, refs, 8, &c, sizeof(c), 512u, 1u, 1u);
+void Dsv41OpsHrx::sparse_attn_ragged(const htr::HrxContext& ctx, const htr::HrxBuffer& out_bf16, const htr::HrxBuffer& q_bf16,
+                                     const htr::HrxBuffer& win_kv, const htr::HrxBuffer& comp_kv, const htr::HrxBuffer& comp_idxs,
+                                     const htr::HrxBuffer& attn_sink, const htr::HrxBuffer& seqs, size_t seqs_off,
+                                     int total_T, int G, int win_size, bool win_is_ring, int H, int D, float scale) const {
+  static_assert(sizeof(RaggedSeq) == 64);
+  if (total_T <= 0 || G <= 0) return;
+  hrx_buffer_ref_t refs[8] = {out_bf16.ref(), q_bf16.ref(), win_kv.ref(), comp_kv.ref(), comp_idxs.ref(), attn_sink.ref(),
+                              dummy_buf_.ref(), seqs.ref(seqs_off)};
+  struct __attribute__((packed)) C {
+    int32_t G, win_size, win_is_ring, use_tail, ced_clamp, H, D, rope_dim;
+    float scale;
+    int32_t out_stride, q_stride;
+  } c{G, win_size, win_is_ring ? 1 : 0, 0, 0, H, D, 0, scale, H * D, H * D};
+  ctx.dispatch(mod_attn_b2_, "dsv41_sparse_attn_mqa_wmma_v2_ragged_loom", static_cast<uint32_t>(H / 64),
+               static_cast<uint32_t>(total_T), 1u, refs, 8, &c, sizeof(c), 512u, 1u, 1u);
 }
 
 }  // namespace dsv41

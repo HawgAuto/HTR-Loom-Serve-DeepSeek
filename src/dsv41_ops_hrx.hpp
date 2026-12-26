@@ -442,14 +442,17 @@ class Dsv41OpsHrx {
                             const htr::HrxBuffer& meta_buf, int total_T, int G, int N_g,
                             int x_stride, int out_stride, int out_g_stride,
                             int su_g_stride, int meta_g_stride, bool use_tail = false) const;
-  void sparse_attn_mqa_wmma_v2_ragged(const htr::HrxContext& ctx,
-                                      const htr::HrxBuffer& out_bf16, const htr::HrxBuffer& q_bf16,
-                                      const htr::HrxBuffer& win_kv, const htr::HrxBuffer& comp_kv,
-                                      const htr::HrxBuffer& comp_idxs, const htr::HrxBuffer& attn_sink,
-                                      const htr::HrxBuffer& inv_freq_div2pi_f64, const htr::HrxBuffer& meta_buf,
-                                      int total_T, int G, int win_size, bool win_is_ring,
-                                      int H, int D, int rope_dim, float scale,
-                                      int out_stride, int q_stride, bool use_tail = false) const;
+  // One sequence of a ragged attention step. Offsets are bytes into the shared buffers.
+  struct alignas(16) RaggedSeq {
+    int32_t slot, t_off, len, start_pos, comp_len, n_comp_sel, tail_start, tail_off;
+    uint64_t win_off, comp_off, idx_k_off, cidx_off;
+  };
+  // Attention for the rows of G sequences in one launch. Queries are already rotated and the caller undoes it.
+  // Without a ring, a row at position p is read at win_off + p * 1024.
+  void sparse_attn_ragged(const htr::HrxContext& ctx, const htr::HrxBuffer& out_bf16, const htr::HrxBuffer& q_bf16,
+                          const htr::HrxBuffer& win_kv, const htr::HrxBuffer& comp_kv, const htr::HrxBuffer& comp_idxs,
+                          const htr::HrxBuffer& attn_sink, const htr::HrxBuffer& seqs, size_t seqs_off,
+                          int total_T, int G, int win_size, bool win_is_ring, int H, int D, float scale) const;
 
  private:
   bool ready_ = false;

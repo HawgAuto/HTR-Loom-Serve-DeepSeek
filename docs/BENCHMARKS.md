@@ -71,6 +71,19 @@ Through the HTTP server with the prefix cache on (`--max-seqs 8`), all chats sen
 | 8 with 30 lines of context | 4,093 ms | 2,340 ms |
 | 1 with 30 lines of context | 514 ms | 512 ms |
 
+## Decode attention, unreleased
+
+Engine step times with about 600 tokens of history per chat, on `DeepSeek-V4.1-Flash-1214-HTR-W1.1`. Real text, Engram off, median of 30 steps, before and after on the same text. Drafting time is not included.
+
+| Step | Before | After | Tokens per second, after |
+|---|---:|---:|---:|
+| 1 chat, 1 token | 37.1 ms | 36.9 ms | 27.1 |
+| 2 chats, 1 token each | 54.5 ms | 48.2 ms | 41.5 |
+| 4 chats, 1 token each | 78.9 ms | 69.0 ms | 58.0 |
+| 8 chats, 1 token each | 120.2 ms | 103.1 ms | 77.6 |
+| 1 chat, 6 drafted tokens | 77.6 ms | 72.8 ms | 82.4 checked |
+| 4 chats, 6 drafted tokens each | 222.1 ms | 195.3 ms | 122.9 checked |
+
 ## 1.65 bpw, commit `f5534b5`
 
 ### HTTP server, one request at a time

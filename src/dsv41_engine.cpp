@@ -10,6 +10,7 @@
 #include <cstring>
 #include <list>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -192,6 +193,10 @@ inline void dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& 
                                  comp_kv_nvfp4, comp_idxs_i32, cidx_off, n_comp_sel,
                                  attn_sink_f32, T, H, D, start_pos, scale,
                                  0, 0, win_kv_off, comp_kv_off);
+  } else if (T >= 2 && ops.has_loom_mqa_v6_bk32() && !mqa_wmma_disabled() && H == 64 && D == 512) {
+    ops.sparse_attn_mqa_wmma_v2(ctx, out_bf16, 0, q_bf16, 0, win_kv_bf16, win_size, win_is_ring, win_base_pos,
+                                comp_kv_nvfp4, comp_idxs_i32, cidx_off, n_comp_sel, attn_sink_f32, nullptr, nullptr,
+                                T, H, D, /*rope_dim=*/0, start_pos, scale, 0, 0, win_kv_off, comp_kv_off);
   } else if (ops.has_mqa_wmma() && !mqa_wmma_disabled() && T >= mqa_wmma_min_t() &&
       (H % 64 == 0) && D == 512 && (!win_is_ring || ((win_size & (win_size - 1)) == 0))) {
     // rope_dim=0: pure BF16 attention (no fused Q/O RoPE or FP8 AQ); caller handles RoPE.
@@ -392,6 +397,7 @@ struct EngineAux {
   htr::HrxBuffer b_rope_sin_f32[2];
   htr::HrxBuffer b_batch_pos;
   htr::HrxBuffer b_batch_attn_meta; // [NUM_LAYERS, max_seqs_, 4] I32 (host-mapped)
+  htr::HrxBuffer b_ragged_seqs;     // [NUM_LAYERS, max_seqs_] RaggedSeq (host-mapped)
   htr::HrxBuffer b_batch_tok_meta;  // [max_seqs_] BatchTokMeta (64 B each, host-mapped)
 
   // Lazily allocated only if T > 512 and comp_len > 16384 (non-CED full-40L long prefill).
@@ -743,7 +749,10 @@ void Dsv41Engine::alloc_runtime_buffers() {
     std::memset(comp_carry_sc_pool_[static_cast<size_t>(k)].host_ptr(), 0, carry_pool_bytes);
   }
   comp_idxs_pool_ =
-      alloc(static_cast<size_t>(max_seqs_) * Config::INDEX_TOPK * sizeof(int32_t));
+      alloc((static_cast<size_t>(max_seqs_) + 1) * Config::INDEX_TOPK * sizeof(int32_t));
+  // The extra row is 0, 1, 2, ... for sequences short enough to read all of their compressed history.
+  std::iota(static_cast<int32_t*>(comp_idxs_pool_.host_ptr()) + static_cast<size_t>(max_seqs_) * Config::INDEX_TOPK,
+            static_cast<int32_t*>(comp_idxs_pool_.host_ptr()) + (static_cast<size_t>(max_seqs_) + 1) * Config::INDEX_TOPK, 0);
 
   slots_.clear();
   slots_.resize(static_cast<size_t>(max_seqs_));
@@ -1000,6 +1009,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
   aux.b_prefill_q_stg.reset();
   aux.b_prefill_o_stg.reset();
   aux.b_batch_pos = alloc(static_cast<size_t>(std::max(max_seqs_, kMaxBatchGraphB)) * sizeof(int32_t));
+  aux.b_ragged_seqs = alloc(static_cast<size_t>(Config::NUM_LAYERS) * static_cast<size_t>(max_seqs_) * sizeof(Dsv41OpsHrx::RaggedSeq));
   aux.b_batch_attn_meta = alloc(static_cast<size_t>(Config::NUM_LAYERS) *
                                 static_cast<size_t>(max_seqs_) * 4u * sizeof(int32_t));
   const size_t tok_meta_bytes = static_cast<size_t>(max_seqs_) * sizeof(BatchTokMeta);
@@ -3761,9 +3771,35 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
         lm[b * 4 + 1] = pos;
         lm[b * 4 + 2] = n_comp_sel;
         lm[b * 4 + 3] = use_cids;
+        const int src = Config::kv_source_idx(l);
+        Dsv41OpsHrx::RaggedSeq q{};
+        q.slot = s;
+        q.t_off = b;
+        q.len = 1;
+        q.start_pos = pos;
+        q.n_comp_sel = n_comp_sel;
+        q.win_off = static_cast<size_t>(s) * win_kv_slot_bytes();
+        q.comp_off = cr > 0 ? static_cast<size_t>(s) * comp_kv_slot_bytes(src) : 0;
+        q.cidx_off = static_cast<size_t>(use_cids ? s : max_seqs_) * Config::INDEX_TOPK * sizeof(int32_t);
+        static_cast<Dsv41OpsHrx::RaggedSeq*>(aux.b_ragged_seqs.host_ptr())[static_cast<size_t>(l) * static_cast<size_t>(max_seqs_) + static_cast<size_t>(b)] = q;
       }
     }
   }
+  auto batch_attention = [&](int l) {
+    const int src = std::max(0, Config::kv_source_idx(l));
+    const auto& win = win_kv_pool_[static_cast<size_t>(l)];
+    const auto& comp = comp_kv_pool_[static_cast<size_t>(src)];
+    const auto& sink = weights_.layer(l).attn_sink;
+    if (ops_.has_attn_b2_ragged()) {
+      ops_.sparse_attn_ragged(*ctx_, b_attn_o_, b_q_, win, comp, comp_idxs_pool_, sink, aux.b_ragged_seqs,
+                              static_cast<size_t>(l) * static_cast<size_t>(max_seqs_) * sizeof(Dsv41OpsHrx::RaggedSeq),
+                              B, B, WIN, /*win_is_ring=*/true, H, HD, attn_scale);
+    } else {
+      dispatch_sparse_attn_batch(*ctx_, aux.mod_rht_rope, b_attn_o_, b_q_, win, comp, comp_idxs_pool_, sink,
+                                 aux.b_batch_attn_meta, static_cast<size_t>(l) * meta_layer_bytes, B, H, HD, WIN,
+                                 Config::compress_ratio(l) > 0 ? comp_kv_cap(src) : 0, Config::INDEX_TOPK, attn_scale);
+    }
+  };
   const bool use_bg = (bg_slot >= 0) && opts_.use_graph && htr_.has_moe_dedup() &&
                       !LayerProf::get().enabled && !disable_bg;
   bool all_direct_comp = true;
@@ -3911,13 +3947,7 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
                                       aux.b_batch_attn_meta, meta_off,
                                       B, HD, WIN);
         if (cr == 0) {
-          dispatch_sparse_attn_batch(*ctx_, aux.mod_rht_rope,
-                                     b_attn_o_, b_q_,
-                                     win_kv_pool_[static_cast<size_t>(l)],
-                                     comp_kv_pool_[0], comp_idxs_pool_,
-                                     lw.attn_sink, aux.b_batch_attn_meta, meta_off,
-                                     B, H, HD, WIN, /*comp_cap=*/0,
-                                     Config::INDEX_TOPK, attn_scale);
+          batch_attention(l);
         }
       }
     }
@@ -3928,16 +3958,7 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
     if (use_batch_rope) {
       const int cr = Config::compress_ratio(l);
       if (use_batch_attn && cr > 0) {
-        const int kv_src = Config::kv_source_idx(l);
-        const size_t meta_off = static_cast<size_t>(l) * meta_layer_bytes;
-        dispatch_sparse_attn_batch(*ctx_, aux.mod_rht_rope,
-                                   b_attn_o_, b_q_,
-                                   win_kv_pool_[static_cast<size_t>(l)],
-                                   comp_kv_pool_[static_cast<size_t>(kv_src)],
-                                   comp_idxs_pool_,
-                                   lw.attn_sink, aux.b_batch_attn_meta, meta_off,
-                                   B, H, HD, WIN, comp_kv_cap(kv_src),
-                                   Config::INDEX_TOPK, attn_scale);
+        batch_attention(l);
       }
       const int rope_idx = (cr == 0) ? 0 : 1;
       dispatch_rope_batch_table(*ctx_, aux.mod_rht_rope,
@@ -4724,6 +4745,43 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
   fill_vb_cids(aux.b_prefill_cids_cr2, 2);
   fill_vb_cids(aux.b_prefill_cids_cr1, 1);
 
+  // One attention launch per layer for all sequences. Each gets its own part of b_win_hist: up to 127 earlier rows,
+  // then its new ones.
+  std::vector<int> hist_row(static_cast<size_t>(B)), hist_len(static_cast<size_t>(B));
+  int hist_rows = 0, n_picked[2] = {0, 0};
+  bool ragged_attn = ops_.has_attn_b2_ragged() && B > 1;
+  for (int b = 0; b < B; ++b) {
+    const int sp = start_pos[static_cast<size_t>(b)];
+    hist_row[static_cast<size_t>(b)] = hist_rows;
+    hist_len[static_cast<size_t>(b)] = std::min(sp, WIN - 1);
+    hist_rows += hist_len[static_cast<size_t>(b)] + lens[b];
+    ragged_attn &= sp > 0;
+    for (const int cr : {1, 2}) n_picked[cr - 1] += (sp + lens[b]) / cr > Config::INDEX_TOPK;
+  }
+  ragged_attn &= hist_rows <= WIN + max_t_;
+  if (ragged_attn) {
+    auto* q = static_cast<Dsv41OpsHrx::RaggedSeq*>(aux.b_ragged_seqs.host_ptr());
+    for (int l = 0; l < n_layers; ++l) {
+      const int cr = Config::compress_ratio(l), src = Config::kv_source_idx(l);
+      for (int b = 0; b < B; ++b) {
+        const size_t i = static_cast<size_t>(b);
+        const int sp = start_pos[i], base = sp - hist_len[i];
+        Dsv41OpsHrx::RaggedSeq r{};
+        r.slot = slots[b];
+        r.t_off = row_off[i];
+        r.len = lens[b];
+        r.start_pos = sp;
+        r.win_off = (static_cast<uint64_t>(hist_row[i]) - static_cast<uint64_t>(base)) * HD * sizeof(uint16_t);  // may wrap
+        if (cr > 0) {
+          r.n_comp_sel = std::min((sp + lens[b]) / cr, Config::INDEX_TOPK);
+          r.comp_off = static_cast<size_t>(slots[b]) * comp_kv_slot_bytes(src);
+          r.cidx_off = static_cast<size_t>(row_off[i]) * Config::INDEX_TOPK * sizeof(int32_t);
+        }
+        q[static_cast<size_t>(l) * static_cast<size_t>(max_seqs_) + i] = r;
+      }
+    }
+  }
+
   const bool use_fused_mhc = fused_mhc_enabled(ops_);
   const bool dsp_on = dspark_ready();
   static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
@@ -4816,7 +4874,13 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
       size_t attn_win_off = win_slot_off;
       bool attn_win_is_ring = true;
       int attn_win_base_pos = 0;
-      if (Tb == 1) {
+      if (ragged_attn) {
+        const size_t i = static_cast<size_t>(b);
+        constexpr size_t kKvRow = static_cast<size_t>(HD) * sizeof(uint16_t);
+        const auto hist = aux.b_win_hist.alias_slice(static_cast<size_t>(hist_row[i]) * kKvRow, static_cast<size_t>(hist_len[i] + Tb) * kKvRow);
+        ops_.copy_window_hist(*ctx_, hist, win_kv_pool_[static_cast<size_t>(l)], win_slot_off, kv_sl, 0, hist_len[i], Tb, HD, sp - hist_len[i], WIN);
+        ops_.write_window_kv(*ctx_, win_kv_pool_[static_cast<size_t>(l)], kv_sl, Tb, HD, sp, WIN, win_slot_off);
+      } else if (Tb == 1) {
         ops_.write_window_kv(*ctx_, win_kv_pool_[static_cast<size_t>(l)], kv_sl, 1, HD,
                              sp, WIN, win_slot_off);
       } else if (sp == 0) {
@@ -4973,12 +5037,33 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
         }
       }
 
+      if (ragged_attn) continue;
       dispatch_sparse_attn(ops_, *ctx_, o_sl, q_sl,
                            *attn_win_buf, WIN, attn_win_is_ring, attn_win_base_pos,
                            comp_kv_ptr, comp_idx_ptr, n_comp_sel,
                            lw.attn_sink, Tb, H, HD, sp, attn_scale,
                            attn_win_off, comp_slot_off, cidx_off, false);
       ops_.rope_inplace(*ctx_, o_sl, 0, b_cos_[rope_idx], Tb, H, HD, Config::ROPE_DIM, sp, 1, true);
+    }
+    if (ragged_attn) {
+      // Sequences short enough to read all their history have their picks elsewhere; bring them to the shared buffer.
+      if (cr > 0 && n_picked[cr - 1] > 0 && Config::compress_ratio(l - 1) != cr) {
+        for (int b = 0; b < B; ++b) {
+          const size_t i = static_cast<size_t>(b), off = static_cast<size_t>(row_off[i]) * Config::INDEX_TOPK * sizeof(int32_t);
+          if ((start_pos[i] + lens[b]) / cr > Config::INDEX_TOPK) continue;
+          ctx_->copy_d2d(cr == 2 ? aux.b_prefill_cids_cr2 : aux.b_prefill_cids_cr1, off, b_comp_idxs_, off,
+                         static_cast<size_t>(lens[b]) * Config::INDEX_TOPK * sizeof(int32_t));
+        }
+      }
+      const auto& picks = cr == 0 || n_picked[cr - 1] > 0 ? b_comp_idxs_ : cr == 2 ? aux.b_prefill_cids_cr2 : aux.b_prefill_cids_cr1;
+      ops_.sparse_attn_ragged(*ctx_, b_attn_o_, b_q_, aux.b_win_hist, comp_kv_pool_[static_cast<size_t>(std::max(0, Config::kv_source_idx(l)))],
+                              picks, lw.attn_sink, aux.b_ragged_seqs,
+                              static_cast<size_t>(l) * static_cast<size_t>(max_seqs_) * sizeof(Dsv41OpsHrx::RaggedSeq),
+                              total_T, B, WIN, /*win_is_ring=*/false, H, HD, attn_scale);
+      for (int b = 0; b < B; ++b) {
+        const size_t off = static_cast<size_t>(row_off[static_cast<size_t>(b)]) * H * HD * sizeof(uint16_t);
+        ops_.rope_inplace(*ctx_, b_attn_o_, off, b_cos_[rope_idx], lens[b], H, HD, Config::ROPE_DIM, start_pos[static_cast<size_t>(b)], 1, true);
+      }
     }
 
     if (vg_ready) {

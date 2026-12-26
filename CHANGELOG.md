@@ -12,6 +12,7 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
   - It now also happens with the prefix cache on, for new prompts under 384 tokens. With 8 short chats at once, the slowest first token came down from 1.8 s to 0.6 s. The first chat in such a group waits for the whole group.
   - Each prompt gets the same answer, bit for bit, as when it runs alone. The exception is prompts over 256 tokens with drafting off, where the last layer rounds slightly differently. Prompts under 32 tokens still run on their own.
   - Prompts of 32-127 tokens round slightly differently than in 0.0.5.
+- **Faster decode with several chats, and faster draft checks:** steps are 13% faster with two chats, 14% with four and 17% with eight. Checking six drafted tokens is 7% faster for one chat and 14% for four. All chats now go through attention in one GPU launch. The error against FP64 is the same as before, but rounding differs, so near-tied tokens can come out differently than in 0.0.5.
 - **Faster long-prompt attention, on by default:** same output, bit for bit. It also no longer risks reading an earlier prompt's history when two prompts have the same length (only possible before with `DSV41_USE_COMP_BF16=1`, which is gone).
 - **Prefill work reaches the GPU sooner:** submitting it in small groups makes prefill 4-10% faster in both formats, with identical output.
 
