@@ -40,7 +40,7 @@ python3 tools/kernelgen/generate.py           # rewrite kernels/
 python3 tools/kernelgen/generate.py --check   # compare only
 ```
 
-Five kernels have no generator and are edited directly: `b1_fusions_w6`, `b1_ring4_stream`, `dsv41_idx_loom`, `dsv41_mqa_short_t1k` and `dsv41_w6_graph_utils`. `--check` lists `htr_w11_dense`: the generator has since gained shorter decoders for some bit widths, which measured no faster, so the published file is the older, tested one.
+Five kernels have no generator and are edited directly: `b1_fusions_w6`, `b1_ring4_stream`, `dsv41_idx_loom`, `dsv41_mqa_short_t1k` and `dsv41_w6_graph_utils`. For the rest, `--check` should report that every kernel matches.
 
 ## Layout
 
