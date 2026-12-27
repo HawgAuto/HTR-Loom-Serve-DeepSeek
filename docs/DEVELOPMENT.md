@@ -22,6 +22,7 @@ build/test_dsv41_server "$DSV41_MODEL_DIR"     # CPU only: tokenizer, tool-call 
 build/test_hrx_ops_abi                         # GPU kernel interface
 build/test_dsv41_vision "$DSV41_MODEL_DIR" build out.bin photo.jpg   # vision model on the GPU
 build/test_dsv41_batch_graph --no-engram --dspark-k 5   # 6C-6F: prompts must get identical logits alone and prefilled together
+build/test_dsv41_batch_graph --no-engram --dspark-k 5 --max-seqs 8 --max-seq-len 1048576   # large contexts have no RoPE tables
 build/test_dsv41_indexer                   # needs only the GPU kernels, no model
 build/test_dsv41_verify_batch              # drafting and draft checks, together and alone, must agree
 DSV41_NO_FUSED_VERIFY_BATCH=1 build/test_dsv41_verify_batch   # same, for the path used above 16,384 tokens

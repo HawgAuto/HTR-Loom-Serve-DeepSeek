@@ -25,6 +25,8 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
 - **Faster long-prompt attention, on by default:** same output, bit for bit. It also no longer risks reading an earlier prompt's history when two prompts have the same length (only possible before with `DSV41_USE_COMP_BF16=1`, which is gone).
 - **The optional NPU no longer slows down the first prompt after a pause:** the NPU goes to sleep after a few idle seconds and takes 0.1-0.15 s to wake. With `DSV41_ENABLE_NPU=1`, that made a 2,048-token prompt about 2% slower than using the GPU alone. The server now wakes the NPU when a request arrives, lets the GPU do the work until it is ready, and keeps it awake for 30 seconds after the last request (`DSV41_NPU_KEEP_AWAKE_S`).
   - The NPU is still off by default. It makes 2,048-token prompts about 4-5% faster, but it uses INT8 and can change the output: at temperature 0, three of five test prompts gave different text than on the GPU.
+- **Fixed a crash at large contexts with drafting off:** with `--max-seq-len` of 131072 or more and `--dspark-k 0`, two or more chats at once stopped the server. Decoding several chats read RoPE tables that are not built at that size.
+  - At these context sizes, prompts that arrive together are still prefilled one after another.
 - **Prefill work reaches the GPU sooner:** submitting it in small groups makes prefill 4-10% faster in both formats, with identical output.
 
 ## 0.0.5 — 2026-12-24

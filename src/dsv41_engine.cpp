@@ -397,6 +397,9 @@ struct EngineAux {
   htr::HrxBuffer b_rope_cos_f32[2];
   htr::HrxBuffer b_rope_sin_f32[2];
   htr::HrxBuffer b_batch_pos;
+  // Large contexts have no full RoPE tables, so decode_batch fills one row per sequence here (b_batch_pos is then 0, 1, ...).
+  htr::HrxBuffer b_batch_cos_f32[2], b_batch_sin_f32[2];
+  bool has_rope_tables() const { return b_rope_cos_f32[0] && b_rope_sin_f32[0] && b_rope_cos_f32[1] && b_rope_sin_f32[1]; }
   htr::HrxBuffer b_batch_attn_meta; // [NUM_LAYERS, max_seqs_, 4] I32 (host-mapped)
   htr::HrxBuffer b_ragged_seqs;     // [NUM_LAYERS, max_seqs_] RaggedSeq (host-mapped)
   htr::HrxBuffer b_batch_tok_meta;  // [max_seqs_] BatchTokMeta (64 B each, host-mapped)
@@ -710,6 +713,11 @@ void Dsv41Engine::init_rope_freqs() {
     } else {
       aux.b_rope_cos_f32[idx].reset();
       aux.b_rope_sin_f32[idx].reset();
+      if (aux.has_batch_rope) {
+        const size_t bytes = static_cast<size_t>(kMaxBatchGraphB) * kHalf * sizeof(float);
+        aux.b_batch_cos_f32[idx] = ctx_->alloc_buffer(bytes, true, true);
+        aux.b_batch_sin_f32[idx] = ctx_->alloc_buffer(bytes, true, true);
+      }
     }
   };
   build(0, Config::ROPE_THETA, false);
@@ -2450,7 +2458,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   }
 
   auto& aux = get_aux(this);
-  if (prefix_len == 0 && T >= min_shared_prompt() && T < kMinSharedRows) {  // same path as in a shared step
+  if (prefix_len == 0 && T >= min_shared_prompt() && T < kMinSharedRows && aux.has_rope_tables()) {  // same path as in a shared step
     PrefillItem it;
     it.slot = slot;
     it.tokens = tokens;
@@ -3379,7 +3387,7 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
   auto& aux = get_aux(this);
   const int n_layers = weights_.loaded_layers();
   const int tail_cap = prefill_tail_len();
-  const bool split_ok = ced_tail_ > 0 && n_layers == Config::NUM_LAYERS && aux.has_batch_rope &&
+  const bool split_ok = ced_tail_ > 0 && n_layers == Config::NUM_LAYERS && aux.has_batch_rope && aux.has_rope_tables() &&
                         ops_.has_loom_qkv_fused() && ops_.has_attn_opt();
 
   int total = 0;
@@ -3632,6 +3640,15 @@ void Dsv41Engine::prefill_step(const PrefillItem* items, int n) {
 
 void Dsv41Engine::prefill_batch_slots(const int* slots, const int32_t* const* tokens, const int* lens, int B,
                                       float* out_logits_batch, std::atomic<bool>* const* cancelled_batch) {
+  if (!get_aux(this).has_rope_tables()) {  // shared steps read the full RoPE tables, which large contexts do without
+    for (int b = 0; b < B; ++b) {
+      std::atomic<bool>* cancelled = cancelled_batch ? cancelled_batch[b] : nullptr;
+      if (cancelled && cancelled->load(std::memory_order_relaxed)) continue;
+      prefill_slot(slots[b], tokens[b], lens[b],
+                   out_logits_batch ? out_logits_batch + static_cast<size_t>(b) * Config::VOCAB_SIZE : nullptr, cancelled);
+    }
+    return;
+  }
   std::vector<int> pos(static_cast<size_t>(std::max(0, B)), 0);
   for (int b = 0; b < B; ++b) reset_slot(slots[b]);
   while (true) {
@@ -3754,10 +3771,24 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
   const char* bg_env = std::getenv("DSV41_DISABLE_BATCH_GRAPH");
   const bool disable_bg = (bg_env && std::atoi(bg_env) != 0);
   const bool use_batch_rope = aux.has_batch_rope && (B <= kMaxBatchGraphB);
+  const bool full_rope = aux.has_rope_tables();
+  const auto& batch_cos = full_rope ? aux.b_rope_cos_f32 : aux.b_batch_cos_f32;
+  const auto& batch_sin = full_rope ? aux.b_rope_sin_f32 : aux.b_batch_sin_f32;
   if (use_batch_rope) {
     auto* pos_dst = static_cast<int32_t*>(aux.b_batch_pos.host_ptr());
     for (int b = 0; b < B; ++b) {
-      pos_dst[b] = start_pos[static_cast<size_t>(b)];
+      pos_dst[b] = full_rope ? start_pos[static_cast<size_t>(b)] : b;
+    }
+    for (int ri = 0; ri < 2 && !full_rope; ++ri) {
+      constexpr int kHalf = Config::ROPE_DIM / 2;
+      const auto* freq = static_cast<const double*>(b_cos_[ri].host_ptr());
+      auto* c = static_cast<float*>(aux.b_batch_cos_f32[ri].host_ptr());
+      auto* sn = static_cast<float*>(aux.b_batch_sin_f32[ri].host_ptr());
+      for (int i = 0; i < B * kHalf; ++i) {
+        const double ang = static_cast<double>(start_pos[static_cast<size_t>(i / kHalf)]) * freq[i % kHalf];
+        c[i] = static_cast<float>(std::cos(ang));
+        sn[i] = static_cast<float>(std::sin(ang));
+      }
     }
   }
   const char* ba_env = std::getenv("DSV41_NO_BATCH_ATTN");
@@ -3979,12 +4010,12 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
     if (use_batch_rope) {
       const int rope_idx = (cr == 0) ? 0 : 1;
       dispatch_rope_batch_table(*ctx_, aux.mod_rht_rope,
-                                b_q_, aux.b_rope_cos_f32[rope_idx],
-                                aux.b_rope_sin_f32[rope_idx], aux.b_batch_pos,
+                                b_q_, batch_cos[rope_idx],
+                                batch_sin[rope_idx], aux.b_batch_pos,
                                 B, H, HD, Config::ROPE_DIM, /*inverse=*/0);
       dispatch_rope_batch_table(*ctx_, aux.mod_rht_rope,
-                                b_kv_, aux.b_rope_cos_f32[rope_idx],
-                                aux.b_rope_sin_f32[rope_idx], aux.b_batch_pos,
+                                b_kv_, batch_cos[rope_idx],
+                                batch_sin[rope_idx], aux.b_batch_pos,
                                 B, 1, HD, Config::ROPE_DIM, /*inverse=*/0);
       if (use_batch_attn) {
         const size_t meta_off = static_cast<size_t>(l) * meta_layer_bytes;
@@ -4008,8 +4039,8 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
       }
       const int rope_idx = (cr == 0) ? 0 : 1;
       dispatch_rope_batch_table(*ctx_, aux.mod_rht_rope,
-                                b_attn_o_, aux.b_rope_cos_f32[rope_idx],
-                                aux.b_rope_sin_f32[rope_idx], aux.b_batch_pos,
+                                b_attn_o_, batch_cos[rope_idx],
+                                batch_sin[rope_idx], aux.b_batch_pos,
                                 B, H, HD, Config::ROPE_DIM, /*inverse=*/1);
     }
     dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, B);
