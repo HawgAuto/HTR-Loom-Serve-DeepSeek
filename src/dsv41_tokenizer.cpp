@@ -1015,6 +1015,28 @@ std::vector<ParsedToolCall> parse_dsml_tool_calls(std::string_view dsml_block) {
   return out;
 }
 
+namespace {
+
+constexpr std::string_view kDsmlCallsOpen = "<｜DSML｜ calls>";
+constexpr std::string_view kDsmlInvokeOpen = "<｜DSML｜ invoke ";
+
+// True if the output stopped partway through `tag`. A shorter piece, such as a lone '<', can be ordinary text.
+bool is_cut_tag(std::string_view tail, std::string_view tag) {
+  constexpr std::string_view kStart = "<｜DSML｜";
+  return tail.size() >= kStart.size() && tag.substr(0, tail.size()) == tail;
+}
+
+// For the end of an unclosed calls block, after its last complete call: true if it holds only the start of another call.
+bool is_cut_call(std::string_view tail) {
+  const size_t p = tail.find_first_not_of(" \r\n\t");
+  if (p == std::string_view::npos) return true;
+  tail.remove_prefix(p);
+  const size_t n = std::min(tail.size(), kDsmlInvokeOpen.size());
+  return tail.substr(0, n) == kDsmlInvokeOpen.substr(0, n);
+}
+
+}  // namespace
+
 ParsedAssistantOutput parse_assistant_output(std::string_view text, bool started_in_think) {
   ParsedAssistantOutput res;
   std::string_view rest = text;
@@ -1048,13 +1070,29 @@ ParsedAssistantOutput parse_assistant_output(std::string_view text, bool started
   while (pos < rest.size()) {
     size_t copen = rest.find(kCallsOpen, pos);
     if (copen == std::string_view::npos) {
-      content.append(rest.data() + pos, rest.size() - pos);
+      std::string_view tail = rest.substr(pos);
+      if (const size_t lt = tail.rfind('<'); lt != std::string_view::npos && is_cut_tag(tail.substr(lt), kCallsOpen)) {
+        tail = tail.substr(0, lt);
+        res.cut_off = true;
+      }
+      content.append(tail);
       break;
     }
     content.append(rest.data() + pos, copen - pos);
     size_t cclose = rest.find(kCallsClose, copen + kCallsOpen.size());
     if (cclose == std::string_view::npos) {
-      content.append(rest.data() + copen, rest.size() - copen);
+      // The output ended inside the block. Keep the calls that are complete.
+      static constexpr std::string_view kInvokeClose = "</｜DSML｜ invoke>";
+      const std::string_view block = rest.substr(copen);
+      auto calls = parse_dsml_tool_calls(block);
+      if (calls.empty()) {
+        if (is_cut_call(block.substr(kCallsOpen.size()))) res.cut_off = true;
+        else content.append(block);
+      } else {
+        const std::string_view tail = block.substr(block.rfind(kInvokeClose) + kInvokeClose.size());
+        res.cut_off = tail.find("<｜DSML｜") != std::string_view::npos;
+        for (auto& tc : calls) res.tool_calls.push_back(std::move(tc));
+      }
       break;
     }
     std::string_view block = rest.substr(copen, (cclose + kCallsClose.size()) - copen);
@@ -1069,7 +1107,7 @@ ParsedAssistantOutput parse_assistant_output(std::string_view text, bool started
     }
     pos = cclose + kCallsClose.size();
   }
-  if (!res.tool_calls.empty()) {
+  if (!res.tool_calls.empty() || res.cut_off) {
     while (!content.empty() && (content.back() == '\n' || content.back() == '\r')) content.pop_back();
   }
   res.content = std::move(content);
@@ -1304,7 +1342,9 @@ StreamingOutputParser::Chunk StreamingOutputParser::finish() {
   if (in_think_) out.reasoning_delta.swap(pending_);
   else if (in_dsml_) {
     if (!block_has_call_) {
-      out.content_delta = dsml_buf_ + pending_;
+      const std::string block = dsml_buf_ + pending_;
+      if (is_cut_call(std::string_view(block).substr(kDsmlCallsOpen.size()))) cut_off_ = true;
+      else out.content_delta = block;
     } else if (dsml_state_ != Dsml::Block) {
       // Generation stopped inside a call. End it without completing the JSON.
       cut_off_ = true;
@@ -1312,10 +1352,15 @@ StreamingOutputParser::Chunk StreamingOutputParser::finish() {
       d.index = next_tc_idx_ - 1;
       d.end = true;
       out.tool_calls.push_back(std::move(d));
+    } else if (is_cut_tag(std::string_view(pending_).substr(0, kDsmlInvokeOpen.size()), kDsmlInvokeOpen)) {
+      cut_off_ = true;  // inside the tag that opens the next call
     }
     pending_.clear();
     dsml_buf_.clear();
     in_dsml_ = false;
+  } else if (is_cut_tag(pending_, kDsmlCallsOpen)) {
+    cut_off_ = true;
+    pending_.clear();
   } else {
     out.content_delta.swap(pending_);
   }

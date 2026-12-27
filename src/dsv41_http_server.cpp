@@ -741,12 +741,12 @@ ReadReqStatus read_http_request(int fd,
 }
 
 const char* openai_finish_reason(const ParsedAssistantOutput& parsed, const GenerationStats& stats) {
-  if (!parsed.tool_calls.empty()) return "tool_calls";
+  if (!parsed.tool_calls.empty() && !parsed.cut_off) return "tool_calls";
   return (stats.finish_reason == "length") ? "length" : "stop";
 }
 
 const char* anthropic_stop_reason(const ParsedAssistantOutput& parsed, const GenerationStats& stats) {
-  if (!parsed.tool_calls.empty()) return "tool_use";
+  if (!parsed.tool_calls.empty() && !parsed.cut_off) return "tool_use";
   return (stats.finish_reason == "length") ? "max_tokens" : "end_turn";
 }
 
@@ -2433,7 +2433,12 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
     resp.set("id", Json::make_string(id));
     resp.set("object", Json::make_string("response"));
     resp.set("created_at", Json::make_int(created));
-    resp.set("status", Json::make_string("completed"));
+    resp.set("status", Json::make_string(parsed.cut_off ? "incomplete" : "completed"));
+    if (parsed.cut_off && stats.finish_reason == "length") {
+      Json why = Json::make_object();
+      why.set("reason", Json::make_string("max_output_tokens"));
+      resp.set("incomplete_details", std::move(why));
+    }
     resp.set("model", Json::make_string(req.model));
     resp.set("output", std::move(output));
     resp.set("usage", build_usage(stats));

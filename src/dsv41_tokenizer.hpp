@@ -144,6 +144,7 @@ struct ParsedAssistantOutput {
   std::string reasoning_content;
   std::string content;
   std::vector<ParsedToolCall> tool_calls;
+  bool cut_off = false;  // the output ended inside a tool call, which is left out
 };
 
 // Parse complete assistant output into reasoning_content (<think>...</think>),

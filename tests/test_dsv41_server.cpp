@@ -209,6 +209,29 @@ void test_tool_call_streaming() {
   const Joined cut = stream_join(C + I + "\"write\">" + P + "\"text\" string=\"true\">half a fi", 3);
   check(cut.calls.size() == 1 && cut.ended == 1 && !cut.finished && cut.text.empty() &&
             cut.calls[0].arguments_json == "{\"text\":\"half a fi", "tool_stream_cut_off");
+  // Wherever the output stops, no markup may show up as text, and only complete calls may be returned.
+  const std::string two = "Hi" + C + I + "\"a\">\n" + P + "\"k\" string=\"true\">v" + PC + IC + I + "\"b\">\n" + IC + CC;
+  const size_t end_a = two.find(IC) + IC.size() - 1, end_b = two.rfind(IC) + IC.size() - 1;
+  const size_t start_b = two.rfind(I) + std::string("<｜DSML｜").size();
+  bool clean = true;
+  for (size_t n = 2; n <= two.size(); ++n) {
+    if ((static_cast<unsigned char>(two[n]) & 0xC0) == 0x80) continue;  // inside a UTF-8 character
+    const auto whole = dsv41::parse_assistant_output(two.substr(0, n), false);
+    const Joined s = stream_join(two.substr(0, n), 5);
+    const size_t calls_done = (n >= end_a) + (n >= end_b);
+    const bool in_tag = n < 2 + std::string("<｜DSML｜").size();  // "<" or "<｜" can still be ordinary text
+    const bool half = !in_tag && (n < end_a || (n >= start_b && n < end_b));
+    const bool ok = whole.tool_calls.size() == calls_done && whole.cut_off == half && s.finished == (calls_done > 0 && !half) &&
+                    (in_tag || (whole.content == "Hi" && s.text == "Hi"));
+    if (!ok) {
+      clean = false;
+      std::printf("  cut at %zu: calls=%zu cut_off=%d content=[%s] stream=[%s] finished=%d\n", n, whole.tool_calls.size(), whole.cut_off,
+                  whole.content.c_str(), s.text.c_str(), s.finished);
+    }
+  }
+  check(clean, "tool_call_cut_off_at_every_byte");
+  check(dsv41::parse_assistant_output("a <", false).content == "a <" && stream_join("a <", 1).text == "a <", "lone_bracket_is_text");
+  check(dsv41::parse_assistant_output(C + "just text", false).content == C + "just text", "unclosed_block_without_call_is_text");
   const std::string junk = C + "nothing here " + CC + " after";
   check(stream_join(junk, 2).text == junk && !stream_join(junk, 2).finished, "tool_stream_no_calls_is_text");
 }

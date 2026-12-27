@@ -27,6 +27,9 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
   - The NPU is still off by default. It makes 2,048-token prompts about 4-5% faster, but it uses INT8 and can change the output: at temperature 0, three of five test prompts gave different text than on the GPU.
 - **Fixed a crash at large contexts with drafting off:** with `--max-seq-len` of 131072 or more and `--dspark-k 0`, two or more chats at once stopped the server. Decoding several chats read RoPE tables that are not built at that size.
   - At these context sizes, prompts that arrive together are still prefilled one after another.
+- **Fixed tool-call markup showing up as text:** when a reply hit its token limit inside a tool call, requests without streaming got the raw `<｜DSML｜ calls>` block as text, and lost any complete calls before it. Streaming did the same if the reply stopped before the tool's name.
+  - Complete calls are now kept. Without streaming, the unfinished one is left out; streaming still sends the arguments written so far.
+  - The finish reason is `length` or `max_tokens`, not `tool_calls`. `/v1/responses` without streaming reports `incomplete`.
 - **Prefill work reaches the GPU sooner:** submitting it in small groups makes prefill 4-10% faster in both formats, with identical output.
 
 ## 0.0.5 — 2026-12-24
