@@ -29,6 +29,13 @@ static int load(Dsv41PrefixCache& c, const Toks& t, int len) {
   KvPage128 want; for (int b = 0; b < len / B; ++b) { fill(want, seed_of(t, (b + 1) * B)); if (std::memcmp(&want, &p[static_cast<size_t>(b)], sizeof(want))) return -1; }
   return w == window(t, len) ? 1 : -1;
 }
+// Pages from a block on, without the window state: what a resume reads when RAM has the first part.
+static int load_part(Dsv41PrefixCache& c, const Toks& t, int first, int blocks) {
+  std::vector<KvPage128> p(static_cast<size_t>(blocks - first)); std::vector<KvPage128*> ptr; for (auto& x : p) ptr.push_back(&x);
+  if (!c.restore_pages_from_disk(t, blocks * B, ptr, nullptr, first)) return 0;
+  KvPage128 want; for (int b = first; b < blocks; ++b) { fill(want, seed_of(t, (b + 1) * B)); if (std::memcmp(&want, &p[static_cast<size_t>(b - first)], sizeof(want))) return -1; }
+  return 1;
+}
 static Toks rnd(std::mt19937& r, int n) { Toks t(static_cast<size_t>(n)); for (auto& x : t) x = static_cast<int32_t>(r() % 129000); return t; }
 static size_t dir_bytes(const fs::path& d) { size_t n = 0; for (auto& e : fs::directory_iterator(d)) n += e.file_size(); return n; }
 static size_t files(const fs::path& d) { size_t n = 0; for (auto& e : fs::directory_iterator(d)) { (void)e; ++n; } return n; }
@@ -53,6 +60,11 @@ int main(int argc, char** argv) {
     Toks u = t; for (size_t i = 100 * B + 3; i < u.size(); ++i) u[i] ^= 1; CHECK(c.lookup_disk_candidates(u, 1 << 30).empty(), " ");
     CHECK(save(c, u, 110 * B), " "); CHECK(c.stats().disk_save_bytes - wrote < 10 * kDiskPagePaddedBytes + 320000, "shared start must not be written again");
     CHECK(load(c, u, 110 * B) == 1 && load(c, t, 200 * B) == 1, " ");
+    // Any shared block can be read, saved window or not.
+    Toks v = t; for (size_t i = 173 * B + 9; i < v.size(); ++i) v[i] ^= 1;
+    CHECK(c.lookup_disk_pages(v, 1 << 30) == 173 * B, "%d", c.lookup_disk_pages(v, 1 << 30)); CHECK(c.lookup_disk_candidates(v, 1 << 30).front() == 170 * B, " ");
+    for (const int first : {0, 1, 127, 128, 139, 140, 172}) CHECK(load_part(c, v, first, 173) == 1, "first=%d", first);
+    CHECK(load_part(c, v, 0, 174) == 0, "block 174 differs");
     std::puts("[2] restart");
     Dsv41PrefixCache d(MiB, 1); CHECK(d.configure_disk_tier(dir, 512 * MiB, 1), " "); CHECK(d.disk_used_bytes() == dir_bytes(dir) && d.disk_num_entries() == files(dir), " ");
     CHECK(load(d, t, 200 * B) == 1 && load(d, t, 150 * B) == 1 && load(d, u, 110 * B) == 1, " ");
@@ -80,6 +92,7 @@ int main(int argc, char** argv) {
       const Toks& t = chats[chats.size() - 1 - r() % std::min<size_t>(chats.size(), 6)];
       if (op & 1) { const int n = 1 + static_cast<int>(r() % 59); (save(*c, t, n * B) ? saves : refused)++; if (n < 59) CHECK(load(*c, t, n * B) == 1, "just saved, step %d", step); }
       else for (const int len : c->lookup_disk_candidates(t, 1 << 30)) { CHECK(load(*c, t, len) == 1, "listed but not readable, step %d", step); ++hits; }
+      if (const int n = c->lookup_disk_pages(t, 1 << 30) / B; n > 0) CHECK(load_part(*c, t, static_cast<int>(r() % static_cast<unsigned>(n)), n) == 1, "partial read, step %d", step);
       const size_t on = dir_bytes(dir); CHECK(on == c->disk_used_bytes() && on <= cap && files(dir) == c->disk_num_entries(), "step %d: %zu on disk, %zu counted", step, on, c->disk_used_bytes());
       if (fails > 20) return 1;
     }

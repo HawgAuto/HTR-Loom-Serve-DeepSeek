@@ -1039,6 +1039,8 @@ void Dsv41Engine::reset_slot(int slot) {
   if (ctx_) ctx_->sync();
   auto& s = slots_[static_cast<size_t>(slot)];
   s.cur_pos = 0;
+  s.win_first[0] = s.win_first[1] = 0;
+  s.cached_kv = 0;
   s.engram_hist.clear();
   const size_t win_slot_bytes = win_kv_slot_bytes();
   const size_t win_slot_off = static_cast<size_t>(slot) * win_slot_bytes;
@@ -1094,6 +1096,7 @@ void Dsv41Engine::rollback_slot(int slot, int n_tokens) {
   auto& s = slots_[static_cast<size_t>(slot)];
   const int actual = std::min(n_tokens, s.cur_pos);
   s.cur_pos -= actual;
+  s.cached_kv = std::min(s.cached_kv, s.cur_pos);
   if (static_cast<size_t>(actual) <= s.engram_hist.size()) {
     s.engram_hist.resize(s.engram_hist.size() - static_cast<size_t>(actual));
   } else {
@@ -1639,7 +1642,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     attn_win_base_pos = 0;
   } else {
     // Case C: Chunks 1..N -> snapshot prior ring window + current b_kv_ into linear b_win_hist BEFORE write.
-    const int hist_len = std::min(start_pos, Config::SLIDING_WINDOW - 1);
+    const int hist_len = window_rows(slot, l, start_pos);
     const int win_base_pos = start_pos - hist_len;
     ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_kv_pool_[static_cast<size_t>(l)], win_slot_off,
                           b_kv_, 0, hist_len, T, HD, win_base_pos, Config::SLIDING_WINDOW);
@@ -1728,17 +1731,20 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
         }
       }
 
-      if (lat_count > 0) {
+      const int have = cached_entries(slot, lat_start_slot, lat_count, cr);
+      const int lat_new = lat_count - have, lat0 = lat_start_slot + have;
+      const size_t lat_off = static_cast<size_t>(have) * HD * sizeof(uint16_t);
+      if (lat_new > 0) {
         ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src)],
-                           comp_slot_off + static_cast<size_t>(lat_start_slot) * Config::COMP_KV_SLOT_BYTES,
-                           b_comp_lat_, 0, b_cos_[1], lat_count, HD, lat_start_slot * cr, cr);
+                           comp_slot_off + static_cast<size_t>(lat0) * Config::COMP_KV_SLOT_BYTES,
+                           b_comp_lat_, lat_off, b_cos_[1], lat_new, HD, lat0 * cr, cr);
         if (lw.has_indexer_kv) {
-          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0,
-                           lat_count, Config::INDEX_HEAD_DIM, HD, true);
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, lat_off, lw.idx_wk, 0,
+                           lat_new, Config::INDEX_HEAD_DIM, HD, true);
           ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src)],
-                                        idx_k_slot_off + static_cast<size_t>(lat_start_slot) * Config::IDX_K_SLOT_BYTES,
+                                        idx_k_slot_off + static_cast<size_t>(lat0) * Config::IDX_K_SLOT_BYTES,
                                         b_idx_k_tmp_, 0, lw.idx_k_norm, b_cos_[1],
-                                        lat_count, lat_start_slot * cr, cr, Config::RMS_EPS);
+                                        lat_new, lat0 * cr, cr, Config::RMS_EPS);
         }
       }
     }
@@ -2350,7 +2356,7 @@ void Dsv41Engine::export_kv_page(int slot, int block_idx, KvPage128* dst) const 
 
 void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>& pages,
                                   const int32_t* prefix_tokens, int prefix_len,
-                                  const WinKvSnapshot* win_snap) {
+                                  const WinKvSnapshot* win_snap, int resume_at) {
   if (slot < 0 || slot >= max_seqs_) {
     throw std::runtime_error("Dsv41Engine::import_kv_pages: slot out of range");
   }
@@ -2358,6 +2364,10 @@ void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>&
       static_cast<size_t>(prefix_len / static_cast<int>(kPrefixBlockSize)) != pages.size() ||
       prefix_len > opts_.max_seq_len) {
     throw std::runtime_error("Dsv41Engine::import_kv_pages: invalid prefix_len/pages");
+  }
+  if (resume_at < 0) resume_at = prefix_len;
+  if (resume_at > prefix_len || resume_at % static_cast<int>(kPrefixBlockSize) != 0) {
+    throw std::runtime_error("Dsv41Engine::import_kv_pages: invalid resume_at");
   }
   reset_slot(slot);
   for (size_t b = 0; b < pages.size(); ++b) {
@@ -2400,10 +2410,19 @@ void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>&
       dspark_->restore_win_kv(slot, prefix_len, win_snap->dspark_layers, win_snap->dspark_data);
     }
   }
-  if (prefix_tokens && prefix_len > 0) {
-    push_slot_engram_hist(slot, prefix_tokens, prefix_len);
+  if (prefix_tokens && resume_at > 0) {
+    push_slot_engram_hist(slot, prefix_tokens, resume_at);
   }
-  slots_[static_cast<size_t>(slot)].cur_pos = prefix_len;
+  auto& st = slots_[static_cast<size_t>(slot)];
+  st.cur_pos = resume_at;
+  st.cached_kv = prefix_len;
+  // Only the Loom attention kernels can start a window part-way; with the older ones the empty rows stay zero.
+  static const bool old_attn = env_flag_enabled("DSV41_USE_HIP_ATTN_OPT") || env_flag_enabled("DSV41_ATTN_OPT_BK16");
+  if (ops_.has_loom_mqa_v6_bk32() && !mqa_wmma_disabled() && !old_attn) {
+    const int have = win_snap ? win_snap->num_layers : 0;
+    st.win_first[0] = have >= 20 ? 0 : resume_at;
+    st.win_first[1] = have >= Config::NUM_LAYERS ? 0 : resume_at;
+  }
 }
 
 void Dsv41Engine::capture_win_kv(int slot, int num_layers, WinKvSnapshot& dst) const {
@@ -2691,16 +2710,20 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       if (lw20.has_compressor) {
         ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, 0, lw20.comp_wkv, 0, tc, HD, D, true);
         ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, tc, HD, Config::RMS_EPS);
-        ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
-                           comp_slot_off20 + static_cast<size_t>(pos0) * Config::COMP_KV_SLOT_BYTES,
-                           b_comp_lat_, 0, b_cos_[1], tc, HD, pos0, 1);
-        if (lw20.has_indexer_kv) {
-          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw20.idx_wk, 0,
-                           tc, Config::INDEX_HEAD_DIM, HD, true);
+        const int have = cached_entries(slot, pos0, tc, 1), first = pos0 + have, fresh = tc - have;
+        const size_t lat_off = static_cast<size_t>(have) * HD * sizeof(uint16_t);
+        if (fresh > 0) {
+          ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
+                             comp_slot_off20 + static_cast<size_t>(first) * Config::COMP_KV_SLOT_BYTES,
+                             b_comp_lat_, lat_off, b_cos_[1], fresh, HD, first, 1);
+        }
+        if (lw20.has_indexer_kv && fresh > 0) {
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, lat_off, lw20.idx_wk, 0,
+                           fresh, Config::INDEX_HEAD_DIM, HD, true);
           ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src20)],
-                                        idx_k_slot_off20 + static_cast<size_t>(pos0) * Config::IDX_K_SLOT_BYTES,
+                                        idx_k_slot_off20 + static_cast<size_t>(first) * Config::IDX_K_SLOT_BYTES,
                                         b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1],
-                                        tc, pos0, 1, Config::RMS_EPS);
+                                        fresh, first, 1, Config::RMS_EPS);
         }
       }
       if (do_prof) LayerProf::get().attn += prof_ms(*ctx_, ct0);
@@ -3001,7 +3024,7 @@ void Dsv41Engine::shared_attention(int l, const SharedSeq& q, bool tail) {
   size_t win_buf_off = kv_off;
   int win_base = tail ? pos0 : 0;
   if (pos0 > 0 && !tail) {
-    const int hist = std::min(pos0, WIN - 1);
+    const int hist = window_rows(q.slot, l, pos0);
     win_base = pos0 - hist;
     ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_pool, win_off, b_kv_, kv_off, hist, T, HD, win_base, WIN);
     ops_.write_window_kv(*ctx_, win_pool, kv, T, HD, pos0, WIN, win_off);
@@ -5325,16 +5348,20 @@ void Dsv41Engine::step_mixed_yoco(const int* pf_slots, const int32_t* const* pf_
       if (lw20.has_compressor) {
         ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, 0, lw20.comp_wkv, 0, tc, HD, D, true);
         ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, tc, HD, Config::RMS_EPS);
-        ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
-                           comp_slot_off20 + static_cast<size_t>(pos0) * Config::COMP_KV_SLOT_BYTES,
-                           b_comp_lat_, 0, b_cos_[1], tc, HD, pos0, 1);
-        if (lw20.has_indexer_kv) {
-          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw20.idx_wk, 0,
-                           tc, Config::INDEX_HEAD_DIM, HD, true);
+        const int have = cached_entries(slot, pos0, tc, 1), first = pos0 + have, fresh = tc - have;
+        const size_t lat_off = static_cast<size_t>(have) * HD * sizeof(uint16_t);
+        if (fresh > 0) {
+          ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
+                             comp_slot_off20 + static_cast<size_t>(first) * Config::COMP_KV_SLOT_BYTES,
+                             b_comp_lat_, lat_off, b_cos_[1], fresh, HD, first, 1);
+        }
+        if (lw20.has_indexer_kv && fresh > 0) {
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, lat_off, lw20.idx_wk, 0,
+                           fresh, Config::INDEX_HEAD_DIM, HD, true);
           ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src20)],
-                                        idx_k_slot_off20 + static_cast<size_t>(pos0) * Config::IDX_K_SLOT_BYTES,
+                                        idx_k_slot_off20 + static_cast<size_t>(first) * Config::IDX_K_SLOT_BYTES,
                                         b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1],
-                                        tc, pos0, 1, Config::RMS_EPS);
+                                        fresh, first, 1, Config::RMS_EPS);
         }
       }
 

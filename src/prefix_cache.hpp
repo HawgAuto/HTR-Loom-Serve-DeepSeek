@@ -212,6 +212,9 @@ class Dsv41PrefixCache {
   std::vector<int> lookup_disk_candidates(const std::vector<int32_t>& prompt_ids,
                                           int max_prefix_len) const;
 
+  // Tokens at the start of this prompt whose pages are all on disk, with or without a window state.
+  int lookup_disk_pages(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const;
+
   // --- NVMe Tier-2 (O_DIRECT + raw io_uring on 4 KiB-aligned staging buffer) ---
   bool configure_disk_tier(const std::string& dir,
                            size_t max_disk_bytes,
@@ -231,12 +234,14 @@ class Dsv41PrefixCache {
                           const void* boundary_data = nullptr,
                           size_t boundary_bytes = 0);
 
-  // Read a saved prefix into `out_pages` (one per block) and its window state into `out_boundary`. Checks the CRC of
-  // every page. A damaged or missing file is dropped, together with the files that need it, and the call fails.
+  // Read blocks [first_block, prefix_len / 128) into `out_pages`, and the window state at prefix_len into `out_boundary`
+  // if given. Checks the CRC of every page. A damaged or missing file is dropped, together with the files that need it,
+  // and the call fails.
   bool restore_pages_from_disk(const std::vector<int32_t>& prompt_ids,
                                int prefix_len,
                                const std::vector<KvPage128*>& out_pages,
-                               std::vector<uint8_t>* out_boundary = nullptr);
+                               std::vector<uint8_t>* out_boundary = nullptr,
+                               int first_block = 0);
 
   void clear();
   PrefixCacheStats stats() const;

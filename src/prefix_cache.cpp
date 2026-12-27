@@ -702,14 +702,22 @@ int Dsv41PrefixCache::lookup_ram_chain_locked(const std::vector<int32_t>& prompt
 
 int Dsv41PrefixCache::lookup_longest(const std::vector<int32_t>& prompt_ids,
                                      int max_prefix_len) const {
-  std::lock_guard<std::mutex> lk(mu_);
-  // Safe const lookup via const_cast since lookup_ram_chain_locked only mutates LRU when pin_pages=true.
-  const int ram_len = const_cast<Dsv41PrefixCache*>(this)->lookup_ram_chain_locked(
-      prompt_ids, max_prefix_len, nullptr, false);
+  int ram_len = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Const in effect: the lookup only changes the LRU when pin_pages is true.
+    ram_len = const_cast<Dsv41PrefixCache*>(this)->lookup_ram_chain_locked(prompt_ids, max_prefix_len, nullptr, false);
+  }
+  return std::max(ram_len, lookup_disk_pages(prompt_ids, max_prefix_len));
+}
 
-  const auto lens = disk_prefixes_locked(prompt_ids, max_prefix_len);
-  const int disk_len = lens.empty() ? 0 : lens.front();
-  return std::max(ram_len, disk_len);
+int Dsv41PrefixCache::lookup_disk_pages(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
+  if (disk_blocks_.empty() || cap < static_cast<int>(kPrefixBlockSize)) return 0;
+  std::vector<BlockHash> hashes;
+  hash_prefix_blocks(prompt_ids.data(), cap / static_cast<int>(kPrefixBlockSize), kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
+  return disk_chain_blocks_locked(hashes) * static_cast<int>(kPrefixBlockSize);
 }
 
 std::vector<int> Dsv41PrefixCache::lookup_disk_candidates(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const {
@@ -1380,11 +1388,12 @@ bool Dsv41PrefixCache::read_disk_window_locked(const DiskMeta& meta, std::vector
 }
 
 bool Dsv41PrefixCache::restore_pages_from_disk(const std::vector<int32_t>& prompt_ids, int prefix_len,
-                                               const std::vector<KvPage128*>& out_pages, std::vector<uint8_t>* out_boundary) {
+                                               const std::vector<KvPage128*>& out_pages, std::vector<uint8_t>* out_boundary,
+                                               int first_block) {
   constexpr int kBlock = static_cast<int>(kPrefixBlockSize);
   if (prefix_len < kBlock || prefix_len % kBlock != 0 || prefix_len > static_cast<int>(prompt_ids.size())) return false;
   const int num = prefix_len / kBlock;
-  if (static_cast<int>(out_pages.size()) != num || std::find(out_pages.begin(), out_pages.end(), nullptr) != out_pages.end()) return false;
+  if (first_block < 0 || first_block > num || static_cast<int>(out_pages.size()) != num - first_block || std::find(out_pages.begin(), out_pages.end(), nullptr) != out_pages.end()) return false;
 
   struct Run {
     DiskIt file;
@@ -1402,10 +1411,11 @@ bool Dsv41PrefixCache::restore_pages_from_disk(const std::vector<int32_t>& promp
     for (int b = 0; b < num; ++b) {
       const auto it = disk_blocks_.find(DiskKey{(b + 1) * kBlock, hashes[static_cast<size_t>(b)]});
       if (it == disk_blocks_.end()) return false;
+      last = it->second.file;
+      if (b < first_block) continue;
       if (runs.empty() || runs.back().file != it->second.file) runs.push_back(Run{it->second.file, it->second.page, 0, b});
       ++runs.back().count;
     }
-    last = runs.back().file;
     if (out_boundary) {
       const auto w = disk_windows_.find(DiskKey{prefix_len, hashes.back()});
       if (w == disk_windows_.end()) return false;
@@ -1425,14 +1435,14 @@ bool Dsv41PrefixCache::restore_pages_from_disk(const std::vector<int32_t>& promp
     bytes += window->file_bytes;
   }
   for (const Run& r : runs) {
-    if (!read_disk_pages_locked(*r.file, r.page, r.count, out_pages.data() + r.block)) return bad(r.file);
+    if (!read_disk_pages_locked(*r.file, r.page, r.count, out_pages.data() + r.block - first_block)) return bad(r.file);
     bytes += kDiskHeaderAlignedBytes + r.count * kDiskPagePaddedBytes;
   }
   {
     std::lock_guard<std::mutex> lk(mu_);
     touch_disk_chain_locked(out_boundary ? window : last, true);
   }
-  stat_disk_restore_hits_.fetch_add(1, std::memory_order_relaxed);
+  if (!out_pages.empty()) stat_disk_restore_hits_.fetch_add(1, std::memory_order_relaxed);  // window-only reads belong to a later page read
   stat_disk_restore_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   return true;
 }

@@ -89,9 +89,12 @@ class Dsv41Engine {
 
   // Prefix-cached KV page export/import & resume-prefill API (Block-128 KvPage128).
   void export_kv_page(int slot, int block_idx, KvPage128* dst) const;
+  // Load cached pages into a slot. Without `win_snap`, prefill has to continue from `resume_at` (a block start, at least
+  // kReplayTokens before prefix_len): replaying those tokens rebuilds the sliding window, and the cached KV stays as is.
+  static constexpr int kReplayTokens = 128;
   void import_kv_pages(int slot, const std::vector<const KvPage128*>& pages,
                        const int32_t* prefix_tokens, int prefix_len,
-                       const WinKvSnapshot* win_snap);
+                       const WinKvSnapshot* win_snap, int resume_at = -1);
   void capture_win_kv(int slot, int num_layers, WinKvSnapshot& dst) const;
   void prefill_slot_from_prefix(int slot, const int32_t* tokens, int T,
                                 int prefix_len, bool has_full_win40,
@@ -229,8 +232,21 @@ class Dsv41Engine {
  private:
   struct SlotState {
     int cur_pos = 0;
+    // After a resume without a saved window: first position the window holds, for L00..L19 and for L20..L39.
+    int win_first[2] = {0, 0};
+    int cached_kv = 0;  // compressed KV up to here came from the cache; replaying those tokens must not replace it
     std::vector<int64_t> engram_hist; // compressed token IDs for Engram N-gram hashing
   };
+
+  // Earlier window rows a step at `pos` can attend to.
+  int window_rows(int slot, int layer, int pos) const {
+    const int first = slots_[static_cast<size_t>(slot)].win_first[layer < 20 ? 0 : 1];
+    return std::max(0, std::min(pos - first, Config::SLIDING_WINDOW - 1));
+  }
+  // How many of the `count` compressed entries from `first` on are already in place from the cache.
+  int cached_entries(int slot, int first, int count, int cr) const {
+    return std::max(0, std::min(slots_[static_cast<size_t>(slot)].cached_kv / cr - first, count));
+  }
 
   int comp_kv_cap(int kv_src) const {
     return (kv_src < 3) ? (max_comp_cap_ / 2 + 4) : max_comp_cap_;
