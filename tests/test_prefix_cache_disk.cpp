@@ -1,6 +1,7 @@
 // Disk prefix cache: what is written, what comes back, eviction, restarts and damaged files. Needs no GPU or model.
 // Usage: test_prefix_cache_disk [DIR]   (DIR must support O_DIRECT; it is emptied)
 #include "prefix_cache.hpp"
+#include "window_pool.hpp"
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -97,6 +98,33 @@ int main(int argc, char** argv) {
       if (fails > 20) return 1;
     }
     std::printf("  saves=%d refused=%d restores=%d\n", saves, refused, hits); CHECK(refused == 0 && hits > 100, " "); }
+
+  std::puts("[6] windows are written late, and only the newest of a chat");
+  fresh();
+  { struct Snap { int num_layers = 20; std::vector<uint8_t> data; int dspark_layers = 0; std::vector<uint8_t> dspark_data; };
+    using Pool = WindowPool<Snap>; const auto t0 = Pool::Clock::now(); const auto sec = [](int s) { return std::chrono::seconds(s); };
+    Dsv41PrefixCache c(MiB, 1); CHECK(c.configure_disk_tier(dir, 512 * MiB, 1), " "); std::vector<int> wrote;
+    Pool pool; auto reset = [&](size_t room) { pool.configure(room, sec(300)); wrote.clear(); };
+    pool.set_writer([&](const WindowKey& k, const Snap& s) { wrote.push_back(k.prefix_len / B); return c.save_window_to_disk(k.prefix_len, k.digest, s.data.data(), s.data.size()); });
+    auto pages = [&](const Toks& t, int n) { std::vector<KvPage128> p(static_cast<size_t>(n)); std::vector<const KvPage128*> q; for (int b = 0; b < n; ++b) { fill(p[static_cast<size_t>(b)], seed_of(t, (b + 1) * B)); q.push_back(&p[static_cast<size_t>(b)]); } return c.save_pages_to_disk(t, n * B, q); };
+    auto put = [&](const Toks& t, int n, uint64_t turn, int at) { const auto h = c.block_hashes(t, n); Snap s; s.data = window(t, n * B); pool.put_new(WindowKey{n * B, h.back()}, std::move(s), turn, h, t0 + sec(at)); };
+    const Toks t = rnd(r, 60 * B); reset(64 * MiB); CHECK(!pool.next_due(), " ");
+    // Ten turns, a window after each prompt and each reply: only the last turn's two are written, once.
+    for (int k = 1; k <= 10; ++k) { CHECK(pages(t, 5 * k), " "); put(t, 5 * k - 2, static_cast<uint64_t>(k), 10 * k); put(t, 5 * k, static_cast<uint64_t>(k), 10 * k + 5); }
+    CHECK(wrote.empty() && c.lookup_disk_candidates(t, 1 << 30).empty() && c.lookup_disk_pages(t, 1 << 30) == 50 * B, "pages at once, windows not yet");
+    CHECK(pool.next_due() == t0 + sec(400), " "); CHECK(pool.write_idle(t0 + sec(399)) == 0 && pool.write_idle(t0 + sec(402)) == 1 && pool.write_idle(t0 + sec(405)) == 1 && !pool.next_due(), " ");
+    CHECK(pool.write_all() == 0 && load(c, t, 48 * B) == 1 && load(c, t, 50 * B) == 1 && c.lookup_disk_candidates(t, 1 << 30).size() == 2, " ");
+    // The next prompt drops the thinking text, so it leaves the chat after the previous prompt: that turn's reply window goes too.
+    const Toks a = rnd(r, 40 * B); Toks b = a; for (size_t i = 20 * B + 5; i < b.size(); ++i) b[i] ^= 1; reset(64 * MiB);
+    pages(a, 30); pages(b, 35); put(a, 20, 1, 0); put(a, 30, 1, 0); put(b, 35, 2, 0); CHECK(pool.write_all() == 1 && wrote == std::vector<int>{35}, " ");
+    // Two chats do not affect each other; asking the same prompt again still leaves one to write.
+    const Toks x = rnd(r, 20 * B), y = rnd(r, 20 * B); reset(64 * MiB); pages(x, 10); pages(y, 12); put(x, 10, 1, 0); put(y, 12, 2, 0); put(x, 10, 3, 0); CHECK(pool.write_all() == 2, " ");
+    reset(64 * MiB); put(x, 10, 4, 0); const auto before = files(dir); pool.write_all(); CHECK(files(dir) == before, "a window on disk must not be written twice");
+    // Full pool: the oldest goes to disk. Without its pages on disk, a window is not written.
+    reset(700000); std::vector<Toks> many; for (int k = 0; k < 5; ++k) { many.push_back(rnd(r, 9 * B)); pages(many.back(), 8); put(many.back(), 8, static_cast<uint64_t>(k + 1), 0); }
+    CHECK(wrote.size() == 3 && load(c, many[0], 8 * B) == 1 && load(c, many[2], 8 * B) == 1 && c.lookup_disk_candidates(many[3], 1 << 30).empty(), "%zu", wrote.size()); CHECK(pool.used_bytes() <= 700000, " ");
+    CHECK(pool.write_all() == 2 && load(c, many[4], 8 * B) == 1, "shutdown"); const Toks z = rnd(r, 9 * B); put(z, 8, 9, 0); CHECK(pool.write_all() == 0 && !pool.next_due(), " ");
+    CHECK(dir_bytes(dir) == c.disk_used_bytes() && files(dir) == c.disk_num_entries(), " "); }
   fs::remove_all(dir);
   std::printf(fails ? "FAILED (%d)\n" : "PASS\n", fails);
   return fails != 0;

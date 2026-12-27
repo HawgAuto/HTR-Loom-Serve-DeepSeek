@@ -234,6 +234,11 @@ class Dsv41PrefixCache {
                           const void* boundary_data = nullptr,
                           size_t boundary_bytes = 0);
 
+  // Hash of every block of the prefix, the same in every run. Names a window state in save_window_to_disk.
+  std::vector<BlockHash> block_hashes(const std::vector<int32_t>& prompt_ids, int num_blocks) const;
+  // Save the window state at the end of a prefix whose pages are on disk already.
+  bool save_window_to_disk(int prefix_len, const BlockHash& digest, const void* data, size_t bytes);
+
   // Read blocks [first_block, prefix_len / 128) into `out_pages`, and the window state at prefix_len into `out_boundary`
   // if given. Checks the CRC of every page. A damaged or missing file is dropped, together with the files that need it,
   // and the call fails.

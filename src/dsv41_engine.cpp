@@ -554,6 +554,7 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
     const int def_ced = 256;  // Quality-safe default: 128-tok SWA warmup + 128-tok window (4/4 top1=MATCH, cos=0.984..0.993)
     set_ced_tail((e && *e) ? std::atoi(e) : def_ced);
   }
+  l39_shortcut_ = !env_flag_enabled("DSV41_NO_L39_SHORTCUT");
   ced_stash_len_ = 0;
 
   graphs_ready_ = false;
@@ -2830,11 +2831,10 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
     }
   }
 
-  // W3.5-L1: Bit-exact L39 last-token shortcut (cos=1.000000).
+  // L39 last-token shortcut: one token takes the T=1 kernels, so it rounds differently from the full tail.
   // L39 only feeds final_norm/lm_head via token T-1; tokens [0..tail_t-2] only need wkv+rope -> win_kv_pool_[39].
-  static const bool no_l39_sc = env_flag_enabled("DSV41_NO_L39_SHORTCUT");
   const bool use_l39_sc =
-      !no_l39_sc && !dspark_ready() && weights_.head().valid() &&
+      l39_shortcut_ && !dspark_ready() && weights_.head().valid() &&
       n_layers == Config::NUM_LAYERS && tail_t > 1 &&
       fused_mhc_enabled(ops_) && ops_.has_loom_qkv_fused() &&
       aux.has_batch_rope && aux.b_rope_cos_f32[1] && aux.b_rope_sin_f32[1] &&

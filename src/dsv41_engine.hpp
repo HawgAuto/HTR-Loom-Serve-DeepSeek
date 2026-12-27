@@ -369,6 +369,7 @@ class Dsv41Engine {
 
   // CED L20..L39 decoder-tail stash ([kMaxCedTail, HC_DIM] BF16 = 10 MiB)
   int ced_tail_ = 128;
+  bool l39_shortcut_ = true;  // without a draft model, a lone prompt computes only its last token in L39
   int ced_stash_len_ = 0;
   htr::HrxBuffer b_ced_stash_h_;
   htr::HrxBuffer b_ced_stash_pre_;

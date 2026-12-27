@@ -1336,6 +1336,37 @@ bool Dsv41PrefixCache::save_pages_to_disk(const std::vector<int32_t>& prompt_ids
   return true;
 }
 
+std::vector<BlockHash> Dsv41PrefixCache::block_hashes(const std::vector<int32_t>& prompt_ids, int num_blocks) const {
+  uint64_t mask;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    mask = hash_mask_;
+  }
+  std::vector<BlockHash> hashes;
+  num_blocks = std::min(num_blocks, static_cast<int>(prompt_ids.size() / kPrefixBlockSize));
+  if (num_blocks > 0) hash_prefix_blocks(prompt_ids.data(), num_blocks, kDiskEpoch, mask, hashes, nullptr);
+  return hashes;
+}
+
+bool Dsv41PrefixCache::save_window_to_disk(int prefix_len, const BlockHash& digest, const void* data, size_t bytes) {
+  if (!data || bytes == 0) return false;
+  std::lock_guard<std::mutex> dlk(disk_io_mu_);
+  const DiskKey key{prefix_len, digest};
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (disk_dir_.empty() || disk_max_bytes_ == 0 || !staging_buf_) return false;
+    if (disk_windows_.count(key)) return true;
+    if (!disk_blocks_.count(key)) return false;
+    if (!make_disk_room_locked(kDiskHeaderAlignedBytes + align_up_4k(bytes), key)) return false;
+  }
+  DiskMeta m;
+  m.window = true;
+  m.parent = m.key = key;
+  if (!write_disk_file_locked(std::move(m), nullptr, data, bytes)) return false;
+  stat_disk_saves_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
 bool Dsv41PrefixCache::read_disk_pages_locked(const DiskMeta& meta, uint32_t first, uint32_t count, KvPage128* const* out) {
   const int fd = open_disk_file(meta.path, O_RDONLY);
   if (fd < 0) return false;

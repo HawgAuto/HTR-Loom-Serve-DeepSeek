@@ -1180,10 +1180,22 @@ int main(int argc, char** argv) {
         engine.decode_batch(&b, &tok, 1, out.data() + (lens.size() + static_cast<size_t>(b)) * row);
       }
     };
-    const auto t0 = Clock::now();
-    for (int b = 0; b < n; ++b) engine.prefill_slot(b, ptrs[static_cast<size_t>(b)], lens[static_cast<size_t>(b)], alone.data() + static_cast<size_t>(b) * row);
-    const double alone_ms = ms_since(t0);
-    decode_one(alone);
+    auto run_alone = [&](std::vector<float>& out) {
+      const auto t0 = Clock::now();
+      for (int b = 0; b < n; ++b) engine.prefill_slot(b, ptrs[static_cast<size_t>(b)], lens[static_cast<size_t>(b)], out.data() + static_cast<size_t>(b) * row);
+      const double ms = ms_since(t0);
+      decode_one(out);
+      return ms;
+    };
+    // Without a draft model, a lone prompt computes only its last token in L39, which rounds differently.
+    // Compare that with the full layer on its own, so that sharing steps can be held to exact bits.
+    const bool shortcut = engine.l39_shortcut_ && !engine.dspark_ready();
+    std::vector<float> quick(shortcut ? alone.size() : 0);
+    double alone_ms = shortcut ? run_alone(quick) : 0.0;
+    engine.l39_shortcut_ = false;
+    const double full_ms = run_alone(alone);
+    engine.l39_shortcut_ = shortcut;
+    if (!shortcut) alone_ms = full_ms;
     const auto t1 = Clock::now();
     engine.prefill_batch_slots(slots.data(), ptrs.data(), lens.data(), n, shared.data());
     const double shared_ms = ms_since(t1);
@@ -1192,9 +1204,7 @@ int main(int argc, char** argv) {
     decode_one(shared);
     for (size_t i = 0; i < 2 * lens.size(); ++i) {
       const float *x = alone.data() + i * row, *y = shared.data() + i * row;
-      // Without a draft model, a lone prompt longer than the tail computes only its last token in L39, which rounds differently.
-      const bool exact = engine.dspark_ready() || lens[i % lens.size()] <= engine.prefill_tail_len();
-      if (std::memcmp(x, y, row * sizeof(float)) == 0 || (!exact && compare_f32(y, x, V).cos > 0.9999)) continue;
+      if (std::memcmp(x, y, row * sizeof(float)) == 0) continue;
       std::printf("  [FAIL %s] prompt %zu (%d tokens)%s: cos=%.6f\n", label, i % lens.size(), lens[i % lens.size()],
                   i < lens.size() ? "" : ", next token", compare_f32(y, x, V).cos);
       ok = false;
@@ -1202,6 +1212,19 @@ int main(int argc, char** argv) {
     if (!ok) ++failures;
     std::printf("[%s] %d prompts, %d tokens: alone %.0f ms, shared %.0f ms (%.2fx) -> %s\n", label, n, total, alone_ms, shared_ms,
                 alone_ms / shared_ms, ok ? "PASS" : "FAIL");
+    if (shortcut) {
+      double min_cos = 1.0, max_kl = 0.0;
+      int wrong_top = 0;
+      for (size_t i = 0; i < 2 * lens.size(); ++i) {
+        const float *x = alone.data() + i * row, *q = quick.data() + i * row;
+        min_cos = std::min(min_cos, compare_f32(q, x, V).cos);
+        max_kl = std::max(max_kl, kl_f32(x, q, V));
+        wrong_top += argmax_vec(x, V) != argmax_vec(q, V);
+      }
+      const bool pass = min_cos > 0.990 && max_kl < 0.001 && wrong_top == 0;  // limits of TEST 3A
+      if (!pass) ++failures;
+      std::printf("[%s-L39] last token only vs all of L39: min_cos=%.7f max_kl=%.7f wrong_top=%d -> %s\n", label, min_cos, max_kl, wrong_top, pass ? "PASS" : "FAIL");
+    }
   };
   run_shared_prefill_test("TEST 6C", std::vector<int>(8, 35));  // odd length: the compressor carries half a pair over
   run_shared_prefill_test("TEST 6D", std::vector<int>(16, 65));
