@@ -48,7 +48,7 @@ Single requests generate up to 512 tokens; the suite is 8 prompts of up to 256 t
 | Prefill, 2,048 tokens | 1,901 ms (1,077 tok/s) | 1,913 ms (1,071 tok/s) |
 | Prefill, 4,096 tokens | 3,349 ms (1,223 tok/s) | 3,467 ms (1,181 tok/s) |
 
-## Short-prefill optimization, unreleased after `53f8c66`
+## Short-prompt prefill, before and after (in 0.0.6)
 
 Model: `DeepSeek-V4.1-Flash-1214-HTR-W1.1`. These are single-prompt FP16 engine timings, not HTTP latency or batched aggregate throughput. Engram and drafting are off, prefix reuse is absent, decoder tail remains 256, max prefill chunk is 4,096. The paired harness calls the release engine's `prefill_slot`, alternating the old and new paths in one process on the same text; it does not alter GPU submission. Each row is the median of 14 measured prompts after warmup. Do not compare these absolute rates with a different prompt corpus.
 
@@ -85,7 +85,7 @@ Short-prompt processing still does not reach long-prompt throughput. The measure
 
 Shortening the decoder tail to 128 was also tested, but is **not enabled**: it saves additional time by doing less model work and changes the output distribution. In the 58-prompt 512-token sample, loss was 1.3179 with tail 128 versus 1.3060 with tail 256 and 1.2961 with all layers. That tradeoff is separate from the kernel gains above.
 
-## Short prompts prefilled together, unreleased
+## Short prompts prefilled together (in 0.0.6)
 
 `DeepSeek-V4.1-Flash-1214-HTR-W1.1`, FP16. Engine timings use real text (synthetic tokens in `TEST 6D`), the best of 3 runs, Engram and drafting on, max prefill chunk 4,096. "Alone" runs the same prompts one after another.
 
@@ -108,7 +108,7 @@ Through the HTTP server with the prefix cache on (`--max-seqs 8`), all chats sen
 | 8 with 30 lines of context | 4,093 ms | 2,340 ms |
 | 1 with 30 lines of context | 514 ms | 512 ms |
 
-## Decode attention, unreleased
+## Decode attention, before and after (in 0.0.6)
 
 Engine step times with about 600 tokens of history per chat, on `DeepSeek-V4.1-Flash-1214-HTR-W1.1`. Real text, Engram off, median of 30 steps, before and after on the same text. Drafting time is not included.
 
