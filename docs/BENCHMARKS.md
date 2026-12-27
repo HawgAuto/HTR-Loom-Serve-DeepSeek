@@ -9,7 +9,44 @@ Before comparing numbers:
 - **Prefill uses the default shortened tail** (`ced_tail=256`), which is an approximation. `DSV41_CED_TAIL=0` runs all 40 layers over the whole prompt.
 - **Results are for a warmed-up machine.** Right after a cold load the SSD can be far slower; see [First requests after a cold start](#first-requests-after-a-cold-start).
 
-The charts in the main README are drawn from the 1.65 bpw tables by [`assets/charts.py`](../assets/charts.py).
+The charts in the main README are drawn from the [version 0.0.6](#version-006) tables by [`assets/charts.py`](../assets/charts.py).
+
+## Version 0.0.6
+
+Measured on 2026-12-26 with Engram on. **Every number is the best round**, out of 4 for 1.55 bpw and 3 for 1.65 bpw. The test SSD had slow spells: in the 34 requests that ran more than 30% below their best, its reads averaged 41 to 137 ms, against a median of 2 ms in the other 113. Those requests ran at 7 to 35 tok/s, so expect similar drops on a drive that stalls.
+
+### HTTP server, one request at a time
+
+Server flags: `--max-seq-len 1048576 --max-seqs 2 --max-prefill-t 2048 --engram-cache-mib 1024 --prefix-cache-mib 256 --kv-cache-gb 32 --dspark-k 5`. Speeds are end to end, prefill included. Above temperature 0 the text differs between rounds, so the best round also reflects text that was easier to draft.
+
+| Workload | 1.55 bpw | 1.65 bpw |
+|---|---:|---:|
+| Python code, greedy | 53.1 tok/s | 52.7 tok/s |
+| Python code, temperature 1.0 | 48.1 tok/s | 52.8 tok/s |
+| 8-prompt suite, greedy | 43.8 tok/s | 42.0 tok/s |
+| 8-prompt suite, temperature 1.0 | 41.6 tok/s | 40.2 tok/s |
+| Technical explanation, greedy | 40.9 tok/s | 44.5 tok/s |
+| Reasoning, temperature 0.6 | 38.5 tok/s | 35.8 tok/s |
+| Creative prose, temperature 0.7 | 27.1 tok/s | 25.7 tok/s |
+| No drafting (engine test, 1 sequence) | 27.9 tok/s | 27.3 tok/s |
+
+Single requests generate up to 512 tokens; the suite is 8 prompts of up to 256 tokens each.
+
+### Batched decode and prefill
+
+`test_dsv41_batch_graph` and `bench_prefill_depths`, 512 MiB Engram cache, no draft model, `ced_tail=256`. The rows for 16 and 32 sequences pick the next token on the GPU.
+
+| Test | 1.55 bpw | 1.65 bpw |
+|---|---:|---:|
+| Decode, 1 sequence | 35.9 ms (27.9 tok/s) | 36.6 ms (27.3 tok/s) |
+| Decode, 4 sequences | 59.0 ms (67.8 tok/s) | 60.0 ms (66.6 tok/s) |
+| Decode, 8 sequences | 81.9 ms (97.6 tok/s) | 83.8 ms (95.5 tok/s) |
+| Decode, 16 sequences | 122.4 ms (130.8 tok/s) | 126.1 ms (126.9 tok/s) |
+| Decode, 32 sequences | 197.4 ms (162.1 tok/s) | 210.7 ms (151.9 tok/s) |
+| Prefill, 512 tokens | 772 ms (663 tok/s) | 827 ms (619 tok/s) |
+| Prefill, 1,024 tokens | 1,166 ms (878 tok/s) | 1,193 ms (858 tok/s) |
+| Prefill, 2,048 tokens | 1,901 ms (1,077 tok/s) | 1,913 ms (1,071 tok/s) |
+| Prefill, 4,096 tokens | 3,349 ms (1,223 tok/s) | 3,467 ms (1,181 tok/s) |
 
 ## Short-prefill optimization, unreleased after `53f8c66`
 

@@ -10,18 +10,18 @@ There is no Docker, PyTorch or Python in the serving path. The GPU kernels are w
 
 ## Performance
 
-Measured on a GMKtec EVO-X2 with default clocks.
+Version 0.0.6 on a GMKtec EVO-X2 with default clocks. Each bar is the best of 4 rounds (1.55 bpw) or 3 rounds (1.65 bpw), because the test SSD sometimes slows down sharply; [the benchmarks page](docs/BENCHMARKS.md#version-006) shows what that does to speed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/workloads-dark.svg">
-  <img src="assets/workloads-light.svg" alt="End-to-end tokens per second by workload: Python code 52.3, 8-prompt suite 39.8 greedy and 37.5 at temperature 1.0, technical explanation 37.0, reasoning 33.8, creative prose 25.3; 27.0 without drafting" width="100%">
+  <img src="assets/workloads-light.svg" alt="End-to-end tokens per second at 1.55 and 1.65 bpw: Python code, greedy, 53.1 and 52.7; Python code, temperature 1.0, 48.1 and 52.8; 8-prompt suite, greedy, 43.8 and 42.0; 8-prompt suite, temperature 1.0, 41.6 and 40.2; Technical explanation, greedy, 40.9 and 44.5; Reasoning, temperature 0.6, 38.5 and 35.8; Creative prose, temperature 0.7, 27.1 and 25.7; without drafting 27.9 and 27.3" width="100%">
 </picture>
 
 Speculative decoding helps most on predictable text such as code. On creative prose it was slightly slower than running without a draft.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/scaling-dark.svg">
-  <img src="assets/scaling-light.svg" alt="Batched decode rises from 28 tokens per second for 1 sequence to 163 for 32; prefill rises from 608 tokens per second at 512 tokens to 1,161 at 4,096" width="100%">
+  <img src="assets/scaling-light.svg" alt="Batched decode at 1.55 bpw rises from 28 tokens per second for 1 sequence to 162 for 32, and at 1.65 bpw from 27 to 152; prefill from 512 to 4,096 tokens rises from 663 to 1,223 at 1.55 bpw and from 619 to 1,181 at 1.65 bpw" width="100%">
 </picture>
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the full tables and test conditions.
