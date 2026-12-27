@@ -50,7 +50,7 @@ These are the useful ones. The source reads many more switches for kernel debugg
 | `DSV41_ENGRAM_PACKED_LM4` | `1` | Keep cached rows packed (144 bytes, not 512) |
 | `DSV41_ENGRAM_CACHE_POLICY` | `wtinylfu` | `lru` uses a plain LRU cache |
 | `DSV41_ENGRAM_L14_PCT` | `40` | Share of the Engram cache given to layer 14 |
-| `DSV41_ENABLE_NPU` | `0` | `1` runs shared experts on the XDNA2 NPU during prefill (build with `make xdna`). About 4-5% faster on 2K-token prompts, but it uses INT8, so the output can differ from the GPU's. The same prompt can also give different text after an idle spell, because the GPU does this work while the NPU wakes up |
+| `DSV41_ENABLE_NPU` | `0` | `1` runs shared experts on the XDNA2 NPU during prefill (the release package includes the NPU kernels; source builds need `make xdna`). About 4-5% faster on 2K-token prompts, but it uses INT8, so the output can differ from the GPU's. The same prompt can also give different text after an idle spell, because the GPU does this work while the NPU wakes up |
 | `DSV41_NPU_SH_MIN_T` | `512` | Shortest prefill sent to the NPU |
 | `DSV41_NPU_KEEP_AWAKE_S` | `30` | Seconds to keep the NPU awake after the last request. `0` leaves it to the driver, and prompts then wait for the NPU to wake up |
 | `DSV41_EMBED_SSD_CACHE` | `1` | `0` keeps the whole embedding table in RAM (about 1.1 GiB more) |

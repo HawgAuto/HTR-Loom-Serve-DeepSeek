@@ -234,11 +234,11 @@ DIST_NAME   := HTR-Loom-Serve-DeepSeek-v$(VERSION)-linux-x86_64-$(GPU_ARCH)
 DIST_DIR    := dist/$(DIST_NAME)
 HRX_EXT     := $(HRX_ROOT)/bazel-$(notdir $(realpath $(HRX_ROOT)))/external
 
-dist: all $(BUILD)/engram_meta.bin
+dist: all xdna $(BUILD)/engram_meta.bin
 	rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)/build $(DIST_DIR)/licenses
 	$(CXX) $(CXXFLAGS) -s $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) -L$(HRX_LIB) -Wl,-rpath,'$$ORIGIN' -lhrx -lpthread -lm -o $(DIST_DIR)/build/dsv41-loom-serve
 	install -m 755 $(HRX_LIB)/libhrx.so $(DIST_DIR)/build/
-	install -m 644 $(ALL_HSACOS) $(BUILD)/engram_meta.bin $(DIST_DIR)/build/
+	install -m 644 $(ALL_HSACOS) $(XDNA_BINS) $(BUILD)/engram_meta.bin $(DIST_DIR)/build/
 	install -m 644 README.md CHANGELOG.md LICENSE VERSION $(DIST_DIR)/
 	install -m 644 $(HRX_ROOT)/LICENSE $(DIST_DIR)/licenses/LICENSE.hrx-system
 	install -m 644 $(HRX_EXT)/+http_archive+libbacktrace/LICENSE $(DIST_DIR)/licenses/LICENSE.libbacktrace
