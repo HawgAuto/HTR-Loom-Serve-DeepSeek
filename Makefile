@@ -165,6 +165,7 @@ tests: \
 	$(BUILD)/test_dsv41_vision \
 	$(BUILD)/test_prefill_rope_batch \
 	$(BUILD)/bench_prefill_depths \
+	$(BUILD)/test_prefix_cache_disk \
 	$(BUILD)/bench_decode
 
 $(BUILD)/dsv41-loom-serve: $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) | $(BUILD)
@@ -205,6 +206,9 @@ $(BUILD)/convert_engram_fp8_to_lm4: tools/convert_engram_fp8_to_lm4.cpp | $(BUIL
 
 $(BUILD)/bench_decode: tests/bench_decode.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_prefix_cache_disk: tests/test_prefix_cache_disk.cpp $(BUILD)/prefix_cache.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
 
 $(BUILD)/bench_prefill_depths: tests/bench_prefill_depths.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@

@@ -49,7 +49,8 @@ inline constexpr size_t kPageBmwBytes =
 inline constexpr size_t kKvPage128Bytes = kPageRawKvBytes + kPageBmwBytes;  // 115,280 B
 
 inline constexpr size_t kDiskAlign = 4096;
-inline constexpr size_t kDiskHeaderAlignedBytes = kDiskAlign;  // 4,096 B (holds 96 B DiskHeader)
+inline constexpr size_t kDiskHeaderAlignedBytes = kDiskAlign;  // 4,096 B (holds one DiskHead)
+inline constexpr size_t kDiskPagesPerFile = 128;  // 16K tokens, 14.5 MiB
 inline constexpr size_t kDiskPagePaddedBytes =
     ((kKvPage128Bytes + kDiskAlign - 1) / kDiskAlign) * kDiskAlign;  // 118,784 B (29 * 4 KiB)
 
@@ -148,7 +149,7 @@ uint32_t crc32c_checksum(const void* data, size_t len, uint32_t init = 0) noexce
 
 class Dsv41PrefixCache {
  public:
-  static constexpr uint32_t kDiskVersion = 2;
+  static constexpr uint32_t kDiskVersion = 3;
   static constexpr uint32_t kStateVersion = 4;  // DSV4.1 COMP=288, IDX=68, BMW=272
   static constexpr size_t kDefaultStagingBytes = 4ULL * 1024 * 1024;  // 4 MiB aligned staging buffer
   static constexpr size_t kSlabPages = 145;  // ~16 MiB per slab (145 * 115,280 = 16.7 MiB)
@@ -206,7 +207,7 @@ class Dsv41PrefixCache {
                                             std::vector<KvPageHandle>* out_pinned = nullptr,
                                             bool check_disk = true);
 
-  // Return all matching NVMe Tier-2 prefix lengths <= min(prompt_ids.size()-1, max_prefix_len)
+  // Return all prefix lengths on disk that have a window state and are <= min(prompt_ids.size()-1, max_prefix_len)
   // in descending order (longest first).
   std::vector<int> lookup_disk_candidates(const std::vector<int32_t>& prompt_ids,
                                           int max_prefix_len) const;
@@ -223,16 +224,15 @@ class Dsv41PrefixCache {
   bool disk_uring_ready() const;
   bool disk_fixed_buf_ready() const;
 
-  // Persist `pages` (len = prefix_len / 128) + optional opaque boundary bytes (e.g. win_kv/carry)
-  // via O_DIRECT + io_uring. Header and every page are padded to 4 KiB multiples.
+  // Save the prefix and the sliding-window state at its end. Blocks already on disk are not written again.
   bool save_pages_to_disk(const std::vector<int32_t>& prompt_ids,
                           int prefix_len,
                           const std::vector<const KvPage128*>& pages,
                           const void* boundary_data = nullptr,
                           size_t boundary_bytes = 0);
 
-  // Restore `prefix_len / 128` pages from Tier-2 into caller-provided `pages` buffers (or newly
-  // allocated pool handles if out_handles != nullptr). Verifies CRC32C header + strides + model_fp.
+  // Read a saved prefix into `out_pages` (one per block) and its window state into `out_boundary`. Checks the CRC of
+  // every page. A damaged or missing file is dropped, together with the files that need it, and the call fails.
   bool restore_pages_from_disk(const std::vector<int32_t>& prompt_ids,
                                int prefix_len,
                                const std::vector<KvPage128*>& out_pages,
@@ -292,10 +292,17 @@ class Dsv41PrefixCache {
   };
 
   struct DiskMeta {
-    DiskKey key;
+    bool window = false;
+    DiskKey key;                     // window: the block it belongs to; pages: the last block
+    DiskKey parent;                  // block this file needs (prefix_len 0 = none)
+    std::vector<BlockHash> digests;  // one per page
     std::string path;
     size_t file_bytes = 0;
-    size_t boundary_bytes = 0;
+  };
+  using DiskIt = std::list<DiskMeta>::iterator;
+  struct DiskLoc {
+    DiskIt file;
+    uint32_t page = 0;
   };
 
   struct SlotRec {
@@ -355,10 +362,19 @@ class Dsv41PrefixCache {
   bool ensure_disk_io_locked(size_t staging_bytes);
   void free_disk_io_locked();
   bool exec_disk_uring_spans_locked(int fd, bool is_write, const IoSpan* spans, size_t n);
-  bool read_disk_header_odirect_locked(const std::string& path, void* out_hdr96, uint64_t* out_fsz);
-  void remove_disk_entry_locked(std::list<DiskMeta>::iterator it, bool unlink_file);
-  void evict_disk_to_fit_locked(size_t needed);
-  std::string make_disk_path(const std::string& dir, const DiskKey& key) const;
+  int open_disk_file(const std::string& path, int flags) const;
+  bool write_disk_file_locked(DiskMeta meta, const KvPage128* const* pages, const void* window, size_t window_bytes);
+  bool read_disk_pages_locked(const DiskMeta& meta, uint32_t first, uint32_t count, KvPage128* const* out);
+  bool read_disk_window_locked(const DiskMeta& meta, std::vector<uint8_t>& out);
+  void add_disk_file_locked(DiskMeta meta, bool newest);
+  void remove_disk_file_locked(DiskIt it);
+  void drop_disk_file_and_orphans_locked(DiskIt it);
+  void drop_disk_orphans_locked();
+  void touch_disk_chain_locked(DiskIt it, bool save_time);
+  bool make_disk_room_locked(size_t needed, const DiskKey& keep);
+  int disk_chain_blocks_locked(const std::vector<BlockHash>& hashes) const;
+  std::vector<int> disk_prefixes_locked(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const;
+  std::string make_disk_path(const std::string& dir, const DiskMeta& meta) const;
 
   mutable std::mutex mu_;
   size_t max_bytes_ = 0;
@@ -385,9 +401,11 @@ class Dsv41PrefixCache {
   size_t disk_used_bytes_ = 0;
   uint64_t disk_model_fp_ = 0;
   bool strict_odirect_ = true;
+  // Newest first. A file is always ahead of the files that need it, so the oldest can be removed on its own.
+  // Changed only while holding both disk_io_mu_ and mu_.
   std::list<DiskMeta> disk_lru_;
-  std::unordered_map<DiskKey, std::list<DiskMeta>::iterator, DiskKeyHash> disk_index_;
-  std::map<int, size_t> disk_len_counts_;
+  std::unordered_map<DiskKey, DiskLoc, DiskKeyHash> disk_blocks_;
+  std::unordered_map<DiskKey, DiskIt, DiskKeyHash> disk_windows_;
   uint8_t* staging_buf_ = nullptr;
   size_t staging_bytes_ = 0;
   UringCtx disk_uring_{};
