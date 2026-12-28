@@ -644,13 +644,71 @@ bool Dsv41Scheduler::configure_kv_disk_cache(const std::string& dir, size_t max_
   return true;
 }
 
+inline uint64_t splitmix64_step(uint64_t x) noexcept {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+// Fast 128-bit content digest over PreparedVisionPatches (dimensions + token_types + BF16 pixels).
+inline std::pair<uint64_t, uint64_t> hash_vision_patches_128(const PreparedVisionPatches& p) noexcept {
+  uint64_t h0 = 0x243F6A8885A308D3ULL;
+  uint64_t h1 = 0x13198A2E03707344ULL;
+  auto mix_u64 = [&](uint64_t v) noexcept {
+    h0 = splitmix64_step(h0 ^ v);
+    h1 = splitmix64_step(h1 ^ (v * 0x9E3779B97F4A7C15ULL + h0));
+  };
+  mix_u64((static_cast<uint64_t>(static_cast<uint32_t>(p.n_vit_h)) << 32) |
+          static_cast<uint32_t>(p.n_vit_w));
+  mix_u64((static_cast<uint64_t>(static_cast<uint32_t>(p.n_llm_h)) << 32) |
+          static_cast<uint32_t>(p.n_llm_w));
+  mix_u64(static_cast<uint64_t>(p.token_types.size()));
+  mix_u64(static_cast<uint64_t>(p.patches_pad.size()));
+
+  const uint8_t* tb = reinterpret_cast<const uint8_t*>(p.token_types.data());
+  const size_t tn = p.token_types.size();
+  for (size_t i = 0; i + 8 <= tn; i += 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, tb + i, 8);
+    mix_u64(w);
+  }
+  if (tn & 7u) {
+    uint64_t w = 0;
+    std::memcpy(&w, tb + (tn & ~size_t(7u)), tn & 7u);
+    mix_u64(w ^ 0xA5A5A5A5A5A5A5A5ULL);
+  }
+
+  const uint8_t* pb = reinterpret_cast<const uint8_t*>(p.patches_pad.data());
+  const size_t pn = p.patches_pad.size() * sizeof(uint16_t);
+  for (size_t i = 0; i + 8 <= pn; i += 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, pb + i, 8);
+    mix_u64(w);
+  }
+  if (pn & 7u) {
+    uint64_t w = 0;
+    std::memcpy(&w, pb + (pn & ~size_t(7u)), pn & 7u);
+    mix_u64(w ^ 0x5A5A5A5A5A5A5A5AULL);
+  }
+  return {h0, h1};
+}
+
+// Strictly negative synthetic cache token ID (bit 31 = 1) so it never collides with vocab [0..129279].
+inline int32_t vision_cache_token_id(uint64_t h0, uint64_t h1, size_t offset_in_img) noexcept {
+  const uint64_t m = splitmix64_step(h0 ^ (static_cast<uint64_t>(offset_in_img) * 0x9E3779B97F4A7C15ULL)) ^
+                     splitmix64_step(h1 + static_cast<uint64_t>(offset_in_img));
+  return static_cast<int32_t>(0x80000000u | static_cast<uint32_t>(m & 0x7FFFFFFFu));
+}
+
 // Loads as much of the prompt as possible from the cache and returns the position prefill continues from. Pages come from
 // RAM, then disk. The sliding window comes from a saved state, or is rebuilt by replaying the last cached tokens.
 int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, bool& out_has_full_win40) {
   constexpr int kBlock = static_cast<int>(kPrefixBlockSize);
   out_has_full_win40 = false;
   if (!prefix_cache_ || !prefix_cache_->enabled()) return 0;
-  const auto& ids = job->req.prompt_ids;
+  const auto& ids = job->cache_prompt_ids.empty() ? job->req.prompt_ids : job->cache_prompt_ids;
+  if (ids.size() != job->req.prompt_ids.size()) return 0;
   const int T = static_cast<int>(ids.size());
   if (T < kBlock + 1) return 0;
   const auto t0 = std::chrono::steady_clock::now();
@@ -720,7 +778,7 @@ int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, b
     }
     if (!dst.empty() && !prefix_cache_->restore_pages_from_disk(ids, blocks * kBlock, dst, nullptr, from_ram)) continue;
 
-    eng_.import_kv_pages(job->slot, src, ids.data(), blocks * kBlock, use_window ? &window : nullptr, resume_at);
+    eng_.import_kv_pages(job->slot, src, job->req.prompt_ids.data(), blocks * kBlock, use_window ? &window : nullptr, resume_at);
     out_has_full_win40 = use_window && window.num_layers >= Config::NUM_LAYERS;
     if (!dst.empty()) prefix_cache_->insert_pages(ids, static_cast<int>(use.size()) * kBlock, use);
     if (use_window && window_from_disk) windows_.put_saved(WindowKey{window_at, hashes[static_cast<size_t>(window_at / kBlock - 1)]}, std::move(window));
@@ -1855,33 +1913,46 @@ void Dsv41Scheduler::worker_loop() {
         bool has_full_win40 = false;
         int cached_n = 0;
 
-        // Image prompts skip the prefix cache: every image token has the same ID, so two different
-        // pictures would look like the same prefix.
+        // Content-hashed multimodal prefix cache + cached-image ViT skip:
+        // Replace each image span with deterministic negative hash IDs derived from its
+        // PreparedVisionPatches so distinct images never collide, while follow-up turns in
+        // image-bearing chats hit the full KV prefix cache and skip GPU ViT on cached images.
         if (!job->req.image_patches.empty()) {
-          std::vector<EncodedVisionImage> enc_imgs;
-          try {
-            enc_imgs = eng_.encode_vision_patches(job->req.image_patches);
-          } catch (const std::exception& ex) {
-            std::fprintf(stderr, "[Vision] image encode error: %s\n", ex.what());
-            eng_.reset_slot(job->slot);
-            finish_job(job, "error");
-            free_slots.push_back(job->slot);
-            return;
-          }
           constexpr int32_t kImgId = Config::IMAGE_TOKEN_ID;
+          struct ImageSpan {
+            size_t patch_idx = 0;
+            int start_pos = 0;
+            int end_pos = 0;
+          };
           std::vector<int32_t> exp_ids;
           std::vector<int8_t> exp_types;
-          exp_ids.reserve(job->req.prompt_ids.size() + enc_imgs.size() * 512);
+          std::vector<int32_t> cache_ids;
+          std::vector<ImageSpan> spans;
+          size_t est_extra = 0;
+          for (const auto& p : job->req.image_patches) est_extra += p.token_types.size();
+          exp_ids.reserve(job->req.prompt_ids.size() + est_extra);
           exp_types.reserve(exp_ids.capacity());
+          cache_ids.reserve(exp_ids.capacity());
+          spans.reserve(job->req.image_patches.size());
+
           size_t ii = 0;
           for (int32_t tid : job->req.prompt_ids) {
-            if (tid == kImgId && ii < enc_imgs.size()) {
-              const auto& tt = enc_imgs[ii++].token_types;
+            if (tid == kImgId && ii < job->req.image_patches.size()) {
+              const auto& patch = job->req.image_patches[ii];
+              const auto& tt = patch.token_types;
+              const int sp0 = static_cast<int>(exp_ids.size());
               exp_ids.insert(exp_ids.end(), tt.size(), kImgId);
               exp_types.insert(exp_types.end(), tt.begin(), tt.end());
+              const auto [h0, h1] = hash_vision_patches_128(patch);
+              for (size_t k = 0; k < tt.size(); ++k) {
+                cache_ids.push_back(vision_cache_token_id(h0, h1, k));
+              }
+              spans.push_back(ImageSpan{ii, sp0, static_cast<int>(exp_ids.size())});
+              ++ii;
             } else {
               exp_ids.push_back(tid);
               exp_types.push_back(static_cast<int8_t>(VlTokenType::Text));
+              cache_ids.push_back(tid);
             }
           }
           const int vl_n = static_cast<int>(exp_ids.size());
@@ -1892,19 +1963,87 @@ void Dsv41Scheduler::worker_loop() {
             return;
           }
           job->req.prompt_ids = std::move(exp_ids);
+          job->cache_prompt_ids = std::move(cache_ids);
+
+          if (use_pc) {
+            cached_n = lookup_and_restore_prefix(job, has_full_win40);
+          }
+          if (cached_n == 0) {
+            eng_.reset_slot(job->slot);
+          }
+
+          // Only run GPU ViT (and on-demand vision.safetensors load) for images extending past cached_n.
+          std::vector<size_t> uncached_spans;
+          std::vector<PreparedVisionPatches> to_encode;
+          uncached_spans.reserve(spans.size());
+          to_encode.reserve(spans.size());
+          for (size_t si = 0; si < spans.size(); ++si) {
+            if (spans[si].end_pos > cached_n) {
+              uncached_spans.push_back(si);
+              to_encode.push_back(std::move(job->req.image_patches[spans[si].patch_idx]));
+            }
+          }
+          job->req.image_patches.clear();
+
+          std::vector<EncodedVisionImage> enc_subset;
+          if (!to_encode.empty()) {
+            try {
+              enc_subset = eng_.encode_vision_patches(to_encode);
+            } catch (const std::exception& ex) {
+              std::fprintf(stderr, "[Vision] image encode error: %s\n", ex.what());
+              eng_.reset_slot(job->slot);
+              finish_job(job, "error");
+              free_slots.push_back(job->slot);
+              return;
+            }
+          }
+          std::vector<const EncodedVisionImage*> img_ptrs(spans.size(), nullptr);
+          for (size_t k = 0; k < uncached_spans.size(); ++k) {
+            img_ptrs[uncached_spans[k]] = &enc_subset[k];
+          }
+
           w_logits.resize(V);
-          eng_.prefill_slot_vl(job->slot, job->req.prompt_ids.data(), exp_types.data(),
-                               enc_imgs, vl_n, w_logits.data(), job->req.cancelled);
+          WinKvSnapshot enc_win20;
+          WinKvSnapshot end_win;
+          int enc_ckpt = -1;
+          if (use_pc) {
+            const int eff_ced_tail = eng_.dspark_ready()
+                                         ? std::max(eng_.ced_tail(), Config::SLIDING_WINDOW)
+                                         : eng_.ced_tail();
+            if (vl_n >= eff_ced_tail + static_cast<int>(kPrefixBlockSize)) {
+              const int cand = ((vl_n - eff_ced_tail) / static_cast<int>(kPrefixBlockSize)) *
+                               static_cast<int>(kPrefixBlockSize);
+              if (cand > cached_n) enc_ckpt = cand;
+            }
+          }
+          const bool want_end_win = use_pc && ((vl_n % static_cast<int>(kPrefixBlockSize)) == 0);
+          eng_.prefill_slot_vl_from_prefix(
+              job->slot, job->req.prompt_ids.data(), exp_types.data(),
+              img_ptrs, vl_n, cached_n, has_full_win40,
+              w_logits.data(), job->req.cancelled,
+              enc_ckpt, (enc_ckpt > 0 ? &enc_win20 : nullptr),
+              (want_end_win ? &end_win : nullptr));
           const auto t_pf1 = std::chrono::steady_clock::now();
           job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
-          job->stats.cached_tokens = 0;
+          job->stats.cached_tokens = cached_n;
           job->stats.prompt_tokens = vl_n;
           sm.input_tokens.fetch_add(static_cast<uint64_t>(vl_n), std::memory_order_relaxed);
-          sm.prefill_computed.fetch_add(static_cast<uint64_t>(vl_n), std::memory_order_relaxed);
+          sm.prefill_computed.fetch_add(static_cast<uint64_t>(vl_n - cached_n), std::memory_order_relaxed);
+          if (cached_n > 0) {
+            sm.prefix_cached.fetch_add(static_cast<uint64_t>(cached_n), std::memory_order_relaxed);
+          }
           sm.prefill_ns.fetch_add(
               static_cast<uint64_t>(
                   std::chrono::duration_cast<std::chrono::nanoseconds>(t_pf1 - t_pf0).count()),
               std::memory_order_relaxed);
+
+          if (use_pc && !is_cancelled(job)) {
+            job->all_tokens = job->cache_prompt_ids;
+            job->last_dec_win_pos = 0;
+            commit_prefix_pages(job,
+                                (enc_ckpt > 0 && enc_win20.num_layers > 0) ? &enc_win20 : nullptr, enc_ckpt,
+                                (want_end_win && end_win.num_layers > 0) ? &end_win : nullptr, vl_n);
+          }
           finalize_admitted(job, vl_n, t_pf1, w_logits.data(), defer_sam);
           return;
         }

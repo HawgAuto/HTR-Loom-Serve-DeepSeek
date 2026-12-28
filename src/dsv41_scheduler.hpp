@@ -201,7 +201,10 @@ class Dsv41Scheduler {
     int sam_streak = 0;
     int sam_cooldown = 0;
 
-    // Prefix-cache token tracking & last Block-128 decode SWA snapshot
+    // Prefix-cache token tracking & last Block-128 decode SWA snapshot.
+    // For multimodal prompts, cache_prompt_ids replaces raw IMAGE_TOKEN_ID spans with
+    // content-hashed negative synthetic IDs so distinct images never collide in prefix_cache_.
+    std::vector<int32_t> cache_prompt_ids;
     std::vector<int32_t> all_tokens;
     uint64_t turn = 0;  // names the windows saved for this prompt and its reply
     int last_dec_win_pos = 0;
