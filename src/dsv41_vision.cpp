@@ -49,6 +49,39 @@ void pread_exact_vis(int fd, void* dst, size_t nbytes, uint64_t offset, const ch
   }
 }
 
+void pread_odirect_aligned_vis(int fd, void* dst, size_t nbytes, uint64_t offset,
+                               uint8_t* ring, size_t ring_cap, const char* label) {
+  constexpr size_t kAlign = 4096u;
+  if (!ring || ring_cap < 2u * kAlign) {
+    pread_exact_vis(fd, dst, nbytes, offset, label);
+    return;
+  }
+  auto* out = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < nbytes) {
+    const uint64_t cur_off = offset + done;
+    const uint64_t aln_off = cur_off & ~uint64_t(kAlign - 1u);
+    const size_t lead = static_cast<size_t>(cur_off - aln_off);
+    const size_t rem = nbytes - done;
+    const size_t take_max = std::min(rem, ring_cap - lead);
+    const size_t aln_len = (lead + take_max + kAlign - 1u) & ~size_t(kAlign - 1u);
+    ssize_t got = 0;
+    for (;;) {
+      got = ::pread(fd, ring, std::min(aln_len, ring_cap), static_cast<off_t>(aln_off));
+      if (got < 0 && errno == EINTR) continue;
+      break;
+    }
+    if (got <= static_cast<ssize_t>(lead)) {
+      pread_exact_vis(fd, out + done, rem, cur_off, label);
+      return;
+    }
+    const size_t avail = static_cast<size_t>(got) - lead;
+    const size_t copy_n = std::min(take_max, avail);
+    std::memcpy(out + done, ring + lead, copy_n);
+    done += copy_n;
+  }
+}
+
 std::vector<uint8_t> base64_decode(const std::string& in) {
   static constexpr int8_t kDec[256] = {
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -474,7 +507,17 @@ PreparedVisionPatches Dsv41Vision::preprocess_source(const VisionImageSource& sr
 void Dsv41Vision::load_gpu_weights(GpuWeights& dst) const {
   dst.reset();
   auto sf = htr::ShardedSafetensors::open(vision_sf_path_);
-  int fd = ::open(vision_sf_path_.c_str(), O_RDONLY);
+  static const bool use_odirect = []() {
+    const char* e = std::getenv("DSV41_WEIGHT_ODIRECT");
+    return !(e && *e && std::atoi(e) == 0);
+  }();
+  bool is_odirect = false;
+  int fd = use_odirect ? ::open(vision_sf_path_.c_str(), O_RDONLY | O_DIRECT) : -1;
+  if (fd >= 0) {
+    is_odirect = true;
+  } else {
+    fd = ::open(vision_sf_path_.c_str(), O_RDONLY);
+  }
   if (fd < 0) {
     throw std::runtime_error("Dsv41Vision: failed to open " + vision_sf_path_);
   }
@@ -510,7 +553,23 @@ void Dsv41Vision::load_gpu_weights(GpuWeights& dst) const {
   std::memset(dst.patch_w_pad.host_ptr(), 0, dst.patch_w_pad.size());
   {
     std::vector<uint16_t> raw_pe(static_cast<size_t>(Config::VISION_HIDDEN_SIZE) * Config::VISION_PATCH_DIM);
-    pread_exact_vis(fd, raw_pe.data(), pe_e->nbytes, pe_e->file_offset, "patch_embed.proj.weight");
+    if (is_odirect) {
+      constexpr size_t kPeRingBytes = 2u * 1024u * 1024u;
+      void* raw_ring = nullptr;
+      if (::posix_memalign(&raw_ring, 4096u, kPeRingBytes) != 0) raw_ring = nullptr;
+      try {
+        pread_odirect_aligned_vis(fd, raw_pe.data(), pe_e->nbytes, pe_e->file_offset,
+                                  static_cast<uint8_t*>(raw_ring), kPeRingBytes,
+                                  "patch_embed.proj.weight");
+      } catch (...) {
+        std::free(raw_ring);
+        ::close(fd);
+        throw;
+      }
+      std::free(raw_ring);
+    } else {
+      pread_exact_vis(fd, raw_pe.data(), pe_e->nbytes, pe_e->file_offset, "patch_embed.proj.weight");
+    }
     auto* pdst = static_cast<uint16_t*>(dst.patch_w_pad.host_ptr());
     for (int r = 0; r < Config::VISION_HIDDEN_SIZE; ++r) {
       std::memcpy(pdst + static_cast<size_t>(r) * Config::VISION_PATCH_DIM_PAD,
@@ -539,7 +598,7 @@ void Dsv41Vision::load_gpu_weights(GpuWeights& dst) const {
   alloc_enqueue(dst.align_w2_w, "aligner.w2.weight");
   alloc_enqueue(dst.align_w2_b, "aligner.w2.bias");
 
-  // Parallel pread across 8 worker threads (~150 ms on NM790).
+  // Parallel O_DIRECT pread across 8 worker threads (~150 ms on NVMe, 0 B page-cache bloat).
   constexpr int kThreads = 8;
   std::atomic<size_t> next_job{0};
   std::exception_ptr first_err;
@@ -548,21 +607,35 @@ void Dsv41Vision::load_gpu_weights(GpuWeights& dst) const {
   workers.reserve(kThreads);
   for (int ti = 0; ti < kThreads; ++ti) {
     workers.emplace_back([&]() {
+      constexpr size_t kWorkerRingBytes = 4u * 1024u * 1024u;  // 32 MiB aggregate across 8 workers
+      void* raw_ring = nullptr;
+      if (is_odirect && ::posix_memalign(&raw_ring, 4096u, kWorkerRingBytes) != 0) {
+        raw_ring = nullptr;
+      }
+      auto* od_ring = static_cast<uint8_t*>(raw_ring);
       try {
         for (;;) {
           const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
           if (idx >= jobs.size()) break;
           const auto& j = jobs[idx];
-          pread_exact_vis(fd, j.dst_ptr, j.nbytes, j.offset, j.name.c_str());
+          if (is_odirect) {
+            pread_odirect_aligned_vis(fd, j.dst_ptr, j.nbytes, j.offset,
+                                      od_ring, kWorkerRingBytes, j.name.c_str());
+          } else {
+            pread_exact_vis(fd, j.dst_ptr, j.nbytes, j.offset, j.name.c_str());
+          }
         }
       } catch (...) {
         std::lock_guard<std::mutex> lk(err_mu);
         if (!first_err) first_err = std::current_exception();
       }
+      std::free(raw_ring);
     });
   }
   for (auto& th : workers) th.join();
-  ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  if (!is_odirect) {
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  }
   ::close(fd);
   if (first_err) {
     dst.reset();
@@ -586,18 +659,28 @@ EncodedVisionImage Dsv41Vision::run_single_gpu(const Dsv41OpsHrx& ops,
   const int N_llm = prep.n_llm_h * prep.n_llm_w;
 
   // Allocate transient activations for this image (freed immediately on return).
+  // Alias non-overlapping Attention vs MLP buffers (saves ~152 MiB peak GTT at 1024 image tokens).
   auto b_patches = ctx_->alloc_buffer(static_cast<size_t>(N) * Config::VISION_PATCH_DIM_PAD * 2u, true, true);
   std::memcpy(b_patches.host_ptr(), prep.patches_pad.data(), b_patches.size());
 
-  auto b_x    = ctx_->alloc_buffer(static_cast<size_t>(N) * Dv * 2u, false, false);
-  auto b_norm = ctx_->alloc_buffer(static_cast<size_t>(N) * Dv * 2u, false, false);
-  auto b_qkv  = ctx_->alloc_buffer(static_cast<size_t>(N) * 3u * Dv * 2u, false, false);
-  auto b_q    = ctx_->alloc_buffer(static_cast<size_t>(N) * Dv * 2u, false, false);
-  auto b_k    = ctx_->alloc_buffer(static_cast<size_t>(N) * Dv * 2u, false, false);
-  auto b_v    = ctx_->alloc_buffer(static_cast<size_t>(N) * Dv * 2u, false, false);
-  auto b_ao   = ctx_->alloc_buffer(static_cast<size_t>(N) * Dv * 2u, false, false);
-  auto b_mlp1 = ctx_->alloc_buffer(static_cast<size_t>(N) * 2u * Iv * 2u, false, false);
-  auto b_mlp2 = ctx_->alloc_buffer(static_cast<size_t>(N) * Iv * 2u, false, false);
+  const size_t sz_x    = static_cast<size_t>(N) * Dv * 2u;
+  const size_t sz_x_al = align_up(sz_x, 256u);
+  const size_t sz_qkv  = static_cast<size_t>(N) * 3u * Dv * 2u;
+  const size_t sz_mlp1 = static_cast<size_t>(N) * 2u * Iv * 2u;
+  const size_t sz_mlp2 = static_cast<size_t>(N) * Iv * 2u;
+
+  auto b_x         = ctx_->alloc_buffer(sz_x, false, false);
+  auto b_norm      = ctx_->alloc_buffer(sz_x, false, false);
+  auto b_ao        = ctx_->alloc_buffer(sz_x, false, false);
+  auto b_scratch_a = ctx_->alloc_buffer(std::max(sz_mlp1, sz_qkv), false, false);
+  auto b_scratch_b = ctx_->alloc_buffer(std::max(3u * sz_x_al, sz_mlp2), false, false);
+
+  auto b_qkv  = b_scratch_a.alias_slice(0, sz_qkv);
+  auto b_mlp1 = b_scratch_a.alias_slice(0, sz_mlp1);
+  auto b_q    = b_scratch_b.alias_slice(0, sz_x);
+  auto b_k    = b_scratch_b.alias_slice(sz_x_al, sz_x);
+  auto b_v    = b_scratch_b.alias_slice(2u * sz_x_al, sz_x);
+  auto b_mlp2 = b_scratch_b.alias_slice(0, sz_mlp2);
 
   auto add_bias = [&](const htr::HrxBuffer& y, const htr::HrxBuffer& b, int rows, int cols) {
     hrx_buffer_ref_t refs[2] = {y.ref(), b.ref()};

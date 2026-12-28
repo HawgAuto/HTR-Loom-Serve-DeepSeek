@@ -1203,8 +1203,12 @@ void Dsv41Engine::push_slot_engram_hist(int slot, const int32_t* tokens, int T) 
   auto& hist = slots_[static_cast<size_t>(slot)].engram_hist;
   hist.reserve(hist.size() + static_cast<size_t>(T));
   for (int t = 0; t < T; ++t) {
-    hist.push_back(engram_.ready() ? engram_.compress_token(tokens[t])
-                                   : static_cast<int64_t>(tokens[t]));
+    if (tokens[t] == Config::IMAGE_TOKEN_ID) {
+      hist.push_back(-1LL);
+    } else {
+      hist.push_back(engram_.ready() ? engram_.compress_token(tokens[t])
+                                     : static_cast<int64_t>(tokens[t]));
+    }
   }
 }
 
@@ -2458,7 +2462,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   }
 
   auto& aux = get_aux(this);
-  if (prefix_len == 0 && T >= min_shared_prompt() && T < kMinSharedRows && aux.has_rope_tables()) {  // same path as in a shared step
+  if (prefix_len == 0 && !aux.vl_active && T >= min_shared_prompt() && T < kMinSharedRows && aux.has_rope_tables()) {  // same path as in a shared step
     PrefillItem it;
     it.slot = slot;
     it.tokens = tokens;
@@ -2490,10 +2494,18 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       dst[static_cast<size_t>(i)] = t4;
     }
   };
+  auto compress_engram_pos = [&](int pos) -> int64_t {
+    if ((aux.vl_active && aux.vl_token_types && pos >= 0 && pos < aux.vl_total_len &&
+         aux.vl_token_types[pos] >= 0) ||
+        tokens[pos] == Config::IMAGE_TOKEN_ID) {
+      return -1LL;
+    }
+    return engram_.compress_token(tokens[pos]);
+  };
   if (engram_.ready() && rem_total > max_t_) {
     comp_ids.resize(static_cast<size_t>(T - comp_base));
     for (int i = comp_base; i < T; ++i) {
-      comp_ids[static_cast<size_t>(i - comp_base)] = engram_.compress_token(tokens[i]);
+      comp_ids[static_cast<size_t>(i - comp_base)] = compress_engram_pos(i);
     }
   }
 
@@ -2548,7 +2560,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   if (engram_.ready() && comp_ids.empty()) {
     comp_ids.resize(static_cast<size_t>(T - comp_base));
     for (int i = comp_base; i < T; ++i) {
-      comp_ids[static_cast<size_t>(i - comp_base)] = engram_.compress_token(tokens[i]);
+      comp_ids[static_cast<size_t>(i - comp_base)] = compress_engram_pos(i);
     }
   }
   static const int ramp0_t = []() {
@@ -2616,11 +2628,37 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       auto g_mid = std::chrono::steady_clock::now();
       gap_eng_ms = ms_gap(gt1, g_mid);
       weights_.embed().gather_hc_bf16(tokens + pos0, tc, Config::HC_MULT, static_cast<uint16_t*>(b_h_.host_ptr()));
+      if (aux.vl_active && aux.vl_row_ptrs) {
+        auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
+        for (int t = 0; t < tc; ++t) {
+          const int p = pos0 + t;
+          if (p >= 0 && p < aux.vl_total_len && aux.vl_row_ptrs[p] != nullptr) {
+            const uint16_t* row = aux.vl_row_ptrs[p];
+            for (int m = 0; m < Config::HC_MULT; ++m) {
+              std::memcpy(h_dst + (static_cast<size_t>(t) * Config::HC_MULT + m) * D,
+                          row, static_cast<size_t>(D) * sizeof(uint16_t));
+            }
+          }
+        }
+      }
       gt3 = std::chrono::steady_clock::now();
       gap_emb_ms = ms_gap(g_mid, gt3);
     } else {
       // Gather embed.weight BEFORE launching Engram io_uring flood to avoid QD=1 NVMe stalls.
       weights_.embed().gather_hc_bf16(tokens + pos0, tc, Config::HC_MULT, static_cast<uint16_t*>(b_h_.host_ptr()));
+      if (aux.vl_active && aux.vl_row_ptrs) {
+        auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
+        for (int t = 0; t < tc; ++t) {
+          const int p = pos0 + t;
+          if (p >= 0 && p < aux.vl_total_len && aux.vl_row_ptrs[p] != nullptr) {
+            const uint16_t* row = aux.vl_row_ptrs[p];
+            for (int m = 0; m < Config::HC_MULT; ++m) {
+              std::memcpy(h_dst + (static_cast<size_t>(t) * Config::HC_MULT + m) * D,
+                          row, static_cast<size_t>(D) * sizeof(uint16_t));
+            }
+          }
+        }
+      }
       auto g_mid = std::chrono::steady_clock::now();
       gap_emb_ms = ms_gap(gt1, g_mid);
       if (engram_.ready()) {
@@ -2673,7 +2711,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
 
     static const bool use_pf_graph_enc = env_flag_enabled("DSV41_PREFILL_GRAPH");
     const bool do_prof = LayerProf::get().enabled;
-    const bool can_cap_enc_g = use_pf_graph_enc && opts_.use_graph && slot == 0 && prefix_len == 0 && pos0 == 0 &&
+    const bool can_cap_enc_g = use_pf_graph_enc && opts_.use_graph && !aux.vl_active && slot == 0 && prefix_len == 0 && pos0 == 0 &&
                                ((tc & 1) == 0) && tc <= 2048 && !do_prof && !engram_.ready() &&
                                !env_flag_enabled("DSV41_MOE_SUBPROF") && ops_.has_snapshot_carry_ring() &&
                                aux.prefill_cids_cr2_ready;
@@ -2819,7 +2857,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       !weights_.layer(Config::NUM_LAYERS - 1).has_indexer;
   if (LayerProf::get().enabled) LayerProf::get().reset(tail_t);
   static const bool use_pf_graph = env_flag_enabled("DSV41_PREFILL_GRAPH");
-  const bool can_cap_tail_g = use_pf_graph && opts_.use_graph && slot == 0 &&
+  const bool can_cap_tail_g = use_pf_graph && opts_.use_graph && !aux.vl_active && slot == 0 &&
                               !LayerProf::get().enabled && !engram_.ready() &&
                               !env_flag_enabled("DSV41_MOE_SUBPROF") &&
                               (tail_t == 128) && (T <= Config::INDEX_TOPK ? aux.has_w6_fill_cids : true);
@@ -5470,6 +5508,26 @@ void Dsv41Engine::prefill_slot_vl(int slot,
                                   int total_len,
                                   float* out_logits,
                                   std::atomic<bool>* cancelled) {
+  std::vector<const EncodedVisionImage*> ptrs;
+  ptrs.reserve(images.size());
+  for (const auto& img : images) ptrs.push_back(&img);
+  prefill_slot_vl_from_prefix(slot, tokens, token_types, ptrs, total_len,
+                              /*prefix_len=*/0, /*has_full_win40=*/false,
+                              out_logits, cancelled, -1, nullptr, nullptr);
+}
+
+void Dsv41Engine::prefill_slot_vl_from_prefix(int slot,
+                                              const int32_t* tokens,
+                                              const int8_t* token_types,
+                                              const std::vector<const EncodedVisionImage*>& images,
+                                              int total_len,
+                                              int prefix_len,
+                                              bool has_full_win40,
+                                              float* out_logits,
+                                              std::atomic<bool>* cancelled,
+                                              int enc_checkpoint_pos,
+                                              WinKvSnapshot* out_enc_win20,
+                                              WinKvSnapshot* out_end_win) {
   if (slot < 0 || slot >= max_seqs_) {
     throw std::runtime_error("Dsv41Engine::prefill_slot_vl: slot out of range");
   }
@@ -5477,9 +5535,9 @@ void Dsv41Engine::prefill_slot_vl(int slot,
   if (total_len > opts_.max_seq_len) {
     throw std::runtime_error("Dsv41Engine::prefill_slot_vl: sequence exceeds max_seq_len");
   }
-  reset_slot(slot);
 
   // Build exact per-position BF16[5120] override pointers matching inference/model.py merge_image_embeddings().
+  // Cached images wholly within [0, prefix_len) may pass nullptr in `images[img_idx]`.
   std::vector<const uint16_t*> row_ptrs(static_cast<size_t>(total_len), nullptr);
   size_t img_idx = 0;
   size_t img_row = 0;
@@ -5501,12 +5559,17 @@ void Dsv41Engine::prefill_slot_vl(int slot,
       }
     } else if (tt == static_cast<int8_t>(VlTokenType::Image)) {
       if (img_idx < images.size()) {
-        const auto& emb = images[img_idx].embeddings;
-        const size_t n_rows = emb.size() / static_cast<size_t>(Config::HIDDEN_SIZE);
-        if (img_row < n_rows) {
-          row_ptrs[static_cast<size_t>(pos)] =
-              emb.data() + img_row * static_cast<size_t>(Config::HIDDEN_SIZE);
-          ++img_row;
+        const EncodedVisionImage* img = images[img_idx];
+        if (img != nullptr) {
+          const auto& emb = img->embeddings;
+          const size_t n_rows = emb.size() / static_cast<size_t>(Config::HIDDEN_SIZE);
+          if (img_row < n_rows) {
+            row_ptrs[static_cast<size_t>(pos)] =
+                emb.data() + img_row * static_cast<size_t>(Config::HIDDEN_SIZE);
+            ++img_row;
+          }
+        } else if (pos >= prefix_len) {
+          throw std::runtime_error("Dsv41Engine::prefill_slot_vl_from_prefix: missing uncached image embedding");
         }
       }
     }
@@ -5527,16 +5590,9 @@ void Dsv41Engine::prefill_slot_vl(int slot,
   aux.vl_row_ptrs = row_ptrs.data();
   aux.vl_total_len = total_len;
 
-  int done = 0;
-  while (done < total_len) {
-    if (cancelled && cancelled->load(std::memory_order_relaxed)) break;
-    const int chunk = prefill_chunk(done, total_len - done, max_t_);
-    const bool is_last = (done + chunk == total_len);
-    forward_chunk_slot(slot, tokens + done, chunk, done,
-                       is_last, /*all_logits=*/false,
-                       is_last ? out_logits : nullptr, {});
-    done += chunk;
-  }
+  prefill_slot_from_prefix(slot, tokens, total_len, prefix_len, has_full_win40,
+                           out_logits, cancelled, enc_checkpoint_pos,
+                           out_enc_win20, out_end_win);
 }
 
 void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_t* parents,

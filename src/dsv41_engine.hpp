@@ -219,6 +219,19 @@ class Dsv41Engine {
                        int total_len,
                        float* out_logits,
                        std::atomic<bool>* cancelled = nullptr);
+  // Prefix-resumable VL prefill: `images[i]` may be nullptr for images lying wholly in [0, prefix_len).
+  void prefill_slot_vl_from_prefix(int slot,
+                                   const int32_t* tokens,
+                                   const int8_t* token_types,
+                                   const std::vector<const EncodedVisionImage*>& images,
+                                   int total_len,
+                                   int prefix_len,
+                                   bool has_full_win40,
+                                   float* out_logits,
+                                   std::atomic<bool>* cancelled = nullptr,
+                                   int enc_checkpoint_pos = -1,
+                                   WinKvSnapshot* out_enc_win20 = nullptr,
+                                   WinKvSnapshot* out_end_win = nullptr);
   const Dsv41Weights& weights() const { return weights_; }
   const Dsv41EngineOptions& options() const { return opts_; }
   const htr::HrxContext& context() const { return *ctx_; }
