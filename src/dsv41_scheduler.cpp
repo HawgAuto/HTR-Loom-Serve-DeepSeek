@@ -1831,6 +1831,19 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
   htr::ServeMetrics::get().note_draft(T - 1, n_acc);
   update_deep_sam_state(false, T - 1, n_acc, job->sam_streak, job->sam_cooldown);
+  static const bool log_spec = []() { const char* e = std::getenv("DSV41_SPEC_STATS"); return e && *e && std::atoi(e) != 0; }();
+  if (log_spec) {
+    static thread_local uint64_t s_steps = 0, s_T = 0, s_acc = 0;
+    s_steps++; s_T += static_cast<uint64_t>(T); s_acc += static_cast<uint64_t>(n_acc + 1);
+    if ((s_steps & 31u) == 0u) {
+      const auto* ec = eng_.expert_cache();
+      const auto ecs = ec ? ec->stats() : HtrExpertCacheStats{};
+      std::fprintf(stderr, "[SPEC_STATS] tree_steps=%llu avg_T=%.2f avg_toks=%.2f ema_mpt=%.2f shrink_sc=%.3f poolA_m=%llu poolB_m=%llu\n",
+                   (unsigned long long)s_steps, double(s_T)/double(s_steps), double(s_acc)/double(s_steps),
+                   eng_.ema_moe_misses_per_tok(), shrink_sc,
+                   (unsigned long long)ecs.pool_a_misses, (unsigned long long)ecs.pool_b_misses);
+    }
+  }
 
   if (!alive) return false;
 

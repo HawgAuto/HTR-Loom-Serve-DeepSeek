@@ -1370,6 +1370,7 @@ void HtrExpertCache::request_layer_into(int layer,
     } else {
       stats_.demand_misses++;
       const uint8_t pid = disk_locs_[eid].pool_id;
+      if (pid == 0) stats_.pool_a_misses++; else stats_.pool_b_misses++;
       const bool ghost_hit = (!is_prefill && !use_eb_hyp_ && (use_s3fifo_ ? s3_consume_ghost_locked(eid) : consume_a1out_locked(eid)));
       if (!use_s3fifo_ && !use_eb_hyp_ && ghost_hit) a1_target_frac_ = std::min(0.45f, a1_target_frac_ + 0.003f);
       sid = alloc_slot_locked(pid, is_prefill, /*allow_evict_am=*/true, -1, false, -1.0f, layer);

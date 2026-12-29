@@ -23,6 +23,8 @@ namespace dsv41 {
 struct HtrExpertCacheStats {
   uint64_t demand_hits = 0;
   uint64_t demand_misses = 0;
+  uint64_t pool_a_misses = 0;
+  uint64_t pool_b_misses = 0;
   uint64_t pred_hits = 0;
   uint64_t pred_promoted = 0;
   uint64_t pred_canceled = 0;
