@@ -480,6 +480,7 @@ class Dsv41OpsHrx {
   bool has_loom_mhc_comb6_bf16_ = false;
   bool has_loom_mhc_sk1_ = false;
   bool has_loom_mhc_t1_ = false;
+  bool has_loom_mhc_mt_ = false;
   bool has_loom_sparse_attn_ = false;
   bool has_loom_decode_attn_ = false;
   bool has_loom_decode_attn_2h_ = false;

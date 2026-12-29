@@ -10421,6 +10421,583 @@ def emit_mhc_sinkhorn_finish_5_loom(e: Emitter):
     e.emit("}")
 
 
+
+def emit_mhc_post_rmsnorm_mt_loom(e: Emitter, sub_is_f32: bool):
+    """Pure-Loom Multi-Token (T=2..15) mHC post + 4-wave LDS partial sum-of-squares (40 floats/tok).
+    Grid: (40, T, 1), Block: (128, 1, 1) = 4 waves (1 wave/stream!), 16 B LDS.
+    Safe for in-place out_h == res AND compact 40-float/tok part_ss (compatible with DSpark & Engine!).
+    """
+    sfx = "f32" if sub_is_f32 else "bf16"
+    name = f"dsv41_mhc_post_mt_loom_{sfx}"
+    wname = f"w_{name}"
+    e.emit("")
+    e.emit(f"low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @{wname}(")
+    e.emit("    %tid: reg<amdgpu.vgpr>,")
+    e.emit("    %bx: reg<amdgpu.sgpr>,")
+    e.emit("    %by: reg<amdgpu.sgpr>,")
+    e.emit("    %out_h: reg<amdgpu.sgpr x2>,")
+    e.emit("    %part_ss: reg<amdgpu.sgpr x2>,")
+    e.emit("    %sub: reg<amdgpu.sgpr x2>,")
+    e.emit("    %res: reg<amdgpu.sgpr x2>,")
+    e.emit("    %cur_post: reg<amdgpu.sgpr x2>,")
+    e.emit("    %cur_comb: reg<amdgpu.sgpr x2>,")
+    e.emit("    %D: reg<amdgpu.sgpr>) asm {")
+    e.emit("  %lds = storage {byte_alignment = 16, byte_length = 16} : low.storage<workgroup>")
+    e.emit("  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>")
+
+    s_0 = e.s_mov(0, "pm_s0"); s_1 = e.s_mov(1, "pm_s1"); s_2 = e.s_mov(2, "pm_s2")
+    s_3 = e.s_mov(3, "pm_s3"); s_4 = e.s_mov(4, "pm_s4"); s_6 = e.s_mov(6, "pm_s6")
+    s_7 = e.s_mov(7, "pm_s7"); s_160 = e.s_mov(160, "pm_s160")
+    w_v = e.tmp("pm_wv"); w_s = e.tmp("pm_ws"); lane = e.tmp("pm_ln")
+    e.insn(f"{w_v} = v_lshrrev_b32_src0_inline %tid, 5")
+    e.insn(f"{w_s} = v_readfirstlane_b32 {w_v}")
+    e.insn(f"{lane} = v_and_b32_src0_inline %tid, 31")
+
+    # Token-level pointer offsets from %by = token index t
+    col0_s = e.tmp("pm_c0"); col0_b2 = e.tmp("pm_c0b2"); d_b2 = e.tmp("pm_db2")
+    d_b8 = e.tmp("pm_db8"); h_tok_o = e.tmp("pm_htko")
+    e.insn(f"{col0_s} = s_lshl_b32 %bx, {s_7}")
+    e.insn(f"{col0_b2} = s_lshl_b32 {col0_s}, {s_1}")
+    e.insn(f"{d_b2} = s_lshl_b32 %D, {s_1}")
+    e.insn(f"{d_b8} = s_lshl_b32 %D, {s_3}")
+    e.insn(f"{h_tok_o} = s_mul_i32 %by, {d_b8}")
+    res_t = e.ptr_add_s_u64("%res", h_tok_o)
+    out_t = e.ptr_add_s_u64("%out_h", h_tok_o)
+
+    post_o = e.tmp("pm_po"); comb_o = e.tmp("pm_co"); pss_to = e.tmp("pm_pssto")
+    e.insn(f"{post_o} = s_lshl_b32 %by, {s_4}")
+    e.insn(f"{comb_o} = s_lshl_b32 %by, {s_6}")
+    e.insn(f"{pss_to} = s_mul_i32 %by, {s_160}")
+    post_p = e.ptr_add_s_u64("%cur_post", post_o)
+    comb_p = e.ptr_add_s_u64("%cur_comb", comb_o)
+    pss_p = e.ptr_add_s_u64("%part_ss", pss_to)
+
+    ln_b8 = e.tmp("pm_ln8"); ln_b16 = e.tmp("pm_ln16")
+    e.insn(f"{ln_b8} = v_lshlrev_b32_src0_inline {lane}, 3")
+    e.insn(f"{ln_b16} = v_lshlrev_b32_src0_inline {lane}, 4")
+
+    c_zero = e.v_mov(0, "pm_zv"); c_7fff = e.v_mov(0x7FFF, "pm_7fff")
+    c_hi16 = e.v_mov(0xFFFF0000, "pm_hi16"); c_pbf = e.v_mov(0x07060302, "pm_pbf")
+
+    ws_b4 = e.tmp("pm_wsb4"); ws_b4v = e.tmp("pm_wsb4v"); pk_s = e.tmp("pm_pks")
+    e.insn(f"{ws_b4} = s_lshl_b32 {w_s}, {s_2}")
+    e.insn(f"{ws_b4v} = v_mov_b32_copy {ws_b4}")
+    e.insn(f"{pk_s} = global_load_b32_saddr {ws_b4v}, {post_p}")
+    cb = []
+    for j in range(4):
+        cv = e.tmp(f"pm_cb{j}")
+        of = f" {{offset = {j * 16}}}" if j else ""
+        e.insn(f"{cv} = global_load_b32_saddr {ws_b4v}, {comb_p}{of}")
+        cb.append(cv)
+
+    sub_f = []
+    if sub_is_f32:
+        d_b4 = e.tmp("pm_db4"); sub_to = e.tmp("pm_sto"); c0_b4 = e.tmp("pm_c0b4"); sub_o = e.tmp("pm_so")
+        e.insn(f"{d_b4} = s_lshl_b32 %D, {s_2}")
+        e.insn(f"{sub_to} = s_mul_i32 %by, {d_b4}")
+        e.insn(f"{c0_b4} = s_lshl_b32 {col0_s}, {s_2}")
+        e.insn(f"{sub_o} = s_add_u32 {sub_to}, {c0_b4}")
+        sp = e.ptr_add_s_u64("%sub", sub_o)
+        sv4 = e.tmp("pm_sv4"); e.insn(f"{sv4} = global_load_b128_saddr {ln_b16}, {sp}")
+        for q in range(4):
+            sq = e.tmp(f"pm_sf{q}"); e.insn(f"{sq} = slice {sv4}[{q}] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>")
+            sub_f.append(sq)
+    else:
+        sub_to = e.tmp("pm_sto"); sub_o = e.tmp("pm_so")
+        e.insn(f"{sub_to} = s_mul_i32 %by, {d_b2}")
+        e.insn(f"{sub_o} = s_add_u32 {sub_to}, {col0_b2}")
+        sp = e.ptr_add_s_u64("%sub", sub_o)
+        sv2 = e.tmp("pm_sv2"); e.insn(f"{sv2} = global_load_b64_saddr {ln_b8}, {sp}")
+        s0 = e.tmp("pm_sw0"); s1 = e.tmp("pm_sw1")
+        e.insn(f"{s0} = slice {sv2}[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
+        e.insn(f"{s1} = slice {sv2}[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
+        for sw in (s0, s1):
+            a = e.tmp("pm_sfa"); b = e.tmp("pm_sfb")
+            e.insn(f"{a} = v_lshlrev_b32_src0_inline {sw}, 16")
+            e.insn(f"{b} = v_and_b32 {sw}, {c_hi16}")
+            sub_f.extend([a, b])
+
+    rp = e.ptr_add_s_u64(res_t, col0_b2)
+    res_f = []
+    for j in range(4):
+        if j > 0:
+            rp = e.ptr_add_s_u64(rp, d_b2)
+        rv2 = e.tmp(f"pm_rv{j}")
+        e.insn(f"{rv2} = global_load_b64_saddr {ln_b8}, {rp}")
+        w0 = e.tmp(f"pm_rw0_{j}"); w1 = e.tmp(f"pm_rw1_{j}")
+        e.insn(f"{w0} = slice {rv2}[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
+        e.insn(f"{w1} = slice {rv2}[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
+        rj = []
+        for rw in (w0, w1):
+            a = e.tmp(f"pm_rfa_{j}"); b = e.tmp(f"pm_rfb_{j}")
+            e.insn(f"{a} = v_lshlrev_b32_src0_inline {rw}, 16")
+            e.insn(f"{b} = v_and_b32 {rw}, {c_hi16}")
+            rj.extend([a, b])
+        res_f.append(rj)
+
+    h_rne = []
+    ss_acc = c_zero
+    for q in range(4):
+        hq = e.tmp(f"pm_hq0_{q}")
+        e.insn(f"{hq} = v_mul_f32 {pk_s}, {sub_f[q]}")
+        for j in range(4):
+            hn = e.tmp(f"pm_hq_{q}_{j}")
+            e.insn(f"{hn} = v_fma_f32 {cb[j]}, {res_f[j][q]}, {hq}")
+            hq = hn
+        hr = e.f32_to_bf16_rne_u32(hq, c_7fff)
+        h_bf = e.tmp(f"pm_hbf_{q}"); ssn = e.tmp(f"pm_ssn_{q}")
+        e.insn(f"{h_bf} = v_and_b32 {hr}, {c_hi16}")
+        e.insn(f"{ssn} = v_fma_f32 {h_bf}, {h_bf}, {ss_acc}")
+        ss_acc = ssn
+        h_rne.append(hr)
+
+    op0 = e.tmp("pm_op0"); op1 = e.tmp("pm_op1"); op64 = e.tmp("pm_op64")
+    e.insn(f"{op0} = v_perm_b32 {h_rne[1]}, {h_rne[0]}, {c_pbf}")
+    e.insn(f"{op1} = v_perm_b32 {h_rne[3]}, {h_rne[2]}, {c_pbf}")
+    e.insn(f"{op64} = concat({op0}, {op1}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>")
+    ws_row_s = e.tmp("pm_wsr"); out_b0 = e.tmp("pm_ob0")
+    e.insn(f"{ws_row_s} = s_mul_i32 {w_s}, {d_b2}")
+    e.insn(f"{out_b0} = s_add_u32 {ws_row_s}, {col0_b2}")
+    out_p = e.ptr_add_s_u64(out_t, out_b0)
+    e.insn("s_barrier")
+    e.insn(f"global_store_b64_saddr {ln_b8}, {op64}, {out_p}")
+
+    # Wave32 reduction -> 4-wave LDS sum -> part_ss[by * 40 + bx] (40 floats/tok!)
+    pl16 = e.tmp("pm_pl16"); pa16 = e.tmp("pm_pa16")
+    e.insn(f"{pl16} = v_xor_b32 {lane}, {e.v_mov(16, 'pm_c16')}")
+    e.insn(f"{pa16} = v_lshlrev_b32_src0_inline {pl16}, 2")
+    cur = ss_acc
+    for ctrl in (353, 354, 356, 360):
+        o = e.tmp(f"pm_o{ctrl}"); n = e.tmp(f"pm_n{ctrl}")
+        e.insn(f"{o} = v_mov_b32_dpp16 {cur} {{dpp_ctrl = {ctrl}}}")
+        e.insn(f"{n} = v_add_f32 {cur}, {o}")
+        cur = n
+    bp = e.tmp("pm_bp"); tot = e.tmp("pm_tot")
+    e.insn(f"{bp} = ds_bpermute_b32 {pa16}, {cur}")
+    e.insn(f"{tot} = v_add_f32 {cur}, {bp}")
+    l_ad = e.tmp("pm_lad")
+    e.insn(f"{l_ad} = v_add_u32 %lds_base, {ws_b4v}")
+    e.insn(f"ds_write_b32 {l_ad}, {tot}")
+    e.insn("s_barrier")
+    is_w0 = e.tmp("pm_iw0")
+    e.insn(f"{is_w0} = s_cmp_eq_i32 {w_s}, {s_0}")
+    e.insn(f"low.cond_br {is_w0}, ^pm_st, ^pm_dn : reg<amdgpu.scc>")
+    e.label("^pm_st")
+    ls0 = e.tmp("pm_ls0"); ls1 = e.tmp("pm_ls1"); ls2 = e.tmp("pm_ls2"); ls3 = e.tmp("pm_ls3")
+    e.insn(f"{ls0} = ds_read_b32 %lds_base")
+    e.insn(f"{ls1} = ds_read_b32 %lds_base {{offset = 4}}")
+    e.insn(f"{ls2} = ds_read_b32 %lds_base {{offset = 8}}")
+    e.insn(f"{ls3} = ds_read_b32 %lds_base {{offset = 12}}")
+    a01 = e.tmp("pm_a01"); a23 = e.tmp("pm_a23"); at = e.tmp("pm_at")
+    e.insn(f"{a01} = v_add_f32 {ls0}, {ls1}")
+    e.insn(f"{a23} = v_add_f32 {ls2}, {ls3}")
+    e.insn(f"{at} = v_add_f32 {a01}, {a23}")
+    is_l0 = e.tmp("pm_il0"); ex0 = e.tmp("pm_ex0"); exc0 = e.tmp("pm_exc0")
+    e.insn(f"{is_l0} = v_cmp_eq_i32 {lane}, {c_zero}")
+    e.insn(f"{ex0}, {exc0} = s_and_saveexec_b64 {is_l0}")
+    bx_b4 = e.tmp("pm_bxb4"); bx_v = e.tmp("pm_bxv")
+    e.insn(f"{bx_b4} = s_lshl_b32 %bx, {s_2}")
+    e.insn(f"{bx_v} = v_mov_b32_copy {bx_b4}")
+    e.insn(f"global_store_b32_saddr {bx_v}, {at}, {pss_p}")
+    e.insn(f"s_mov_b64_exec {ex0}")
+    e.insn("low.br ^pm_dn")
+    e.label("^pm_dn")
+    e.insn("return")
+    e.emit("}")
+
+    e.emit(f'kernel.def export("{name}") @{name}(%gx: index, %gy: index) {{')
+    e.emit("  %one = index.constant 1 : index\n  %w128 = index.constant 128 : index")
+    e.emit("  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%w128, %one, %one) : index")
+    e.emit("} launch(%out_h: buffer, %part_ss: buffer, %sub: buffer, %res: buffer, %cur_post: buffer, %cur_comb: buffer, %D: i32) {")
+    e.emit("  %tid = kernel.workitem.id<x> : index\n  %bx = kernel.workgroup.id<x> : index\n  %by = kernel.workgroup.id<y> : index")
+    e.emit("  %t32 = index.cast %tid : index to i32\n  %bx32 = index.cast %bx : index to i32\n  %by32 = index.cast %by : index to i32")
+    e.emit("  %tv = vector.splat %t32 : vector<1xi32>")
+    e.emit(f"  low.invoke @{wname}(%tv, %bx32, %by32, %out_h, %part_ss, %sub, %res, %cur_post, %cur_comb, %D)")
+    e.emit("      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, i32)")
+    e.emit("  kernel.return\n}")
+
+
+def emit_hc_fn_120_mt_loom(e: Emitter):
+    """Pure-Loom Multi-Token (T=2..15) 120-WG hc_fn projection reading hc_fn ONCE from DRAM for all T tokens!
+    Grid: (5, 24, 1), Block: (128, 1, 1) = 4 waves (1 wave/stream), 16 B LDS, ~44 VGPRs (16w/SIMD!).
+    Writes part_mix[t * 120 + by * 5 + bx] (480 B stride per token).
+    """
+    name = "dsv41_hc_fn_120_mt_loom"
+    wname = f"w_{name}"
+    e.emit("")
+    e.emit(f"low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @{wname}(")
+    e.emit("    %tid: reg<amdgpu.vgpr>,")
+    e.emit("    %bx: reg<amdgpu.sgpr>,")
+    e.emit("    %by: reg<amdgpu.sgpr>,")
+    e.emit("    %part_mix: reg<amdgpu.sgpr x2>,")
+    e.emit("    %out_h: reg<amdgpu.sgpr x2>,")
+    e.emit("    %hc_fn: reg<amdgpu.sgpr x2>,")
+    e.emit("    %D: reg<amdgpu.sgpr>,")
+    e.emit("    %T: reg<amdgpu.sgpr>) asm {")
+    e.emit("  %lds = storage {byte_alignment = 16, byte_length = 16} : low.storage<workgroup>")
+    e.emit("  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>")
+
+    s_0 = e.s_mov(0, "hm_s0"); s_1 = e.s_mov(1, "hm_s1"); s_2 = e.s_mov(2, "hm_s2")
+    s_3 = e.s_mov(3, "hm_s3"); s_5 = e.s_mov(5, "hm_s5"); s_11 = e.s_mov(11, "hm_s11")
+    s_480 = e.s_mov(480, "hm_s480")
+    w_v = e.tmp("hm_wv"); w_s = e.tmp("hm_ws"); lane = e.tmp("hm_ln")
+    e.insn(f"{w_v} = v_lshrrev_b32_src0_inline %tid, 5")
+    e.insn(f"{w_s} = v_readfirstlane_b32 {w_v}")
+    e.insn(f"{lane} = v_and_b32_src0_inline %tid, 31")
+
+    d_b2 = e.tmp("hm_db2"); row_s = e.tmp("hm_rs"); row_o = e.tmp("hm_ro")
+    st_o = e.tmp("hm_so"); bx_o = e.tmp("hm_bo")
+    e.insn(f"{d_b2} = s_lshl_b32 %D, {s_1}")
+    e.insn(f"{row_s} = s_lshl_b32 %D, {s_3}")
+    e.insn(f"{row_o} = s_mul_i32 %by, {row_s}")
+    e.insn(f"{st_o} = s_mul_i32 {w_s}, {d_b2}")
+    e.insn(f"{bx_o} = s_lshl_b32 %bx, {s_11}")
+    fn_b0 = e.tmp("hm_fb0"); fn_b1 = e.tmp("hm_fb1"); h_b0 = e.tmp("hm_hb0")
+    e.insn(f"{fn_b0} = s_add_u32 {row_o}, {st_o}")
+    e.insn(f"{fn_b1} = s_add_u32 {fn_b0}, {bx_o}")
+    e.insn(f"{h_b0} = s_add_u32 {st_o}, {bx_o}")
+    fn_p = e.ptr_add_s_u64("%hc_fn", fn_b1)
+    h_p0 = e.ptr_add_s_u64("%out_h", h_b0)
+    ln16 = e.tmp("hm_ln16")
+    e.insn(f"{ln16} = v_lshlrev_b32_src0_inline {lane}, 4")
+
+    # Load hc_fn ONCE for all T tokens! (4x b128, {slc=1, dlc=1})
+    ws = []
+    for k in range(4):
+        of = f" {{offset = {k * 512}, slc = 1, dlc = 1}}" if k else " {slc = 1, dlc = 1}"
+        wv = e.tmp(f"hm_w{k}"); e.insn(f"{wv} = global_load_b128_saddr {ln16}, {fn_p}{of}")
+        ws.append(wv)
+
+    # Precompute loop invariants (bpermute addr, LDS write addr, initial part_mix byte offset)
+    pl16 = e.tmp("hm_pl16"); pa16 = e.tmp("hm_pa16")
+    e.insn(f"{pl16} = v_xor_b32 {lane}, {e.v_mov(16, 'hm_c16')}")
+    e.insn(f"{pa16} = v_lshlrev_b32_src0_inline {pl16}, 2")
+    ws_l4 = e.tmp("hm_wl4"); ws_l4v = e.tmp("hm_wl4v"); l_ad = e.tmp("hm_lad")
+    e.insn(f"{ws_l4} = s_lshl_b32 {w_s}, {s_2}")
+    e.insn(f"{ws_l4v} = v_mov_b32_copy {ws_l4}")
+    e.insn(f"{l_ad} = v_add_u32 %lds_base, {ws_l4v}")
+    p_i0 = e.tmp("hm_pi0"); p_i = e.tmp("hm_pi"); pm_b0 = e.tmp("hm_pmb0")
+    e.insn(f"{p_i0} = s_mul_i32 %by, {s_5}")
+    e.insn(f"{p_i} = s_add_u32 {p_i0}, %bx")
+    e.insn(f"{pm_b0} = s_lshl_b32 {p_i}, {s_2}")
+    c_zero = e.v_mov(0, "hm_zv")
+
+    e.insn(f"low.br ^hm_lp({s_0}: reg<amdgpu.sgpr>, {h_p0}: reg<amdgpu.sgpr x2>, {pm_b0}: reg<amdgpu.sgpr>)")
+    e.label("^hm_lp(%t: reg<amdgpu.sgpr>, %hp: reg<amdgpu.sgpr x2>, %pm_b: reg<amdgpu.sgpr>)")
+    t_go = e.tmp("hm_tgo")
+    e.insn(f"{t_go} = s_cmp_lt_i32 %t, %T")
+    e.insn(f"low.cond_br {t_go}, ^hm_bd, ^hm_dn : reg<amdgpu.scc>")
+    e.label("^hm_bd")
+
+    hs = []
+    for k in range(4):
+        of = f" {{offset = {k * 512}}}" if k else ""
+        hv = e.tmp(f"hm_h{k}"); e.insn(f"{hv} = global_load_b128_saddr {ln16}, %hp{of}")
+        hs.append(hv)
+
+    acc = e.v_mov(0, "hm_acc")
+    for k in range(4):
+        for j in range(4):
+            h_j = e.tmp(f"hm_hj_{k}_{j}"); w_j = e.tmp(f"hm_wj_{k}_{j}"); an = e.tmp(f"hm_an_{k}_{j}")
+            e.insn(f"{h_j} = slice {hs[k]}[{j}] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>")
+            e.insn(f"{w_j} = slice {ws[k]}[{j}] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>")
+            e.insn(f"{an} = v_dot2_f32_bf16 {h_j}, {w_j}, {acc}")
+            acc = an
+
+    cur = acc
+    for ctrl in (353, 354, 356, 360):
+        o = e.tmp(f"hm_o{ctrl}"); n = e.tmp(f"hm_n{ctrl}")
+        e.insn(f"{o} = v_mov_b32_dpp16 {cur} {{dpp_ctrl = {ctrl}}}")
+        e.insn(f"{n} = v_add_f32 {cur}, {o}")
+        cur = n
+    bp = e.tmp("hm_bp"); tot = e.tmp("hm_tot")
+    e.insn(f"{bp} = ds_bpermute_b32 {pa16}, {cur}")
+    e.insn(f"{tot} = v_add_f32 {cur}, {bp}")
+    e.insn(f"ds_write_b32 {l_ad}, {tot}")
+    e.insn("s_barrier")
+    is_w0 = e.tmp("hm_iw0")
+    e.insn(f"{is_w0} = s_cmp_eq_i32 {w_s}, {s_0}")
+    e.insn(f"low.cond_br {is_w0}, ^hm_st, ^hm_nx : reg<amdgpu.scc>")
+    e.label("^hm_st")
+    s0 = e.tmp("hm_ls0"); s1 = e.tmp("hm_ls1"); s2 = e.tmp("hm_ls2"); s3 = e.tmp("hm_ls3")
+    e.insn(f"{s0} = ds_read_b32 %lds_base")
+    e.insn(f"{s1} = ds_read_b32 %lds_base {{offset = 4}}")
+    e.insn(f"{s2} = ds_read_b32 %lds_base {{offset = 8}}")
+    e.insn(f"{s3} = ds_read_b32 %lds_base {{offset = 12}}")
+    a01 = e.tmp("hm_a01"); a23 = e.tmp("hm_a23"); at = e.tmp("hm_at")
+    e.insn(f"{a01} = v_add_f32 {s0}, {s1}")
+    e.insn(f"{a23} = v_add_f32 {s2}, {s3}")
+    e.insn(f"{at} = v_add_f32 {a01}, {a23}")
+    is_l0 = e.tmp("hm_il0")
+    e.insn(f"{is_l0} = v_cmp_eq_i32 {lane}, {c_zero}")
+    ex1 = e.tmp("hm_ex1"); exc1 = e.tmp("hm_exc1")
+    e.insn(f"{ex1}, {exc1} = s_and_saveexec_b64 {is_l0}")
+    p_v = e.tmp("hm_pv")
+    e.insn(f"{p_v} = v_mov_b32_copy %pm_b")
+    e.insn(f"global_store_b32_saddr {p_v}, {at}, %part_mix")
+    e.insn(f"s_mov_b64_exec {ex1}")
+    e.insn("low.br ^hm_nx")
+    e.label("^hm_nx")
+    e.insn("s_barrier")
+    t_n = e.tmp("hm_tn"); pm_n = e.tmp("hm_pmn")
+    hp_n = e.ptr_add_s_u64("%hp", row_s)
+    e.insn(f"{t_n} = s_add_u32 %t, {s_1}")
+    e.insn(f"{pm_n} = s_add_u32 %pm_b, {s_480}")
+    e.insn(f"low.br ^hm_lp({t_n}: reg<amdgpu.sgpr>, {hp_n}: reg<amdgpu.sgpr x2>, {pm_n}: reg<amdgpu.sgpr>)")
+
+    e.label("^hm_dn")
+    e.insn("return")
+    e.emit("}")
+
+    e.emit(f'kernel.def export("{name}") @{name}(%gx: index, %gy: index) {{')
+    e.emit("  %one = index.constant 1 : index\n  %w128 = index.constant 128 : index")
+    e.emit("  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%w128, %one, %one) : index")
+    e.emit("} launch(%part_mix: buffer, %out_h: buffer, %hc_fn: buffer, %D: i32, %T: i32) {")
+    e.emit("  %tid = kernel.workitem.id<x> : index\n  %bx = kernel.workgroup.id<x> : index\n  %by = kernel.workgroup.id<y> : index")
+    e.emit("  %t32 = index.cast %tid : index to i32\n  %bx32 = index.cast %bx : index to i32\n  %by32 = index.cast %by : index to i32")
+    e.emit("  %tv = vector.splat %t32 : vector<1xi32>")
+    e.emit(f"  low.invoke @{wname}(%tv, %bx32, %by32, %part_mix, %out_h, %hc_fn, %D, %T)")
+    e.emit("      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, i32, i32)")
+    e.emit("  kernel.return\n}")
+
+
+def emit_mhc_sinkhorn_finish_5_mt_loom(e: Emitter):
+    """Pure-Loom Zero-LDS Zero-Barrier Multi-Token Sinkhorn-20 Finish for mhc_post_mt (40-float part_ss) + hc_fn_120_mt.
+    Grid: (T, 1, 1), Block: (32, 1, 1) (1 Wave32/token, 0 B LDS, 0 barriers!).
+    """
+    name = "dsv41_mhc_sinkhorn_finish_5_mt_loom"
+    wname = f"w_{name}"
+    e.emit("")
+    e.emit(f"low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @{wname}(")
+    e.emit("    %tid: reg<amdgpu.vgpr>,")
+    e.emit("    %bx: reg<amdgpu.sgpr>,")
+    e.emit("    %pre_out: reg<amdgpu.sgpr x2>,")
+    e.emit("    %post_out: reg<amdgpu.sgpr x2>,")
+    e.emit("    %comb_out: reg<amdgpu.sgpr x2>,")
+    e.emit("    %part_mix: reg<amdgpu.sgpr x2>,")
+    e.emit("    %part_ss: reg<amdgpu.sgpr x2>,")
+    e.emit("    %hc_scale: reg<amdgpu.sgpr x2>,")
+    e.emit("    %hc_base: reg<amdgpu.sgpr x2>,")
+    e.emit("    %D: reg<amdgpu.sgpr>,")
+    e.emit("    %rms_eps_bits: reg<amdgpu.sgpr>,")
+    e.emit("    %hc_eps_bits: reg<amdgpu.sgpr>,")
+    e.emit("    %n_iters: reg<amdgpu.sgpr>) asm {")
+
+    s_1 = e.s_mov(1, "sm_1"); s_4 = e.s_mov(4, "sm_4"); s_6 = e.s_mov(6, "sm_6")
+    s_160 = e.s_mov(160, "sm_160"); s_480 = e.s_mov(480, "sm_480")
+    o16 = e.tmp("sm_o16"); o64 = e.tmp("sm_o64"); o160 = e.tmp("sm_o160"); o480 = e.tmp("sm_o480")
+    e.insn(f"{o16} = s_lshl_b32 %bx, {s_4}")
+    e.insn(f"{o64} = s_lshl_b32 %bx, {s_6}")
+    e.insn(f"{o160} = s_mul_i32 %bx, {s_160}")
+    e.insn(f"{o480} = s_mul_i32 %bx, {s_480}")
+    pre_p = e.ptr_add_s_u64("%pre_out", o16)
+    post_p = e.ptr_add_s_u64("%post_out", o16)
+    comb_p = e.ptr_add_s_u64("%comb_out", o64)
+    pm_p = e.ptr_add_s_u64("%part_mix", o480)
+    pss_p = e.ptr_add_s_u64("%part_ss", o160)
+
+    lane = e.tmp("sm_ln")
+    e.insn(f"{lane} = v_and_b32_src0_inline %tid, 31")
+    c_zero = e.v_mov(0, "sm_zv")
+    c_7 = e.v_mov(7, "sm_7")
+    c_8 = e.v_mov(8, "sm_8")
+    c_23 = e.v_mov(23, "sm_23")
+    c_1f = e.v_mov(f32_u32(1.0), "sm_1f")
+    c_2f = e.v_mov(f32_u32(2.0), "sm_2f")
+
+    ln_cl = e.tmp("sm_lcl"); ln_20 = e.tmp("sm_l20")
+    e.insn(f"{ln_cl} = v_min_u32 {lane}, {c_23}")
+    e.insn(f"{ln_20} = v_mul_lo_u32 {ln_cl}, {e.v_mov(20, 'sm_20')}")
+    m = []
+    for k in range(5):
+        mv = e.tmp(f"sm_m{k}")
+        of = f" {{offset = {k * 4}}}" if k else ""
+        e.insn(f"{mv} = global_load_b32_saddr {ln_20}, {pm_p}{of}")
+        m.append(mv)
+
+    # Reduce 40 floats of part_ss[0..39]: lane loads [0..31], lane<8 loads [32..39]
+    ln_b4 = e.tmp("sm_lb4"); ln_cl7 = e.tmp("sm_cl7"); ln_cl7_b4 = e.tmp("sm_cl7b4")
+    e.insn(f"{ln_b4} = v_lshlrev_b32_src0_inline {lane}, 2")
+    e.insn(f"{ln_cl7} = v_min_u32 {lane}, {c_7}")
+    e.insn(f"{ln_cl7_b4} = v_lshlrev_b32_src0_inline {ln_cl7}, 2")
+    ss0 = e.tmp("sm_ss0"); ss1 = e.tmp("sm_ss1")
+    e.insn(f"{ss0} = global_load_b32_saddr {ln_b4}, {pss_p}")
+    e.insn(f"{ss1} = global_load_b32_saddr {ln_cl7_b4}, {pss_p} {{offset = 128}}")
+
+    sc0 = e.tmp("sm_sc0"); sc1 = e.tmp("sm_sc1"); sc2 = e.tmp("sm_sc2"); hb = e.tmp("sm_hb")
+    ln_cl_b4 = e.tmp("sm_lcb4")
+    e.insn(f"{ln_cl_b4} = v_lshlrev_b32_src0_inline {ln_cl}, 2")
+    e.insn(f"{sc0} = global_load_b32_saddr {c_zero}, %hc_scale")
+    e.insn(f"{sc1} = global_load_b32_saddr {c_zero}, %hc_scale {{offset = 4}}")
+    e.insn(f"{sc2} = global_load_b32_saddr {c_zero}, %hc_scale {{offset = 8}}")
+    e.insn(f"{hb} = global_load_b32_saddr {ln_cl_b4}, %hc_base")
+
+    ma01 = e.tmp("sm_ma01"); ma23 = e.tmp("sm_ma23"); ma03 = e.tmp("sm_ma03"); macc = e.tmp("sm_macc")
+    e.insn(f"{ma01} = v_add_f32 {m[0]}, {m[1]}")
+    e.insn(f"{ma23} = v_add_f32 {m[2]}, {m[3]}")
+    e.insn(f"{ma03} = v_add_f32 {ma01}, {ma23}")
+    e.insn(f"{macc} = v_add_f32 {ma03}, {m[4]}")
+
+    is_lt8 = e.tmp("sm_lt8"); ss1_m = e.tmp("sm_ss1m"); sp_acc = e.tmp("sm_sp")
+    e.insn(f"{is_lt8} = v_cmp_lt_u32 {lane}, {c_8}")
+    e.insn(f"{ss1_m} = v_cndmask_b32 {c_zero}, {ss1}, {is_lt8}")
+    e.insn(f"{sp_acc} = v_add_f32 {ss0}, {ss1_m}")
+
+    pl16 = e.tmp("sm_pl16"); pa16 = e.tmp("sm_pa16")
+    e.insn(f"{pl16} = v_xor_b32 {lane}, {e.v_mov(16, 'sm_c16')}")
+    e.insn(f"{pa16} = v_lshlrev_b32_src0_inline {pl16}, 2")
+    cur_s = sp_acc
+    for ctrl in (353, 354, 356, 360):
+        o = e.tmp(f"sm_so{ctrl}"); n = e.tmp(f"sm_sn{ctrl}")
+        e.insn(f"{o} = v_mov_b32_dpp16 {cur_s} {{dpp_ctrl = {ctrl}}}")
+        e.insn(f"{n} = v_add_f32 {cur_s}, {o}")
+        cur_s = n
+    sbp = e.tmp("sm_sbp"); sacc = e.tmp("sm_sacc")
+    e.insn(f"{sbp} = ds_bpermute_b32 {pa16}, {cur_s}")
+    e.insn(f"{sacc} = v_add_f32 {cur_s}, {sbp}")
+
+    def rcp_nr1(x, tag):
+        r0 = e.tmp(f"{tag}r0"); t = e.tmp(f"{tag}t"); d = e.tmp(f"{tag}d"); r1 = e.tmp(f"{tag}r1")
+        e.insn(f"{r0} = v_rcp_f32 {x}")
+        e.insn(f"{t} = v_mul_f32 {x}, {r0}")
+        e.insn(f"{d} = v_sub_f32 {c_2f}, {t}")
+        e.insn(f"{r1} = v_mul_f32 {r0}, {d}")
+        return r1
+
+    d4_s = e.tmp("sm_d4s"); d4_v = e.tmp("sm_d4v"); d4_f = e.tmp("sm_d4f")
+    e.insn(f"{d4_s} = s_lshl_b32 %D, {e.s_mov(2, 'sm_s2d')}")
+    e.insn(f"{d4_v} = v_mov_b32_copy {d4_s}")
+    e.insn(f"{d4_f} = v_cvt_f32_u32 {d4_v}")
+    inv_d4 = rcp_nr1(d4_f, "sm_id4")
+    rms_e = e.v_mov_copy("%rms_eps_bits", "sm_re")
+    hc_e = e.v_mov_copy("%hc_eps_bits", "sm_he")
+    msq = e.tmp("sm_msq"); rstd = e.tmp("sm_rstd")
+    e.insn(f"{msq} = v_fma_f32 {sacc}, {inv_d4}, {rms_e}")
+    e.insn(f"{rstd} = v_rsq_f32 {msq}")
+
+    is_ge4 = e.tmp("sm_ge4"); is_ge8 = e.tmp("sm_ge8"); sc_01 = e.tmp("sm_sc01"); sc_v = e.tmp("sm_scv")
+    e.insn(f"{is_ge4} = v_cmp_ge_u32 {ln_cl}, {e.v_mov(4, 'sm_4v')}")
+    e.insn(f"{is_ge8} = v_cmp_ge_u32 {ln_cl}, {e.v_mov(8, 'sm_8v')}")
+    e.insn(f"{sc_01} = v_cndmask_b32 {sc0}, {sc1}, {is_ge4}")
+    e.insn(f"{sc_v} = v_cndmask_b32 {sc_01}, {sc2}, {is_ge8}")
+    m_norm = e.tmp("sm_mn"); val = e.tmp("sm_val")
+    e.insn(f"{m_norm} = v_mul_f32 {macc}, {rstd}")
+    e.insn(f"{val} = v_fma_f32 {m_norm}, {sc_v}, {hb}")
+
+    c_neg_l2e = e.v_mov(f32_u32(-1.4426950408889634), "sm_nl2e")
+    c_l2e = e.v_mov(f32_u32(1.4426950408889634), "sm_l2e")
+    nv = e.tmp("sm_nv"); ex = e.tmp("sm_ex"); dn = e.tmp("sm_dn")
+    e.insn(f"{nv} = v_mul_f32 {val}, {c_neg_l2e}")
+    e.insn(f"{ex} = v_exp_f32 {nv}")
+    e.insn(f"{dn} = v_add_f32 {c_1f}, {ex}")
+    sig = rcp_nr1(dn, "sm_sg")
+    pre_v = e.tmp("sm_pre"); post_v = e.tmp("sm_pst")
+    e.insn(f"{pre_v} = v_add_f32 {sig}, {hc_e}")
+    e.insn(f"{post_v} = v_mul_f32 {sig}, {c_2f}")
+
+    ln_m3 = e.tmp("sm_lm3"); p_src_pre = e.tmp("sm_pspr"); p_src_pst = e.tmp("sm_psps")
+    pre_03 = e.tmp("sm_pr03"); pst_03 = e.tmp("sm_ps03")
+    e.insn(f"{ln_m3} = v_and_b32_src0_inline {lane}, 3")
+    e.insn(f"{p_src_pre} = v_lshlrev_b32_src0_inline {ln_m3}, 2")
+    e.insn(f"{p_src_pst} = v_add_u32 {p_src_pre}, {e.v_mov(16, 'sm_16v')}")
+    e.insn(f"{pre_03} = ds_bpermute_b32 {p_src_pre}, {pre_v}")
+    e.insn(f"{pst_03} = ds_bpermute_b32 {p_src_pst}, {post_v}")
+    is_lt4 = e.tmp("sm_lt4"); ex4 = e.tmp("sm_ex4"); exc4 = e.tmp("sm_exc4")
+    e.insn(f"{is_lt4} = v_cmp_lt_u32 {lane}, {e.v_mov(4, 'sm_4vl')}")
+    e.insn(f"{ex4}, {exc4} = s_and_saveexec_b64 {is_lt4}")
+    e.insn(f"global_store_b32_saddr {ln_b4}, {pre_03}, {pre_p}")
+    e.insn(f"global_store_b32_saddr {ln_b4}, {pst_03}, {post_p}")
+    e.insn(f"s_mov_b64_exec {ex4}")
+
+    l16 = e.tmp("sm_l16"); l16_p8 = e.tmp("sm_l16p8"); l16_bp = e.tmp("sm_l16bp"); c0 = e.tmp("sm_c0")
+    e.insn(f"{l16} = v_and_b32_src0_inline {lane}, 15")
+    e.insn(f"{l16_p8} = v_add_u32 {l16}, {e.v_mov(8, 'sm_8c')}")
+    e.insn(f"{l16_bp} = v_lshlrev_b32_src0_inline {l16_p8}, 2")
+    e.insn(f"{c0} = ds_bpermute_b32 {l16_bp}, {val}")
+
+    def dpp_row_max(v, tag):
+        t0 = e.tmp(f"{tag}0"); m0 = e.tmp(f"{tag}m0"); t1 = e.tmp(f"{tag}1"); m1 = e.tmp(f"{tag}m1")
+        e.insn(f"{t0} = v_mov_b32_dpp16 {v} {{dpp_ctrl = 353}}")
+        e.insn(f"{m0} = v_max_f32 {v}, {t0}")
+        e.insn(f"{t1} = v_mov_b32_dpp16 {m0} {{dpp_ctrl = 354}}")
+        e.insn(f"{m1} = v_max_f32 {m0}, {t1}")
+        return m1
+
+    def dpp_row_sum(v, tag):
+        t0 = e.tmp(f"{tag}0"); s0 = e.tmp(f"{tag}s0"); t1 = e.tmp(f"{tag}1"); s1 = e.tmp(f"{tag}s1")
+        e.insn(f"{t0} = v_mov_b32_dpp16 {v} {{dpp_ctrl = 353}}")
+        e.insn(f"{s0} = v_add_f32 {v}, {t0}")
+        e.insn(f"{t1} = v_mov_b32_dpp16 {s0} {{dpp_ctrl = 354}}")
+        e.insn(f"{s1} = v_add_f32 {s0}, {t1}")
+        return s1
+
+    def dpp_col_sum(v, tag):
+        t0 = e.tmp(f"{tag}0"); s0 = e.tmp(f"{tag}s0"); t1 = e.tmp(f"{tag}1"); s1 = e.tmp(f"{tag}s1")
+        e.insn(f"{t0} = v_mov_b32_dpp16 {v} {{dpp_ctrl = 356}}")
+        e.insn(f"{s0} = v_add_f32 {v}, {t0}")
+        e.insn(f"{t1} = v_mov_b32_dpp16 {s0} {{dpp_ctrl = 360}}")
+        e.insn(f"{s1} = v_add_f32 {s0}, {t1}")
+        return s1
+
+    rm0 = dpp_row_max(c0, "sm_rm")
+    cd = e.tmp("sm_cd"); cdl = e.tmp("sm_cdl"); ce = e.tmp("sm_ce")
+    e.insn(f"{cd} = v_sub_f32 {c0}, {rm0}")
+    e.insn(f"{cdl} = v_mul_f32 {cd}, {c_l2e}")
+    e.insn(f"{ce} = v_exp_f32 {cdl}")
+    rs0 = dpp_row_sum(ce, "sm_rs0")
+    irs0 = rcp_nr1(rs0, "sm_ir0")
+    cr0 = e.tmp("sm_cr0")
+    e.insn(f"{cr0} = v_fma_f32 {ce}, {irs0}, {hc_e}")
+    cs0 = dpp_col_sum(cr0, "sm_cs0")
+    cs0e = e.tmp("sm_cs0e"); cc0 = e.tmp("sm_cc0")
+    e.insn(f"{cs0e} = v_add_f32 {cs0}, {hc_e}")
+    ics0 = rcp_nr1(cs0e, "sm_ic0")
+    e.insn(f"{cc0} = v_mul_f32 {cr0}, {ics0}")
+
+    e.insn(f"low.br ^sm_it({s_1}: reg<amdgpu.sgpr>, {cc0}: reg<amdgpu.vgpr>)")
+    e.label("^sm_it(%it: reg<amdgpu.sgpr>, %cv: reg<amdgpu.vgpr>)")
+    it_go = e.tmp("sm_igo")
+    e.insn(f"{it_go} = s_cmp_lt_i32 %it, %n_iters")
+    e.insn(f"low.cond_br {it_go}, ^sm_ib, ^sm_id : reg<amdgpu.scc>")
+    e.label("^sm_ib")
+    rsi = dpp_row_sum("%cv", "sm_rsi")
+    rsie = e.tmp("sm_rsie"); cri = e.tmp("sm_cri")
+    e.insn(f"{rsie} = v_add_f32 {rsi}, {hc_e}")
+    irsi = rcp_nr1(rsie, "sm_iri")
+    e.insn(f"{cri} = v_mul_f32 %cv, {irsi}")
+    csi = dpp_col_sum(cri, "sm_csi")
+    csie = e.tmp("sm_csie"); cci = e.tmp("sm_cci")
+    e.insn(f"{csie} = v_add_f32 {csi}, {hc_e}")
+    icsi = rcp_nr1(csie, "sm_ici")
+    e.insn(f"{cci} = v_mul_f32 {cri}, {icsi}")
+    it_n = e.tmp("sm_itn")
+    e.insn(f"{it_n} = s_add_u32 %it, {s_1}")
+    e.insn(f"low.br ^sm_it({it_n}: reg<amdgpu.sgpr>, {cci}: reg<amdgpu.vgpr>)")
+
+    e.label("^sm_id")
+    is_lt16 = e.tmp("sm_lt16"); ex16 = e.tmp("sm_ex16"); exc16 = e.tmp("sm_exc16")
+    e.insn(f"{is_lt16} = v_cmp_lt_u32 {lane}, {e.v_mov(16, 'sm_16vl')}")
+    e.insn(f"{ex16}, {exc16} = s_and_saveexec_b64 {is_lt16}")
+    e.insn(f"global_store_b32_saddr {ln_b4}, %cv, {comb_p}")
+    e.insn(f"s_mov_b64_exec {ex16}")
+    e.insn("return")
+    e.emit("}")
+
+    e.emit(f'kernel.def export("{name}") @{name}(%gx: index) {{')
+    e.emit("  %one = index.constant 1 : index")
+    e.emit("  %w32 = index.constant 32 : index")
+    e.emit("  kernel.launch.config workgroups(%gx, %one, %one) workgroup_size(%w32, %one, %one) : index")
+    e.emit("} launch(%pre_out: buffer, %post_out: buffer, %comb_out: buffer, %part_mix: buffer, %part_ss: buffer, %hc_scale: buffer, %hc_base: buffer, %D: i32, %rms_eps_bits: i32, %hc_eps_bits: i32, %n_iters: i32) {")
+    e.emit("  %tid = kernel.workitem.id<x> : index")
+    e.emit("  %bx = kernel.workgroup.id<x> : index")
+    e.emit("  %t32 = index.cast %tid : index to i32")
+    e.emit("  %bx32 = index.cast %bx : index to i32")
+    e.emit("  %tv = vector.splat %t32 : vector<1xi32>")
+    e.emit(f"  low.invoke @{wname}(%tv, %bx32, %pre_out, %post_out, %comb_out, %part_mix, %part_ss, %hc_scale, %hc_base, %D, %rms_eps_bits, %hc_eps_bits, %n_iters)")
+    e.emit("      : (vector<1xi32>, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32)")
+    e.emit("  kernel.return")
+    e.emit("}")
+
 def main():
     out_path = sys.argv[1] if len(sys.argv) > 1 else "kernels/dsv41_prefill.loom"
     e = Emitter()
@@ -10443,6 +11020,10 @@ def main():
     emit_mhc_post_rmsnorm_t1_loom(e, True)
     emit_hc_fn_120_loom(e)
     emit_mhc_sinkhorn_finish_5_loom(e)
+    emit_mhc_post_rmsnorm_mt_loom(e, False)
+    emit_mhc_post_rmsnorm_mt_loom(e, True)
+    emit_hc_fn_120_mt_loom(e)
+    emit_mhc_sinkhorn_finish_5_mt_loom(e)
     emit_kv_norm_rope_win_loom(e)
     emit_q_rope_inplace_loom(e)
     emit_mhc_post_mixes_t64(e, sub_is_f32=False)

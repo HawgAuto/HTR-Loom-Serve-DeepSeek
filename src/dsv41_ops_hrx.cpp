@@ -116,6 +116,10 @@ inline constexpr const char* kSymLoomMhcPostT1Bf16 = "dsv41_mhc_post_t1_loom_bf1
 inline constexpr const char* kSymLoomMhcPostT1F32  = "dsv41_mhc_post_t1_loom_f32";
 inline constexpr const char* kSymLoomHcFn120       = "dsv41_hc_fn_120_loom";
 inline constexpr const char* kSymLoomMhcSk5        = "dsv41_mhc_sinkhorn_finish_5_loom";
+inline constexpr const char* kSymLoomMhcPostMtBf16 = "dsv41_mhc_post_mt_loom_bf16";
+inline constexpr const char* kSymLoomMhcPostMtF32  = "dsv41_mhc_post_mt_loom_f32";
+inline constexpr const char* kSymLoomHcFn120Mt     = "dsv41_hc_fn_120_mt_loom";
+inline constexpr const char* kSymLoomMhcSk5Mt      = "dsv41_mhc_sinkhorn_finish_5_mt_loom";
 inline constexpr const char* kSymLoomSparseAttn = "dsv41_sparse_attn_prefill_loom";
 inline constexpr const char* kSymLoomDecodeAttn = "dsv41_sparse_attn_decode_loom";
 inline constexpr const char* kSymLoomDecodeAttn2H = "dsv41_sparse_attn_decode_2h_loom";
@@ -211,6 +215,10 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
                          has_export(mod_prefill_, kSymLoomMhcPostT1F32) &&
                          has_export(mod_prefill_, kSymLoomHcFn120) &&
                          has_export(mod_prefill_, kSymLoomMhcSk5);
+      has_loom_mhc_mt_ = has_export(mod_prefill_, kSymLoomMhcPostMtBf16) &&
+                         has_export(mod_prefill_, kSymLoomMhcPostMtF32) &&
+                         has_export(mod_prefill_, kSymLoomHcFn120Mt) &&
+                         has_export(mod_prefill_, kSymLoomMhcSk5Mt);
       has_loom_sparse_attn_ = has_export(mod_prefill_, kSymLoomSparseAttn);
       has_loom_decode_attn_ = has_export(mod_prefill_, kSymLoomDecodeAttn) &&
                               has_export(mod_prefill_, kSymLoomDecodeAttnReduce);
@@ -475,6 +483,38 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
       } sc5{D, rms_eps, hc_eps, sinkhorn_iters};
       ctx.dispatch(mod_prefill_, kSymLoomMhcSk5,
                    1u, 1u, 1u, srefs, 7, &sc5, sizeof(sc5), 32u, 1u, 1u);
+    }
+    return;
+  }
+  // Fast Pure-Loom T=2..15 path: reads hc_fn ONCE from DRAM for all T tokens (8x less traffic at T=8!).
+  static const bool no_mhc_mt = env_flag_enabled("DSV41_NO_MHC_MT_LOOM");
+  if (!no_mhc_mt && has_loom_mhc_mt_ && T >= 2 && T <= 15 && D == 5120 && hc_is_bf16 &&
+      part_mix.size() >= static_cast<size_t>(T) * 120u * sizeof(float) &&
+      part_ss.size() >= static_cast<size_t>(T) * 40u * sizeof(float)) {
+    {
+      hrx_buffer_ref_t refs[6] = {
+          out_h.ref(), part_ss.ref(), sub.ref(), res.ref(), cur_post.ref(), cur_comb.ref()};
+      int32_t d_arg = D;
+      ctx.dispatch(mod_prefill_, sub_is_f32 ? kSymLoomMhcPostMtF32 : kSymLoomMhcPostMtBf16,
+                   40u, static_cast<uint32_t>(T), 1u, refs, 6, &d_arg, sizeof(d_arg), 128u, 1u, 1u);
+    }
+    {
+      hrx_buffer_ref_t refs[3] = {part_mix.ref(), out_h.ref(), hc_fn.ref()};
+      struct __attribute__((packed)) HMC { int32_t D, T; } hmc{D, T};
+      ctx.dispatch(mod_prefill_, kSymLoomHcFn120Mt,
+                   5u, 24u, 1u, refs, 3, &hmc, sizeof(hmc), 128u, 1u, 1u);
+    }
+    {
+      hrx_buffer_ref_t srefs[7] = {
+          pre_out.ref(), post_out.ref(), comb_out.ref(),
+          part_mix.ref(), part_ss.ref(), hc_scale.ref(), hc_base.ref()};
+      struct __attribute__((packed)) SC5 {
+        int32_t D;
+        float rms_eps, hc_eps;
+        int32_t sinkhorn_iters;
+      } sc5{D, rms_eps, hc_eps, sinkhorn_iters};
+      ctx.dispatch(mod_prefill_, kSymLoomMhcSk5Mt,
+                   static_cast<uint32_t>(T), 1u, 1u, srefs, 7, &sc5, sizeof(sc5), 32u, 1u, 1u);
     }
     return;
   }
