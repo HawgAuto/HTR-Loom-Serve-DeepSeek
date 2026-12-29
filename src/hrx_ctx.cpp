@@ -769,6 +769,10 @@ void HrxContext::record_event(hrx_event_t ev) const {
   HRX_CHECK(hrx_event_record(ev, stream_));
 }
 
+void HrxContext::sync_event(hrx_event_t ev, uint32_t wait_flags) const {
+  HRX_CHECK(hrx_event_synchronize(ev, static_cast<hrx_wait_flags_t>(wait_flags)));
+}
+
 float HrxContext::elapsed_ms(hrx_event_t start, hrx_event_t stop) const {
   float ms = 0.0f;
   HRX_CHECK(hrx_event_elapsed_time(start, stop, &ms));

@@ -483,6 +483,13 @@ struct EngineAux {
   htr::HrxBuffer b_tree_sin_f32[2];     // F32 [16, 32]
   int tree_last_start_pos = 0;
   int tree_last_T = 0;
+  hrx_event_t stream_route_ev = nullptr;
+  ~EngineAux() {
+    if (stream_route_ev) {
+      hrx_event_release(stream_route_ev);
+      stream_route_ev = nullptr;
+    }
+  }
   GraphSetT& get_batch_graph(const BatchGraphKey& key) {
     auto it = batch_graph_map.find(key);
     if (it != batch_graph_map.end()) {
@@ -676,8 +683,14 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
     if (!htr_.has_moe_k3p() || !htr_.has_moe_k3p_f16()) {
       throw std::runtime_error("Dsv41Engine: K3P streaming mode requires htr_w11_moe_k3p*.hsaco");
     }
-    std::printf("[Dsv41Engine] MoE streaming ENABLED (mode=%s, raw_moe=%.2f GiB, poolA=%dL poolB=%dL, w13=0x%06X w2=0x%06X)\n",
-                opts_.moe_streaming_mode.c_str(),
+    // Layer-First streaming prefill hard-caps micro-chunks to ub <= 2048; capping max_t_ here
+    // reclaims ~2.4 GiB of unused T=11264 scratch buffers and hands ~190 extra resident expert
+    // slots straight to HtrExpertCache with identical OS headroom (opt-out: DSV41_STREAM_KEEP_MAX_T=1).
+    if (!env_flag_enabled("DSV41_STREAM_KEEP_MAX_T") && max_t_ > 2048) {
+      max_t_ = 2048;
+    }
+    std::printf("[Dsv41Engine] MoE streaming ENABLED (mode=%s, max_t=%d, raw_moe=%.2f GiB, poolA=%dL poolB=%dL, w13=0x%06X w2=0x%06X)\n",
+                opts_.moe_streaming_mode.c_str(), max_t_,
                 static_cast<double>(moe_scan.routed_moe_qw_bytes) / (1024.0 * 1024.0 * 1024.0),
                 num_pool_a_layers, num_pool_b_layers,
                 moe_scan.w13_k4_mask, moe_scan.w2_k4_mask);
@@ -960,13 +973,18 @@ void Dsv41Engine::alloc_runtime_buffers() {
   const bool lean_moe = htr_.moe_one_pass(weights_.layer(0).moe);
   // MoE on the packed weights runs a whole prefill chunk in one pass (up to 16384 tokens), so its scratch must hold
   // all of T. The unpacked path splits into passes of at most 2048 tokens.
+  // In K3P streaming mode, b_moe_mid_ is ONLY used for T<=48 decode (prefill uses fused256 -> b_moe_h_ -> BF16 b_moe_out_).
   const size_t moe_t = std::min(T, static_cast<size_t>(lean_moe ? 16384 : 4096));
-  const size_t moe_mid_b = lean_moe ? std::max<size_t>(48u * K * (2 * INTER) * sizeof(float), moe_t * K * (2 * INTER) * sizeof(uint16_t))
-                                    : (moe_t * K * (2 * INTER) * sizeof(float));
-  const size_t moe_h_b   = lean_moe ? std::max<size_t>(48u * K * INTER * sizeof(uint16_t), moe_t * K * INTER * sizeof(uint16_t))
-                                    : (moe_t * K * INTER * sizeof(uint16_t));
-  const size_t moe_out_b = lean_moe ? std::max<size_t>(48u * K * D * sizeof(float), moe_t * K * D * sizeof(uint16_t))
-                                    : (moe_t * K * D * sizeof(float));
+  const size_t moe_mid_b = moe_streaming_
+      ? (48u * K * (2 * INTER) * sizeof(float))
+      : (lean_moe ? std::max<size_t>(48u * K * (2 * INTER) * sizeof(float), moe_t * K * (2 * INTER) * sizeof(uint16_t))
+                  : (moe_t * K * (2 * INTER) * sizeof(float)));
+  const size_t moe_h_b   = (lean_moe || moe_streaming_)
+      ? std::max<size_t>(48u * K * INTER * sizeof(uint16_t), moe_t * K * INTER * sizeof(uint16_t))
+      : (moe_t * K * INTER * sizeof(uint16_t));
+  const size_t moe_out_b = (lean_moe || moe_streaming_)
+      ? std::max<size_t>(48u * K * D * sizeof(float), moe_t * K * D * sizeof(uint16_t))
+      : (moe_t * K * D * sizeof(float));
   // Rotated input: one INT8 pass over all 8 attention-output groups, or two FP16 passes of half the tokens.
   const size_t sx_bytes = std::max(T * 8u * 4352u, max_logits_t * 2u * static_cast<size_t>(D) * sizeof(uint16_t));
   const size_t idx_scores_bytes = idx_t * static_cast<size_t>(max_comp_cap_) * sizeof(float);
@@ -1066,7 +1084,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
     const size_t max_k3p_groups = std::max<size_t>(2048u, static_cast<size_t>(E) + max_pairs / 256u + 64u);
     b_k3p_grp_e_      = alloc(max_k3p_groups * sizeof(int32_t));
     b_dec_hbm_plan_   = alloc(16384u);
-    b_dec_hbm_mid_    = alloc_dev(48u * static_cast<size_t>(K) * 2u * static_cast<size_t>(INTER) * sizeof(float));
+    b_dec_hbm_mid_    = alloc_dev(48u * static_cast<size_t>(K) * 2u * static_cast<size_t>(Config::MOE_INTER_SIZE) * sizeof(float));
     b_k3p_grp_off_    = alloc(max_k3p_groups * sizeof(int32_t));
     b_k3p_grp_cnt_    = alloc(max_k3p_groups * sizeof(int32_t));
     b_k3p_ssl_        = alloc(max_pairs * sizeof(int32_t));
@@ -1139,8 +1157,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
   }
   std::memset(b_comp_lat_.host_ptr(), 0, b_comp_lat_.size());
   b_argmax_      = alloc(64);
-  b_last_main_h_ = alloc_dev((opts_.dspark_k > 0) ? (T * D * sizeof(uint16_t)) : 64);
-  ced_stash_len_ = 0;
+  b_last_main_h_ = alloc_dev(64); // legacy unused placeholder (DSpark reads b_h_ directly)
   ced_stash_len_ = 0;
 
   auto& aux = get_aux(this);
@@ -2248,9 +2265,18 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   if (use_g) {
     auto& gs = aux.verify_graphs[static_cast<size_t>(T)];
     if (moe_streaming_) {
+      static const bool use_route_ev = !env_flag_enabled("DSV41_NO_ROUTE_EVENT");
       gs.stream_route_g[static_cast<size_t>(l)].launch(ctx_->stream());
-      prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false);
-      gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      if (use_route_ev) {
+        if (!aux.stream_route_ev) aux.stream_route_ev = ctx_->create_event(/*timed=*/false);
+        ctx_->record_event(aux.stream_route_ev);
+        gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+        ctx_->flush();
+        prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false, aux.stream_route_ev);
+      } else {
+        prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false);
+        gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      }
       dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                              /*use_prefill_groups=*/false);
@@ -5623,9 +5649,18 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
     if (vg_ready) {
       auto& gs = aux.verify_graphs[static_cast<size_t>(total_T)];
       if (moe_streaming_) {
+        static const bool use_route_ev_vb = !env_flag_enabled("DSV41_NO_ROUTE_EVENT");
         gs.stream_route_g[static_cast<size_t>(l)].launch(ctx_->stream());
-        prefetch_streaming_moe_after_router(l, total_T, /*is_prefill_chunk=*/false);
-        gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+        if (use_route_ev_vb) {
+          if (!aux.stream_route_ev) aux.stream_route_ev = ctx_->create_event(/*timed=*/false);
+          ctx_->record_event(aux.stream_route_ev);
+          gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+          ctx_->flush();
+          prefetch_streaming_moe_after_router(l, total_T, /*is_prefill_chunk=*/false, aux.stream_route_ev);
+        } else {
+          prefetch_streaming_moe_after_router(l, total_T, /*is_prefill_chunk=*/false);
+          gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+        }
         dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                                /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                                /*use_prefill_groups=*/false);
@@ -6364,9 +6399,18 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
     }
 
     if (moe_streaming_) {
+      static const bool use_route_ev = !env_flag_enabled("DSV41_NO_ROUTE_EVENT");
       gs.stream_route_g[static_cast<size_t>(l)].launch(ctx_->stream());
-      prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false);
-      gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      if (use_route_ev) {
+        if (!aux.stream_route_ev) aux.stream_route_ev = ctx_->create_event(/*timed=*/false);
+        ctx_->record_event(aux.stream_route_ev);
+        gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+        ctx_->flush();
+        prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false, aux.stream_route_ev);
+      } else {
+        prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false);
+        gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      }
       dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                              /*use_prefill_groups=*/false);
@@ -6553,13 +6597,25 @@ void Dsv41Engine::finish_streaming_step(bool is_decode_step, int n_toks) {
   step_moe_misses_ = 0;
 }
 
-void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_prefill_chunk) {
+void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_prefill_chunk,
+                                                      hrx_event_t route_ev) {
   static const bool no_early = env_flag_enabled("DSV41_NO_EARLY_ROUTER_PREFETCH");
   if (no_early || !moe_streaming_ || T <= 0 || T > 48) return;
   constexpr int E = Config::N_ROUTED_EXPERTS;
   constexpr int K = Config::TOP_K;
 
-  ctx_->sync();
+  if (route_ev) {
+    static const uint32_t wait_flags = []() -> uint32_t {
+      const char* e = std::getenv("DSV41_EVENT_WAIT_MODE");
+      int m = (e && *e) ? std::atoi(e) : 1; // 0=NONE, 1=YIELD (bounded spin), 2=ACTIVE
+      if (m == 2) return HRX_WAIT_FLAG_ACTIVE;
+      if (m == 1) return HRX_WAIT_FLAG_YIELD;
+      return HRX_WAIT_FLAG_NONE;
+    }();
+    ctx_->sync_event(route_ev, wait_flags);
+  } else {
+    ctx_->sync();
+  }
   const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
   if (routing_trace_cb_) routing_trace_cb_(l, T, ids);
   const int n_pairs = T * K;
@@ -7075,7 +7131,12 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
   };
 
   const int ring_n = expert_cache_.acquire_prefill_ring(32);
-  const size_t max_batch_pairs = static_cast<size_t>(max_t_) * K;
+  const size_t max_batch_pairs = std::min<size_t>({
+      static_cast<size_t>(max_t_) * K,
+      b_moe_h_.size() / (static_cast<size_t>(Config::MOE_INTER_SIZE) * sizeof(uint16_t)),
+      b_moe_out_.size() / (static_cast<size_t>(D) * sizeof(uint16_t)),
+      b_k3p_ssl_.size() / sizeof(int32_t),
+  });
   int yoco_prewarm_cursor = 0;
 
   std::fprintf(stderr, "[LayerFirstPrefill] slot=%d rem=%d super_block=%d ub=%d ring=%d scratch=%.1f MiB\n",

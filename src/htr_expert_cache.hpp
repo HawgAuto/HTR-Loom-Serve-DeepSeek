@@ -56,7 +56,7 @@ class HtrExpertCache {
   struct Options {
     double cache_gib = 0.0;       // 0 = auto-size from MemAvailable - headroom_gib
     double headroom_gib = 6.0;    // OS/transient safety margin when cache_gib == 0
-    float pool_a_frac = 0.58f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
+    float pool_a_frac = 0.54f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
     int num_slots_a = 0;          // Optional explicit Pool A slot override (tests)
     int num_slots_b = 0;          // Optional explicit Pool B slot override (tests)
     int io_qd = 64;

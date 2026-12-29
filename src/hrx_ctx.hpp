@@ -239,6 +239,7 @@ class HrxContext {
   // Hardware GPU event timing (milliseconds between record_start and record_stop).
   hrx_event_t create_event(bool timed = true) const;
   void record_event(hrx_event_t ev) const;
+  void sync_event(hrx_event_t ev, uint32_t wait_flags = HRX_WAIT_FLAG_NONE) const;
   float elapsed_ms(hrx_event_t start, hrx_event_t stop) const;
 
   // Opt-in hardware GPU timestamp profiler (zero overhead when inactive).
