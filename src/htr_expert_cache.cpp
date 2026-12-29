@@ -1095,10 +1095,14 @@ void HtrExpertCache::unpin_slots(const std::vector<HtrExpertReq>& reqs) {
 
 void HtrExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_ids) {
   if (next_layer < 0 || next_layer >= Config::NUM_LAYERS) return;
+  if (demand_pending_pieces_.load(std::memory_order_relaxed) > 0) return;
   std::unique_lock<std::mutex> lk(mu_);
+  if (!demand_q_.empty() || pred_q_.size() >= 8) return;
   bool queued_any = false;
+  int added = 0;
   auto& pred_list = layer_preds_[next_layer];
   for (int eid : expert_ids) {
+    if (added >= 2 || pred_q_.size() >= 12) break;
     if (!has_expert_on_disk(eid) || find_slot_locked(eid) >= 0) continue;
     int sid = -1;
     try {
@@ -1127,6 +1131,7 @@ void HtrExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expe
     build_pieces_locked(sid, eid, next_layer, 1, job);
     for (const auto& pc : job->unsent) pred_q_.push_back(pc);
     queued_any = true;
+    added++;
   }
   lk.unlock();
   if (queued_any) cv_io_.notify_one();
@@ -1921,8 +1926,10 @@ void HtrExpertCache::io_thread_main() {
   int bg_inflight = 0;
 
   const bool is_2x = (num_stripes_ >= 2);
-  const int pred_tail_thresh = is_2x ? 2 : 0;
-  const int eff_pred_max = is_2x ? std::max(opts_.pred_max_inflight, 4) : std::min(opts_.pred_max_inflight, 2);
+  // Strict NVMe-idle gate: with K3P v2 intra-expert 2x striping, demand misses use both drives,
+  // so only submit speculative Crystal reads when zero demand pieces are in-flight!
+  const int pred_tail_thresh = 0;
+  const int eff_pred_max = is_2x ? std::min(opts_.pred_max_inflight, 4) : std::min(opts_.pred_max_inflight, 2);
 
   auto pop_next_piece_locked = [&](Piece& out) -> bool {
     if (!demand_q_.empty()) {

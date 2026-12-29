@@ -6528,8 +6528,9 @@ void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_pref
   ctx_->sync();
   const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
   const int n_pairs = T * K;
-  if (T == 1 && crystal_prefetch_.loaded()) {
-    crystal_prefetch_.observe_and_trigger_async(l, ids, K, /*lookahead=*/4, /*max_experts=*/6);
+  if (T <= 16 && crystal_prefetch_.loaded()) {
+    const bool nvme_idle = (ema_moe_misses_per_tok_ < 12.0f) && expert_cache_.demand_nvme_idle();
+    crystal_prefetch_.observe_and_trigger_async(l, ids, n_pairs, /*lookahead=*/4, /*max_experts=*/4, nvme_idle);
   }
   uint8_t seen[E] = {};
   int uniq_g[E];
@@ -6574,8 +6575,9 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       ctx_->sync();
       const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
       const int n_pairs = T * K;
-      if (T == 1 && crystal_prefetch_.loaded()) {
-        crystal_prefetch_.observe_and_trigger_async(l, ids, K, /*lookahead=*/4, /*max_experts=*/6);
+      if (T <= 16 && crystal_prefetch_.loaded()) {
+        const bool nvme_idle = (ema_moe_misses_per_tok_ < 12.0f) && expert_cache_.demand_nvme_idle();
+        crystal_prefetch_.observe_and_trigger_async(l, ids, n_pairs, /*lookahead=*/4, /*max_experts=*/4, nvme_idle);
       }
       uint8_t seen[E] = {};
       int uniq_g[E];

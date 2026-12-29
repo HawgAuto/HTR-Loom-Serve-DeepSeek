@@ -130,6 +130,7 @@ class HtrExpertCache {
   int prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve = 32);
   void cancel_pending_bg();
   int pending_bg_pieces() const;
+  bool demand_nvme_idle() const { return demand_pending_pieces_.load(std::memory_order_relaxed) == 0; }
   int pending_demand_pieces() const;
   void set_prefill_bg_mode(bool on) { prefill_bg_mode_.store(on, std::memory_order_release); }
 
