@@ -278,7 +278,7 @@ def main(path):
 
             e.label(f"^{lp}_ent")
             xgs_p = issue_x(None, "p")
-            rw_i = e.load_soa_row_states_k4_words(qw_ptr_k, "%half", "%r", k4, f"{lp}sip_", nt=True, kg_s=qs0)
+            rw_i = e.load_soa_row_states_k4_words(qw_ptr_k, "%half", "%r", k4, f"{lp}sip_", nt=False, kg_s=qs0)
             store_x(xgs_p, None, "p")
             phi_i = [
                 f"{qs0}: reg<amdgpu.sgpr>",
@@ -305,7 +305,7 @@ def main(path):
             qwp_n = f"%{lp}_qwp"
             kgn_v = e.v_mov_copy(kg_n, f"{lp}kgnv"); ks_n = e.tmp(f"{lp}ksn")
             e.insn(f"{ks_n} = v_add_u32 {kgn_v}, %half")
-            rw_n = e.load_soa_row_states_k4_words(qwp_n, ks_n, "%r", k4, f"{lp}srp_", nt=True, kg_s=kg_n)
+            rw_n = e.load_soa_row_states_k4_words(qwp_n, ks_n, "%r", k4, f"{lp}srp_", nt=False, kg_s=kg_n)
             xgs_n = issue_x(kg_n, "n")
             phi_pf = [
                 f"{kg_n}: reg<amdgpu.sgpr>",
@@ -553,10 +553,14 @@ def main(path):
                 e.insn(f"{s} = v_add_u32 {yf}, {c_7f}")
                 e.insn(f"{r} = v_add_u32 {s}, {o}")
                 rs.append(r)
+            pks_cx = []
             for j in range(2):
                 pk = e.tmp(f"{p}pk_{batch}_{j}")
                 e.insn(f"{pk} = v_perm_b32 {rs[2 * j + 1]}, {rs[2 * j]}, {c_bs}")
-                e.insn(f"global_store_b32_saddr {oad}, {pk}, %out" + (" {offset = 4}" if j else ""))
+                pks_cx.append(pk)
+            bpk = e.tmp(f"{p}bpk_{batch}")
+            e.insn(f"{bpk} = concat({pks_cx[0]}, {pks_cx[1]}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>")
+            e.insn(f"global_store_b64_saddr {oad}, {bpk}, %out")
             e.insn(f"low.br {b_nx}")
             e.label(b_nx)
 
@@ -849,7 +853,7 @@ def main(path):
 
             e.label(f"^{lp}_ent")
             xgs_p = issue_x(None, "p")
-            rw_i = e.load_soa_row_states_k4_words(qw_ptr_k, "%half", "%r", k4, f"{lp}sip_", nt=True, kg_s=qs0)
+            rw_i = e.load_soa_row_states_k4_words(qw_ptr_k, "%half", "%r", k4, f"{lp}sip_", nt=False, kg_s=qs0)
             store_x(xgs_p, None, "p")
             phi_i = [
                 f"{qs0}: reg<amdgpu.sgpr>",
@@ -876,7 +880,7 @@ def main(path):
             qwp_n = f"%{lp}_qwp"
             kgn_v = e.v_mov_copy(kg_n, f"{lp}kgnv"); ks_n = e.tmp(f"{lp}ksn")
             e.insn(f"{ks_n} = v_add_u32 {kgn_v}, %half")
-            rw_n = e.load_soa_row_states_k4_words(qwp_n, ks_n, "%r", k4, f"{lp}srp_", nt=True, kg_s=kg_n)
+            rw_n = e.load_soa_row_states_k4_words(qwp_n, ks_n, "%r", k4, f"{lp}srp_", nt=False, kg_s=kg_n)
             xgs_n = issue_x(kg_n, "n")
             phi_pf = [
                 f"{kg_n}: reg<amdgpu.sgpr>",
@@ -1102,8 +1106,8 @@ def main(path):
                 hf = e.fwht128_wave4(hs, "%lane")
                 zs = [I(f"z{j}", f"v_mul_f32 {hf[j]}, {c_i2}") for j in range(4)]
                 pks = [e.pack_f16x2_rne(zs[0], zs[1], sel16), e.pack_f16x2_rne(zs[2], zs[3], sel16)]
-            for j in range(2):
-                e.insn(f"global_store_b32_saddr {oad}, {pks[j]}, %out" + (" {offset = 4}" if j else ""))
+            bpk_g = I("bpkg", f"concat({pks[0]}, {pks[1]}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>")
+            e.insn(f"global_store_b64_saddr {oad}, {bpk_g}, %out")
             e.insn(f"low.br {b_nx}")
             e.label(b_nx)
         ci_n = I("ecin", f"s_add_u32 %{p}_eci, {qs1}")

@@ -379,7 +379,7 @@ class Emitter:
         """Fast Wave32-SoA row-state loader with SCALAR ng (zero v_mul_lo_u32!).
         When kg_s (multiple of 4) is supplied, ng = kg_s >> (3 if Pk==1 else 4) is lifted to SGPR!
         """
-        nt_attr = " {slc = 1}" if nt == "slc" else (" {slc = 1, dlc = 1}" if nt else "")
+        nt_attr = " {dlc = 1}" if nt == "dlc" else (" {slc = 1}" if nt == "slc" else (" {slc = 1, dlc = 1}" if nt else ""))
         W = 2 * k4
         Pk = 1 if (W & 3) == 0 else 2
         nb = (W * Pk) >> 2
@@ -692,7 +692,7 @@ class Emitter:
 
     def load_row_states_k4_words(self, qw_base, tile_byte_off_v, row_in_tile, k4, c_zero, c_wmax, c_brow, nt=False):
         """Issue global_load_b32_saddr burst for one 16x16 tile row (separated from decode for 2x MLP!)."""
-        nt_attr = " {slc = 1}" if nt == "slc" else (" {slc = 1, dlc = 1}" if nt else "")
+        nt_attr = " {dlc = 1}" if nt == "dlc" else (" {slc = 1}" if nt == "slc" else (" {slc = 1, dlc = 1}" if nt else ""))
         if k4 == 5:
             # B_row = 20 bits, W = 10 words/tile (40 B). Zero-clamp (r=15 -> idx0=9, idx1=9).
             r2 = self.tmp("lr2_5"); r5 = self.tmp("lr5_5"); bstart = self.tmp("lbs_5")

@@ -542,9 +542,11 @@ def emit_k3p_dedup(e, name, k4):
         e.insn(f"{is_n0} = v_cmp_eq_i32 {n_loc}, {v0}")
         exs = e.tmp(f"{tag}exs"); exc = e.tmp(f"{tag}exc")
         e.insn(f"{exs}, {exc} = s_and_saveexec_b64 {is_n0}")
-        for r in range(16):
-            of = f" {{offset = {r * 4}}}" if r else ""
-            e.insn(f"ds_write_b32 {lad}, {red[r]}{of}")
+        for g4 in range(4):
+            pk4 = e.tmp(f"{tag}wpk{g4}")
+            e.insn(f"{pk4} = concat({red[4*g4]}, {red[4*g4+1]}, {red[4*g4+2]}, {red[4*g4+3]}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>")
+            of = f" {{offset = {g4 * 16}}}" if g4 else ""
+            e.insn(f"ds_write_b128 {lad}, {pk4}{of}")
         e.insn(f"s_mov_b64_exec {exs}")
 
     k4_ok = e.tmp(f"{p}k4ok")
@@ -1109,9 +1111,11 @@ def emit_k3p_dedup_multi(e, name, k4, max_nt):
         e.insn(f"{is_n0} = v_cmp_eq_i32 {n_loc}, {v0}")
         exs = e.tmp(f"{tag}exs"); exc = e.tmp(f"{tag}exc")
         e.insn(f"{exs}, {exc} = s_and_saveexec_b64 {is_n0}")
-        for r in range(16):
-            of = f" {{offset = {r * 4}}}" if r else ""
-            e.insn(f"ds_write_b32 {lad}, {red[r]}{of}")
+        for g4 in range(4):
+            pk4 = e.tmp(f"{tag}wpk{g4}")
+            e.insn(f"{pk4} = concat({red[4*g4]}, {red[4*g4+1]}, {red[4*g4+2]}, {red[4*g4+3]}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>")
+            of = f" {{offset = {g4 * 16}}}" if g4 else ""
+            e.insn(f"ds_write_b128 {lad}, {pk4}{of}")
         e.insn(f"s_mov_b64_exec {exs}")
 
     k4_ok = e.tmp(f"{p}k4ok")
@@ -1374,15 +1378,28 @@ def emit_k3p_dedup_multi(e, name, k4, max_nt):
 
     e.label(f"^{p}ep_sync")
     e.insn("s_barrier")
-    is_w0 = e.tmp(f"{p}isw0")
-    e.insn(f"{is_w0} = s_cmp_eq_i32 {w_s}, {sc[0]}")
-    e.insn(f"low.cond_br {is_w0}, ^{p}ep_w0, ^{p}exit : reg<amdgpu.scc>")
+    # Wave 22D: 8-wave parallel epilogue (wave w_s handles slot w_s < cnt_s) + ds_read_b128 + global_store_b128!
+    is_ep = e.tmp(f"{p}isep")
+    e.insn(f"{is_ep} = s_cmp_lt_u32 {w_s}, {cnt_s}")
+    e.insn(f"low.cond_br {is_ep}, ^{p}ep_par, ^{p}exit : reg<amdgpu.scc>")
 
-    e.label(f"^{p}ep_w0")
-    lx16 = e.tmp(f"{p}elx16"); lx8 = e.tmp(f"{p}elx8"); l_rd = e.tmp(f"{p}elrd")
+    e.label(f"^{p}ep_par")
+    lx16 = e.tmp(f"{p}elx16"); lx8 = e.tmp(f"{p}elx8")
+    ws_x512 = e.tmp(f"{p}ew512"); ws_x512v = e.tmp(f"{p}ew512v"); l_rd0 = e.tmp(f"{p}elrd0"); l_rd = e.tmp(f"{p}elrd")
     e.insn(f"{lx16} = v_lshlrev_b32_src0_inline {lane}, 4")
     e.insn(f"{lx8} = v_lshlrev_b32_src0_inline {lane}, 3")
-    e.insn(f"{l_rd} = v_add_u32 %lds_base, {lx16}")
+    e.insn(f"{ws_x512} = s_lshl_b32 {w_s}, {sc[9]}")
+    e.insn(f"{ws_x512v} = v_mov_b32_copy {ws_x512}")
+    e.insn(f"{l_rd0} = v_add_u32 %lds_base, {lx16}")
+    e.insn(f"{l_rd} = v_add_u32 {l_rd0}, {ws_x512v}")
+
+    # Issue 4x ds_read_b128 + scales + sv + sorted_sl up front to hide latency!
+    q0 = e.tmp(f"{p}eq0"); q1 = e.tmp(f"{p}eq1"); q2 = e.tmp(f"{p}eq2"); q3 = e.tmp(f"{p}eq3")
+    e.insn(f"{q0} = ds_read_b128 {l_rd}")
+    e.insn(f"{q1} = ds_read_b128 {l_rd} {{offset = 4096}}")
+    e.insn(f"{q2} = ds_read_b128 {l_rd} {{offset = 8192}}")
+    e.insn(f"{q3} = ds_read_b128 {l_rd} {{offset = 12288}}")
+
     sc_rb = e.tmp(f"{p}scrb"); sc_of = e.tmp(f"{p}scof"); bx_x256 = e.tmp(f"{p}bx256")
     sc_s = e.tmp(f"{p}scs"); sc_v = e.tmp(f"{p}scv"); sc_ad = e.tmp(f"{p}scad")
     e.insn(f"{sc_rb} = s_lshl_b32 %M, {sc[1]}")
@@ -1391,9 +1408,10 @@ def emit_k3p_dedup_multi(e, name, k4, max_nt):
     e.insn(f"{sc_s} = s_add_u32 {sc_of}, {bx_x256}")
     e.insn(f"{sc_v} = v_mov_b32_copy {sc_s}")
     e.insn(f"{sc_ad} = v_add_u32 {sc_v}, {lx8}")
-    sc0 = e.tmp(f"{p}esc0"); sc1 = e.tmp(f"{p}esc1")
-    e.insn(f"{sc0} = global_load_b32_saddr {sc_ad}, %scales")
-    e.insn(f"{sc1} = global_load_b32_saddr {sc_ad}, %scales {{offset = 4}}")
+    sc64 = e.tmp(f"{p}esc64"); sc0 = e.tmp(f"{p}esc0"); sc1 = e.tmp(f"{p}esc1")
+    e.insn(f"{sc64} = global_load_b64_saddr {sc_ad}, %scales")
+    e.insn(f"{sc0} = slice {sc64}[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
+    e.insn(f"{sc1} = slice {sc64}[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
     sfs = [e.tmp(f"{p}esf{j}") for j in range(4)]
     e.insn(f"{sfs[0]} = v_cvt_f32_f16 {sc0}")
     e.insn(f"{sfs[1]} = v_cvt_f32_f16_input_high {sc0}")
@@ -1425,52 +1443,50 @@ def emit_k3p_dedup_multi(e, name, k4, max_nt):
         e.insn(f"{sm} = v_lshlrev_b32_src0_inline {sb}, 31")
         sv_masks.append(sm)
 
+    sl_oi = e.tmp(f"{p}sloi"); sl_ob = e.tmp(f"{p}slob"); sl_ov = e.tmp(f"{p}slov")
+    sl_v = e.tmp(f"{p}slvo"); sl_s = e.tmp(f"{p}slso")
+    e.insn(f"{sl_oi} = s_add_u32 {off_s}, {w_s}")
+    e.insn(f"{sl_ob} = s_lshl_b32 {sl_oi}, {sc[2]}")
+    e.insn(f"{sl_ov} = v_mov_b32_copy {sl_ob}")
+    e.insn(f"{sl_v} = global_load_b32_saddr {sl_ov}, %sorted_sl")
+    e.insn(f"{sl_s} = v_readfirstlane_b32 {sl_v}")
+
+    ysc = []
+    for j in range(4):
+        y0 = e.tmp(f"{p}ey0_{j}"); y1 = e.tmp(f"{p}ey1_{j}")
+        y2 = e.tmp(f"{p}ey2_{j}"); y3 = e.tmp(f"{p}ey3_{j}")
+        s01 = e.tmp(f"{p}es01_{j}"); s23 = e.tmp(f"{p}es23_{j}"); ys = e.tmp(f"{p}eys_{j}")
+        t = e.tmp(f"{p}eysc_{j}")
+        e.insn(f"{y0} = slice {q0}[{j}] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>")
+        e.insn(f"{y1} = slice {q1}[{j}] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>")
+        e.insn(f"{y2} = slice {q2}[{j}] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>")
+        e.insn(f"{y3} = slice {q3}[{j}] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>")
+        e.insn(f"{s01} = v_add_f32 {y0}, {y1}")
+        e.insn(f"{s23} = v_add_f32 {y2}, {y3}")
+        e.insn(f"{ys} = v_add_f32 {s01}, {s23}")
+        e.insn(f"{t} = v_mul_f32 {ys}, {sfs[j]}")
+        ysc.append(t)
+    hf = e.fwht128_wave4(ysc, lane)
+
     c_inv = e.v_mov(U32_CBSCALE_INV_SQRT128, f"{p}ecinv")
     out_rb = e.tmp(f"{p}orb"); blk_b = e.tmp(f"{p}obb")
     e.insn(f"{out_rb} = s_lshl_b32 %M, {sc[2]}")
     e.insn(f"{blk_b} = s_lshl_b32 %bx, {sc[9]}")
-    for c in range(8):
-        c_s = e.s_mov(c, f"{p}epc{c}"); c_ok = e.tmp(f"{p}epok{c}")
-        e.insn(f"{c_ok} = s_cmp_lt_u32 {c_s}, {cnt_s}")
-        b_do = f"^{p}ep_do_{c}"
-        b_nx = f"^{p}ep_nx_{c}" if c < 7 else f"^{p}exit"
-        e.insn(f"low.cond_br {c_ok}, {b_do}, {b_nx} : reg<amdgpu.scc>")
-        e.label(b_do)
-        ysc = []
-        for j in range(4):
-            y0 = e.tmp(f"{p}ey0_{c}_{j}"); y1 = e.tmp(f"{p}ey1_{c}_{j}")
-            y2 = e.tmp(f"{p}ey2_{c}_{j}"); y3 = e.tmp(f"{p}ey3_{c}_{j}")
-            s01 = e.tmp(f"{p}es01_{c}_{j}"); s23 = e.tmp(f"{p}es23_{c}_{j}"); ys = e.tmp(f"{p}eys_{c}_{j}")
-            t = e.tmp(f"{p}eysc{c}_{j}")
-            e.insn(f"{y0} = ds_read_b32 {l_rd} {{offset = {0 + c * 512 + j * 4}}}")
-            e.insn(f"{y1} = ds_read_b32 {l_rd} {{offset = {4096 + c * 512 + j * 4}}}")
-            e.insn(f"{y2} = ds_read_b32 {l_rd} {{offset = {8192 + c * 512 + j * 4}}}")
-            e.insn(f"{y3} = ds_read_b32 {l_rd} {{offset = {12288 + c * 512 + j * 4}}}")
-            e.insn(f"{s01} = v_add_f32 {y0}, {y1}")
-            e.insn(f"{s23} = v_add_f32 {y2}, {y3}")
-            e.insn(f"{ys} = v_add_f32 {s01}, {s23}")
-            e.insn(f"{t} = v_mul_f32 {ys}, {sfs[j]}")
-            ysc.append(t)
-        hf = e.fwht128_wave4(ysc, lane)
-        sl_oi = e.tmp(f"{p}sloi{c}"); sl_ob = e.tmp(f"{p}slob{c}"); sl_ov = e.tmp(f"{p}slov{c}")
-        sl_v = e.tmp(f"{p}slvo{c}"); sl_s = e.tmp(f"{p}slso{c}")
-        e.insn(f"{sl_oi} = s_add_u32 {off_s}, {c_s}")
-        e.insn(f"{sl_ob} = s_lshl_b32 {sl_oi}, {sc[2]}")
-        e.insn(f"{sl_ov} = v_mov_b32_copy {sl_ob}")
-        e.insn(f"{sl_v} = global_load_b32_saddr {sl_ov}, %sorted_sl")
-        e.insn(f"{sl_s} = v_readfirstlane_b32 {sl_v}")
-        otb = e.tmp(f"{p}otb{c}"); obs = e.tmp(f"{p}obs{c}"); obv = e.tmp(f"{p}obv{c}"); oad = e.tmp(f"{p}oad{c}")
-        e.insn(f"{otb} = s_mul_i32 {sl_s}, {out_rb}")
-        e.insn(f"{obs} = s_add_u32 {otb}, {blk_b}")
-        e.insn(f"{obv} = v_mov_b32_copy {obs}")
-        e.insn(f"{oad} = v_add_u32 {obv}, {lx16}")
-        for j in range(4):
-            ym = e.tmp(f"{p}eym{c}_{j}"); yf = e.tmp(f"{p}eyf{c}_{j}")
-            e.insn(f"{ym} = v_mul_f32 {hf[j]}, {c_inv}")
-            e.insn(f"{yf} = v_xor_b32 {ym}, {sv_masks[j]}")
-            e.insn(f"global_store_b32_saddr {oad}, {yf}, %out_f32 {{offset = {j * 4}}}")
-        e.insn(f"low.br {b_nx}")
-        if c < 7: e.label(b_nx)
+    otb = e.tmp(f"{p}otb"); obs = e.tmp(f"{p}obs"); obv = e.tmp(f"{p}obv"); oad = e.tmp(f"{p}oad")
+    e.insn(f"{otb} = s_mul_i32 {sl_s}, {out_rb}")
+    e.insn(f"{obs} = s_add_u32 {otb}, {blk_b}")
+    e.insn(f"{obv} = v_mov_b32_copy {obs}")
+    e.insn(f"{oad} = v_add_u32 {obv}, {lx16}")
+    yfs = []
+    for j in range(4):
+        ym = e.tmp(f"{p}eym_{j}"); yf = e.tmp(f"{p}eyf_{j}")
+        e.insn(f"{ym} = v_mul_f32 {hf[j]}, {c_inv}")
+        e.insn(f"{yf} = v_xor_b32 {ym}, {sv_masks[j]}")
+        yfs.append(yf)
+    opk4 = e.tmp(f"{p}opk4")
+    e.insn(f"{opk4} = concat({yfs[0]}, {yfs[1]}, {yfs[2]}, {yfs[3]}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>")
+    e.insn(f"global_store_b128_saddr {oad}, {opk4}, %out_f32")
+    e.insn(f"low.br ^{p}exit")
 
     e.label(f"^{p}exit")
     e.insn("return")
