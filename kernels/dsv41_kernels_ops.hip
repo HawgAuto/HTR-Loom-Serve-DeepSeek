@@ -11152,4 +11152,36 @@ void k_pack_fp8_w_xdna_3t(
   encode_bfp16_blk8_hilo(x0, x1, x2, x3, x4, x5, x6, x7, hi9, lo9);
 }
 
+
+// Deterministic zero-atomic scatter-add for Layer-First K3P super-block MoE prefill:
+// Each WG owns one touched token `tok = tok_ids[blockIdx.x]` and accumulates its
+// 1..6 compact pair outputs from src_bf16[pair_idx[off+j], D] into dst_f32[tok, D].
+extern "C" __global__ __launch_bounds__(256, 4)
+void dsv41_k3p_scatter_add_bf16_to_f32(
+    float* __restrict__ dst_f32,
+    const uint16_t* __restrict__ src_bf16,
+    const int32_t* __restrict__ tok_ids,
+    const int32_t* __restrict__ tok_off,
+    const int32_t* __restrict__ tok_cnt,
+    const int32_t* __restrict__ pair_idx,
+    const float* __restrict__ pair_w,
+    int n_toks, int D, float scale) {
+  const int bi = static_cast<int>(blockIdx.x);
+  if (bi >= n_toks) return;
+  const int tok = tok_ids[bi];
+  const int off = tok_off[bi];
+  const int cnt = tok_cnt[bi];
+  float* __restrict__ yrow = dst_f32 + static_cast<size_t>(tok) * static_cast<size_t>(D);
+  for (int d = static_cast<int>(threadIdx.x); d < D; d += 256) {
+    float acc = yrow[d];
+    for (int j = 0; j < cnt; ++j) {
+      const int p = pair_idx[off + j];
+      const float w = pair_w[off + j] * scale;
+      const uint32_t u = static_cast<uint32_t>(src_bf16[static_cast<size_t>(p) * static_cast<size_t>(D) + d]) << 16;
+      acc += w * __uint_as_float(u);
+    }
+    yrow[d] = acc;
+  }
+}
+
 }  // namespace dsv41

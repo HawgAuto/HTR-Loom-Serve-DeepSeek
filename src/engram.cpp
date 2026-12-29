@@ -1962,16 +1962,19 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len, bool batch_mode,
   const auto ep_t1 = env_prof_eng ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto& exec_ops = do_coal ? coal_ops : cold_ops;
   int used_rth = 1;
-  if (!exec_ops.empty() && exec_ops.size() >= 1024 && io_sub_threads_ > 1 && io_read_threads_ > 1) {
-    const int rth = (exec_ops.size() >= 2048) ? io_read_threads_ : std::min(io_read_threads_, 4);
-    used_rth = rth;
-    run_sub_parallel(rth, /*mode=*/0, tb.is_direct, exec_ops.data(), exec_ops.size(),
-                     nullptr, nullptr, nullptr, nullptr, nullptr, 0);
-  } else if (!exec_ops.empty()) {
-    const uint32_t target_qd = solo ? 256u : 128u;
-    exec_uring_slice(uring_[li], uring_dontcache_[li], tb.is_direct, worker_bounce_[li],
-                     exec_ops.data(), exec_ops.size(), target_qd,
-                     worker_fixed_ok_[li], worker_fixed_fd0_[li], worker_fixed_fd1_[li]);
+  if (!exec_ops.empty()) {
+    NvmeIoArbiter::ScopedEngramDemand arbiter_guard(!prefetch_only ? io_arbiter_ : nullptr, io_drive_id_[li]);
+    if (exec_ops.size() >= 1024 && io_sub_threads_ > 1 && io_read_threads_ > 1) {
+      const int rth = (exec_ops.size() >= 2048) ? io_read_threads_ : std::min(io_read_threads_, 4);
+      used_rth = rth;
+      run_sub_parallel(rth, /*mode=*/0, tb.is_direct, exec_ops.data(), exec_ops.size(),
+                       nullptr, nullptr, nullptr, nullptr, nullptr, 0);
+    } else {
+      const uint32_t target_qd = solo ? 256u : 128u;
+      exec_uring_slice(uring_[li], uring_dontcache_[li], tb.is_direct, worker_bounce_[li],
+                       exec_ops.data(), exec_ops.size(), target_qd,
+                       worker_fixed_ok_[li], worker_fixed_fd0_[li], worker_fixed_fd1_[li]);
+    }
   }
   for (const auto& cc : coal_copies) {
     std::memcpy(cc.dst, coal_buf.data() + cc.src_off, cc.len);

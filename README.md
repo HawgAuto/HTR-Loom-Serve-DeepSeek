@@ -32,7 +32,7 @@ Speculative decoding helps most on predictable text such as code. On creative pr
 |---|---:|---|
 | [1.55 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-1.55BPW) | 108.6 GiB | Yes, with more room for caches |
 | [1.65 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-1.65BPW) | 114.5 GiB | Yes |
-| [3.125 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-3.125BPW) | 208.1 GiB | No |
+| [3.125 bpw](https://huggingface.co/hstolte/DeepSeek-V4.1-Flash-1214-HTR-3.125BPW) | 208.1 GiB | Yes, via 2-pool NVMe SSD expert streaming (`~95–105 GiB` UMA cache) |
 
 Sizes include the draft model. The model cards have quality results.
 
@@ -91,6 +91,27 @@ Check that `/health` shows `"engram_ready":true`. If the metadata file is missin
 
 > [!WARNING]
 > The server has no authentication and listens on all network interfaces unless you pass `--host`. Keep it on `127.0.0.1`, or put an authenticating proxy in front of it.
+
+### Running 3.125 bpw (K3Plus SSD-streamed MoE)
+
+`3.125 bpw` (`197.75 GiB` routed MoE) exceeds 128 GB unified memory, so `dsv41-loom-serve` automatically enables two-pool UMA caching (`~95–105 GiB`, 2Q/ARC + `io_uring` `O_DIRECT` + Layer-First Super-Block prefill) when it detects `K3Plus` metadata. First repack the routed experts into Wave32-SoA stripes across 1 or 2 Gen4 NVMe drives:
+
+```bash
+build/dsv41-repack-htr \
+  --model models/DeepSeek-V4.1-Flash-1214-HTR-3.125BPW \
+  --packed-dirs /mnt/fast/k3p_pack,/home/user/k3p_pack \
+  --stripe-weights 1,1 --threads 8 --verify
+
+build/dsv41-loom-serve \
+  -m models/DeepSeek-V4.1-Flash-1214-HTR-3.125BPW \
+  --packed-dirs /mnt/fast/k3p_pack,/home/user/k3p_pack \
+  -np 1 -c 32768 --headroom-gb 8 --dspark-k 5 \
+  --load-hot-experts /var/cache/dsv41-k3p-hot.bin \
+  --save-hot-experts /var/cache/dsv41-k3p-hot.bin \
+  --host 127.0.0.1 --port 8000
+```
+
+Measured on Strix Halo (2× Gen4 NVMe): **20.3 tok/s** unseen C++ / **18.3 tok/s** unseen Python (`DSpark-5`, `~96%` cache hit), **20.8 tok/s** warm undrafted ceiling, and **424 / 604 / 775 tok/s** Layer-First prefill at 4K / 8K / 16K. NVMe KV prefix disk caching is now opt-in (`--cache-disk-gb 0` default) to avoid unsolicited SSD wear, and requests can be inspected or cancelled via `GET /v1/requests` and `POST /v1/requests/{id}/cancel`.
 
 ## Build from source
 

@@ -37,6 +37,8 @@ LOOM_SRCS := \
 	kernels/htr_w11_moe.loom \
 	kernels/htr_w11_moe_f16.loom \
 	kernels/htr_w11_moe_few.loom \
+	kernels/htr_w11_moe_k3p.loom \
+	kernels/htr_w11_moe_k3p_f16.loom \
 	kernels/dsv41_prefill.loom \
 	kernels/dsv41_fullbox_sh.loom \
 	kernels/dsv41_idx_loom.loom \
@@ -71,6 +73,7 @@ RT_OBJS := \
 	$(BUILD)/dsv41_vision.o \
 	$(BUILD)/sampler.o \
 	$(BUILD)/dsv41_weights.o \
+	$(BUILD)/htr_expert_cache.o \
 	$(BUILD)/dsv41_dspark.o \
 	$(BUILD)/dsv41_npu_shared.o \
 	$(BUILD)/dsv41_engine.o
@@ -112,6 +115,16 @@ $(BUILD)/htr_w11_moe.hsaco: kernels/htr_w11_moe.loom | $(BUILD)
 	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
+$(BUILD)/htr_w11_moe_k3p.hsaco: kernels/htr_w11_moe_k3p.loom | $(BUILD)
+	$(loom_prepare)
+	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
+
+$(BUILD)/htr_w11_moe_k3p_f16.hsaco: kernels/htr_w11_moe_k3p_f16.loom | $(BUILD)
+	$(loom_prepare)
+	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
+
 $(BUILD)/%.hsaco: kernels/%.loom | $(BUILD)
 	$(loom_prepare)
 	$(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
@@ -149,7 +162,7 @@ hip-hsaco: $(HIP_HSACOS)
 hsaco: $(ALL_HSACOS)
 xdna: $(XDNA_BINS)
 server: $(BUILD)/dsv41-loom-serve
-tools: $(BUILD)/convert_engram_fp8_to_lm4
+tools: $(BUILD)/convert_engram_fp8_to_lm4 $(BUILD)/dsv41-repack-htr
 
 tests: \
 	$(BUILD)/test_hrx_ops_abi \
@@ -165,6 +178,7 @@ tests: \
 	$(BUILD)/test_dsv41_vision \
 	$(BUILD)/test_prefill_rope_batch \
 	$(BUILD)/bench_prefill_depths \
+	$(BUILD)/test_prefix_cache_disk \
 	$(BUILD)/bench_decode
 
 $(BUILD)/dsv41-loom-serve: $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) | $(BUILD)
@@ -205,6 +219,9 @@ $(BUILD)/convert_engram_fp8_to_lm4: tools/convert_engram_fp8_to_lm4.cpp | $(BUIL
 
 $(BUILD)/bench_decode: tests/bench_decode.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD)/test_prefix_cache_disk: tests/test_prefix_cache_disk.cpp $(BUILD)/prefix_cache.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
 
 $(BUILD)/bench_prefill_depths: tests/bench_prefill_depths.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@
@@ -251,3 +268,18 @@ clean:
 	rm -rf $(BUILD)
 
 -include $(wildcard $(BUILD)/*.d)
+
+$(BUILD)/dsv41-repack-htr: tools/dsv41_repack_htr.cpp $(BUILD)/safetensors.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -lpthread -lm -o $@
+
+$(BUILD)/test_htr_expert_cache: tests/test_htr_expert_cache.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o $(BUILD)/htr_expert_cache.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_k3p_kernels: tests/test_k3p_kernels.cpp $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/htr_w11_kernels.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_phase3b_hardening: tests/test_phase3b_hardening.cpp $(BUILD)/dsv41_tokenizer.o $(BUILD)/dsv41_http_server.o $(BUILD)/dsv41_vision.o $(BUILD)/dsv41_ops_hrx.o $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_e2e_3125bpw: tests/test_e2e_3125bpw.cpp $(BUILD)/dsv41_tokenizer.o $(RT_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@

@@ -426,6 +426,7 @@ void Dsv41Scheduler::stop() {
   if (!running_.exchange(false)) return;
   q_cv_.notify_all();
   if (worker_.joinable()) worker_.join();
+  if (const int n = windows_.write_all()) std::printf("[PREFIX_CACHE] Saved the windows of open chats (%d)\n", n);
 }
 
 int Dsv41Scheduler::effective_k_for_batch(int B) const {
@@ -433,10 +434,12 @@ int Dsv41Scheduler::effective_k_for_batch(int B) const {
   const int cfg_k = (ov >= 0) ? ov : eng_.options().dspark_k;
   const int max_batch = g_dspark_max_batch.load(std::memory_order_relaxed);
   if (cfg_k <= 0 || !eng_.dspark_ready() || B > max_batch) return 0;
-  if (B <= 2) return std::min(cfg_k, 5);
-  if (B <= 4) return std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary
-  if (B <= 8) return std::min(cfg_k, 2);
-  return std::min(cfg_k, 1);
+  int k = 1;
+  if (B <= 2) k = std::min(cfg_k, 5);
+  else if (B <= 4) k = std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary
+  else if (B <= 8) k = std::min(cfg_k, 2);
+  else k = std::min(cfg_k, 1);
+  return eng_.recommended_dspark_k(k);
 }
 
 HealthSnapshot Dsv41Scheduler::health() const {
@@ -455,10 +458,7 @@ HealthSnapshot Dsv41Scheduler::health() const {
   h.prefix_cache_mib = prefix_cache_mib_;
   if (prefix_cache_ && prefix_cache_->enabled()) {
     size_t win_bytes = 0;
-    {
-      std::lock_guard<std::mutex> lk(win_lru_mu_);
-      win_bytes = win_lru_used_bytes_;
-    }
+    win_bytes = windows_.used_bytes();
     h.prefix_cache_used_bytes = prefix_cache_->used_bytes() + win_bytes;
     h.prefix_cache_pages = prefix_cache_->unique_sealed_pages();
     if (!kv_cache_dir_.empty() && prefix_cache_->disk_max_bytes() > 0) {
@@ -566,6 +566,11 @@ bool deserialize_win_boundary(const std::vector<uint8_t>& buf, WinKvSnapshot& ou
   return true;
 }
 
+// Extra tokens worth processing to use a saved window instead of rebuilding one.
+constexpr int kReplayMargin = 256;
+// RAM for the sliding windows of recent chats: 2.5 to 5.4 MiB each, up to two per chat.
+constexpr size_t kWindowPoolBytes = 128ULL * 1024ULL * 1024ULL;
+
 uint64_t compute_kv_disk_model_fingerprint(const Dsv41Engine& eng) {
   uint64_t h = 0x4453563431573131ULL;
   auto mix_u64 = [&](uint64_t v) {
@@ -592,26 +597,25 @@ uint64_t compute_kv_disk_model_fingerprint(const Dsv41Engine& eng) {
 void Dsv41Scheduler::configure_prefix_cache(size_t max_mib) {
   prefix_cache_mib_ = max_mib;
   kv_cache_dir_.clear();
-  {
-    std::lock_guard<std::mutex> lk(win_lru_mu_);
-    win_lru_list_.clear();
-    win_lru_map_.clear();
-    win_lru_used_bytes_ = 0;
-    win_lru_max_bytes_ = 0;
-  }
+  windows_.configure(0, {});
   if (max_mib == 0) {
     prefix_cache_.reset();
     return;
   }
   const size_t total_bytes = max_mib * 1024ULL * 1024ULL;
-  const size_t win_bytes = std::min<size_t>((total_bytes * 15ULL) / 100ULL, 320ULL * 1024ULL * 1024ULL);
+  const size_t win_bytes = std::min<size_t>((total_bytes * 15ULL) / 100ULL, kWindowPoolBytes);
   const size_t page_bytes = (total_bytes > win_bytes) ? (total_bytes - win_bytes) : total_bytes;
-  {
-    std::lock_guard<std::mutex> lk(win_lru_mu_);
-    win_lru_max_bytes_ = win_bytes;
-  }
+  int idle_s = 300;
+  if (const char* e = std::getenv("DSV41_KV_WINDOW_IDLE_S"); e && *e) idle_s = std::max(0, std::atoi(e));
+  windows_.configure(win_bytes, std::chrono::seconds(idle_s));
+  windows_.set_writer([this](const WindowKey& key, const WinKvSnapshot& snap) {
+    if (prefix_cache_->disk_max_bytes() == 0) return false;
+    std::vector<uint8_t> raw;
+    serialize_win_boundary(snap, raw);
+    return prefix_cache_->save_window_to_disk(key.prefix_len, key.digest, raw.data(), raw.size());
+  });
   prefix_cache_ = std::make_unique<Dsv41PrefixCache>(page_bytes, compute_kv_disk_model_fingerprint(eng_));
-  std::printf("[PREFIX_CACHE] Enabled: total=%zu MiB (kv_pages=%.1f MiB / %zu pages = %.2fM tok, win_lru=%.1f MiB)\n",
+  std::printf("[PREFIX_CACHE] Enabled: total=%zu MiB (kv_pages=%.1f MiB / %zu pages = %.2fM tok, windows=%.1f MiB)\n",
               max_mib,
               static_cast<double>(page_bytes) / (1024.0 * 1024.0),
               prefix_cache_->max_pages(),
@@ -640,45 +644,6 @@ bool Dsv41Scheduler::configure_kv_disk_cache(const std::string& dir, size_t max_
               static_cast<double>(prefix_cache_->disk_used_bytes()) / (1024.0 * 1024.0),
               static_cast<unsigned long long>(fp));
   return true;
-}
-
-void Dsv41Scheduler::win_lru_put(const WinKey& key, WinKvSnapshot&& snap) {
-  if (snap.num_layers <= 0 || snap.data.empty() || win_lru_max_bytes_ == 0) return;
-  std::lock_guard<std::mutex> lk(win_lru_mu_);
-  const size_t snap_bytes = snap.data.size() + snap.dspark_data.size();
-  if (snap_bytes > win_lru_max_bytes_) return;
-  auto it = win_lru_map_.find(key);
-  if (it != win_lru_map_.end()) {
-    const auto& cur = it->second->second;
-    const bool better = (snap.num_layers > cur.num_layers) ||
-                        (snap.num_layers == cur.num_layers && snap.dspark_layers > cur.dspark_layers);
-    if (!better) {
-      win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
-      return;
-    }
-    win_lru_used_bytes_ -= (cur.data.size() + cur.dspark_data.size());
-    it->second->second = std::move(snap);
-    win_lru_used_bytes_ += snap_bytes;
-    win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
-  } else {
-    win_lru_list_.emplace_front(key, std::move(snap));
-    win_lru_map_[key] = win_lru_list_.begin();
-    win_lru_used_bytes_ += snap_bytes;
-  }
-  while (win_lru_used_bytes_ > win_lru_max_bytes_ && win_lru_list_.size() > 1) {
-    auto& back = win_lru_list_.back();
-    win_lru_used_bytes_ -= (back.second.data.size() + back.second.dspark_data.size());
-    win_lru_map_.erase(back.first);
-    win_lru_list_.pop_back();
-  }
-}
-
-const WinKvSnapshot* Dsv41Scheduler::win_lru_get(const WinKey& key) {
-  std::lock_guard<std::mutex> lk(win_lru_mu_);
-  auto it = win_lru_map_.find(key);
-  if (it == win_lru_map_.end()) return nullptr;
-  win_lru_list_.splice(win_lru_list_.begin(), win_lru_list_, it->second);
-  return &it->second->second;
 }
 
 inline uint64_t splitmix64_step(uint64_t x) noexcept {
@@ -738,162 +703,93 @@ inline int32_t vision_cache_token_id(uint64_t h0, uint64_t h1, size_t offset_in_
   return static_cast<int32_t>(0x80000000u | static_cast<uint32_t>(m & 0x7FFFFFFFu));
 }
 
+// Loads as much of the prompt as possible from the cache and returns the position prefill continues from. Pages come from
+// RAM, then disk. The sliding window comes from a saved state, or is rebuilt by replaying the last cached tokens.
 int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, bool& out_has_full_win40) {
+  constexpr int kBlock = static_cast<int>(kPrefixBlockSize);
   out_has_full_win40 = false;
   if (!prefix_cache_ || !prefix_cache_->enabled()) return 0;
-  const std::vector<int32_t>& key_toks =
-      job->cache_prompt_ids.empty() ? job->req.prompt_ids : job->cache_prompt_ids;
-  const int T = static_cast<int>(job->req.prompt_ids.size());
-  if (static_cast<int>(key_toks.size()) != T) return 0;
-  const int dsp_layers = eng_.dspark_active_layers();
-  const int min_suffix_no_dsp = eng_.dspark_ready() ? Config::SLIDING_WINDOW : 1;
-  const int eff_ced_tail = eng_.dspark_ready()
-                               ? std::max(eng_.ced_tail(), Config::SLIDING_WINDOW)
-                               : eng_.ced_tail();
-  // With DSpark KV checkpointed alongside win40, suffix can be as small as 1 token.
-  if (T < static_cast<int>(kPrefixBlockSize) + 1) return 0;
+  const auto& ids = job->cache_prompt_ids.empty() ? job->req.prompt_ids : job->cache_prompt_ids;
+  if (ids.size() != job->req.prompt_ids.size()) return 0;
+  const int T = static_cast<int>(ids.size());
+  if (T < kBlock + 1) return 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  const int tail = eng_.prefill_tail_len();
+  // Tokens that must follow a saved window: all layers saved -> any number, only L00..L19 -> a full decoder tail.
+  auto usable = [&](const WinKvSnapshot& ws, int len) {
+    if (ws.num_layers < 20) return false;
+    if (ws.num_layers < Config::NUM_LAYERS) return T - len >= tail;
+    const bool has_draft_kv = !eng_.dspark_ready() || (ws.dspark_layers == eng_.dspark_active_layers() && !ws.dspark_data.empty());
+    return T - len >= (has_draft_kv ? 1 : Config::SLIDING_WINDOW);
+  };
 
-  std::vector<KvPageHandle> pinned;
-  PrefixLookupResult res = prefix_cache_->lookup_longest_handles(
-      key_toks, T - 1, &pinned, true);
-
-  if (!res.from_disk && res.cached_tokens >= static_cast<int>(kPrefixBlockSize) && !pinned.empty()) {
-    const int P_raw = res.cached_tokens;
-    int best40_blks = 0;
-    const WinKvSnapshot* best40_win = nullptr;
-    int best20_blks = 0;
-    const WinKvSnapshot* best20_win = nullptr;
-
-    for (int b = static_cast<int>(pinned.size()) - 1; b >= 0; --b) {
-      const int plen = (b + 1) * static_cast<int>(kPrefixBlockSize);
-      const PageMeta pm = prefix_cache_->page_meta(pinned[static_cast<size_t>(b)].id());
-      const WinKey wk{pm.hash_lo, pm.hash_hi, pm.block_idx};
-      const WinKvSnapshot* ws = win_lru_get(wk);
-      if (!ws) continue;
-      const bool has_dsp_kv = !eng_.dspark_ready() ||
-                              (ws->dspark_layers == dsp_layers && !ws->dspark_data.empty());
-      const int req_suffix40 = has_dsp_kv ? 1 : min_suffix_no_dsp;
-      if (best40_blks == 0 && ws->num_layers >= Config::NUM_LAYERS && (T - plen) >= req_suffix40) {
-        best40_blks = b + 1;
-        best40_win = ws;
-      }
-      if (best20_blks == 0 && ws->num_layers >= 20 && (T - plen) >= eff_ced_tail) {
-        best20_blks = b + 1;
-        best20_win = ws;
-      }
-      if (best40_blks > 0 && best20_blks > 0) break;
-    }
-
-    int mid_blks = 0;
-    if (P_raw >= 512) {
-      const int p_mid = std::min(P_raw - 256, ((T - eff_ced_tail) / static_cast<int>(kPrefixBlockSize)) *
-                                                  static_cast<int>(kPrefixBlockSize));
-      if (p_mid >= static_cast<int>(kPrefixBlockSize)) {
-        mid_blks = p_mid / static_cast<int>(kPrefixBlockSize);
+  std::vector<KvPageHandle> pages;
+  prefix_cache_->lookup_longest_handles(ids, T - 1, &pages, /*check_disk=*/false);
+  const int ram_blocks = static_cast<int>(pages.size());
+  const std::vector<BlockHash> hashes = prefix_cache_->block_hashes(ids, (T - 1) / kBlock);
+  const bool disk = prefix_cache_->disk_max_bytes() > 0;
+  // A damaged file is dropped when it is read, so look again with what is left.
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const int cached = std::max(ram_blocks * kBlock, disk ? prefix_cache_->lookup_disk_pages(ids, T - 1) : 0);
+    const int replay_at = std::min(cached - Dsv41Engine::kReplayTokens, T - tail) / kBlock * kBlock;
+    WinKvSnapshot window;
+    int window_at = 0;
+    bool window_from_disk = false;
+    // The pages may be on disk only while the window is still in RAM.
+    for (int b = cached / kBlock; b > 0 && window_at == 0; --b) {
+      const WinKvSnapshot* ws = windows_.get(WindowKey{b * kBlock, hashes[static_cast<size_t>(b - 1)]});
+      if (ws && usable(*ws, b * kBlock)) {
+        window = *ws;
+        window_at = b * kBlock;
       }
     }
-
-    int chosen_blks = 0;
-    const WinKvSnapshot* chosen_win = nullptr;
-    if (best40_blks > 0 && best40_blks >= best20_blks && best40_blks >= mid_blks) {
-      chosen_blks = best40_blks;
-      chosen_win = best40_win;
-      out_has_full_win40 = true;
-    } else if (best20_blks > 0 && best20_blks >= mid_blks) {
-      chosen_blks = best20_blks;
-      chosen_win = best20_win;
-      out_has_full_win40 = (chosen_win->num_layers >= Config::NUM_LAYERS);
-    } else if (mid_blks > 0) {
-      chosen_blks = mid_blks;
-      chosen_win = nullptr;
-      out_has_full_win40 = false;
-    }
-    if (chosen_blks > 0) {
-      std::vector<const KvPage128*> ptrs(static_cast<size_t>(chosen_blks));
-      for (int b = 0; b < chosen_blks; ++b) {
-        ptrs[static_cast<size_t>(b)] = pinned[static_cast<size_t>(b)].page();
-      }
-      const int cached_toks = chosen_blks * static_cast<int>(kPrefixBlockSize);
-      eng_.import_kv_pages(job->slot, ptrs, job->req.prompt_ids.data(), cached_toks, chosen_win);
-      return cached_toks;
-    }
-    pinned.clear();
-  }
-
-  // NVMe Tier-2 O_DIRECT + io_uring restore path (survives full server restarts & RAM evictions).
-  if (prefix_cache_->disk_max_bytes() > 0) {
-    const std::vector<int> cands = prefix_cache_->lookup_disk_candidates(key_toks, T - 1);
-    for (int cand_len : cands) {
-      const int n_blks = cand_len / static_cast<int>(kPrefixBlockSize);
-      if (n_blks <= 0) continue;
-
-      const auto t_r0 = std::chrono::steady_clock::now();
-      std::vector<KvPageHandle> handles;
-      std::vector<KvPage128> tmp_pages;
-      std::vector<KvPage128*> dst_ptrs(static_cast<size_t>(n_blks), nullptr);
-      bool using_pool = (static_cast<size_t>(n_blks) <= prefix_cache_->max_pages());
-      if (using_pool) {
-        handles.reserve(static_cast<size_t>(n_blks));
-        for (int b = 0; b < n_blks; ++b) {
-          KvPageHandle h = prefix_cache_->allocate_page();
-          if (!h.valid()) {
-            using_pool = false;
-            handles.clear();
-            break;
-          }
-          dst_ptrs[static_cast<size_t>(b)] = h.mutable_page();
-          handles.push_back(std::move(h));
+    if (disk) {
+      for (const int len : prefix_cache_->lookup_disk_candidates(ids, T - 1)) {
+        if (len <= window_at || len + kReplayMargin < replay_at) break;
+        std::vector<uint8_t> raw;
+        WinKvSnapshot ws;
+        if (prefix_cache_->restore_pages_from_disk(ids, len, {}, &raw, len / kBlock) && deserialize_win_boundary(raw, ws) && usable(ws, len)) {
+          window = std::move(ws);
+          window_at = len;
+          window_from_disk = true;
         }
       }
-      if (!using_pool) {
-        tmp_pages.resize(static_cast<size_t>(n_blks));
-        for (int b = 0; b < n_blks; ++b) {
-          dst_ptrs[static_cast<size_t>(b)] = &tmp_pages[static_cast<size_t>(b)];
-        }
-      }
-
-      std::vector<uint8_t> boundary;
-      if (!prefix_cache_->restore_pages_from_disk(key_toks, cand_len, dst_ptrs, &boundary)) {
-        continue;
-      }
-      WinKvSnapshot ws;
-      if (!deserialize_win_boundary(boundary, ws)) {
-        continue;
-      }
-      const bool has_win40 = (ws.num_layers >= Config::NUM_LAYERS);
-      const bool has_dsp_kv = !eng_.dspark_ready() ||
-                              (ws.dspark_layers == dsp_layers && !ws.dspark_data.empty());
-      const int req_suffix40 = has_dsp_kv ? 1 : min_suffix_no_dsp;
-      const bool ok_suffix = has_win40 ? ((T - cand_len) >= req_suffix40)
-                                       : (ws.num_layers >= 20 && (T - cand_len) >= eff_ced_tail);
-      if (!ok_suffix) {
-        continue;
-      }
-
-      std::vector<const KvPage128*> const_ptrs(static_cast<size_t>(n_blks));
-      for (int b = 0; b < n_blks; ++b) {
-        const_ptrs[static_cast<size_t>(b)] = dst_ptrs[static_cast<size_t>(b)];
-      }
-      eng_.import_kv_pages(job->slot, const_ptrs, job->req.prompt_ids.data(), cand_len, &ws);
-      out_has_full_win40 = has_win40;
-
-      // Promote restored pages + WinKvSnapshot into Tier-1 RAM so subsequent turns hit RAM in ~0.1 ms.
-      if (using_pool) {
-        const int inserted = prefix_cache_->insert_pages(key_toks, cand_len, handles);
-        if (inserted == cand_len && !handles.empty()) {
-          const PageMeta pm = prefix_cache_->page_meta(handles.back().id());
-          win_lru_put(WinKey{pm.hash_lo, pm.hash_hi, pm.block_idx}, std::move(ws));
-        }
-      }
-
-      const double restore_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r0).count();
-      std::fprintf(stderr,
-                   "[PREFIX_CACHE] NVMe Tier-2 RESTORE: %d tok (%d pages, %dL win, ram_promote=%d) in %.2f ms\n",
-                   cand_len, n_blks, has_win40 ? Config::NUM_LAYERS : 20,
-                   static_cast<int>(using_pool), restore_ms);
-      return cand_len;
     }
+    // A saved window gives the exact result, so prefer it unless replaying skips clearly more work.
+    const bool use_window = window_at > 0 && window_at + kReplayMargin >= replay_at;
+    const int resume_at = use_window ? window_at : replay_at;
+    if (resume_at < kBlock) return 0;
+    const int blocks = (use_window ? window_at : cached) / kBlock;
+
+    std::vector<KvPageHandle> use(pages.begin(), pages.begin() + std::min(blocks, ram_blocks));
+    const int from_ram = static_cast<int>(use.size());
+    std::vector<std::unique_ptr<KvPage128>> spare;  // when RAM has no free page left
+    std::vector<const KvPage128*> src;
+    for (const auto& p : use) src.push_back(p.page());
+    std::vector<KvPage128*> dst;
+    for (int b = from_ram; b < blocks; ++b) {
+      KvPageHandle p = spare.empty() ? prefix_cache_->allocate_page() : KvPageHandle();
+      if (p.valid()) {
+        dst.push_back(p.mutable_page());
+        use.push_back(std::move(p));
+      } else {
+        spare.push_back(std::make_unique<KvPage128>());
+        dst.push_back(spare.back().get());
+      }
+      src.push_back(dst.back());
+    }
+    if (!dst.empty() && !prefix_cache_->restore_pages_from_disk(ids, blocks * kBlock, dst, nullptr, from_ram)) continue;
+
+    eng_.import_kv_pages(job->slot, src, job->req.prompt_ids.data(), blocks * kBlock, use_window ? &window : nullptr, resume_at);
+    out_has_full_win40 = use_window && window.num_layers >= Config::NUM_LAYERS;
+    if (!dst.empty()) prefix_cache_->insert_pages(ids, static_cast<int>(use.size()) * kBlock, use);
+    if (use_window && window_from_disk) windows_.put_saved(WindowKey{window_at, hashes[static_cast<size_t>(window_at / kBlock - 1)]}, std::move(window));
+    if (!dst.empty() || !use_window) {
+      std::fprintf(stderr, "[PREFIX_CACHE] Resume at %d of %d tokens (%d cached, %d pages from disk, %s) in %.1f ms\n", resume_at, T,
+                   cached, static_cast<int>(dst.size()), use_window ? "saved window" : "window rebuilt",
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    return resume_at;
   }
   return 0;
 }
@@ -931,41 +827,25 @@ void Dsv41Scheduler::commit_prefix_pages(const std::shared_ptr<Job>& job,
     handles.push_back(std::move(h));
   }
 
-  auto save_win_at = [&](const WinKvSnapshot* ws, int pos) {
-    if (!ws || ws->num_layers <= 0 || ws->data.empty() || pos < static_cast<int>(kPrefixBlockSize) ||
-        (pos % static_cast<int>(kPrefixBlockSize)) != 0) {
-      return;
-    }
-    const int blk = pos / static_cast<int>(kPrefixBlockSize) - 1;
-    if (blk < 0 || blk >= static_cast<int>(handles.size())) return;
-    const PageMeta pm = prefix_cache_->page_meta(handles[static_cast<size_t>(blk)].id());
-    WinKvSnapshot copy = *ws;
-    win_lru_put(WinKey{pm.hash_lo, pm.hash_hi, pm.block_idx}, std::move(copy));
-  };
-  save_win_at(enc_win20, enc_pos);
-  save_win_at(end_win, end_pos);
-
-  // Persist checkpoints to NVMe Tier-2 (prefer 40L end_win first so same-pos upgrades cleanly).
+  // New pages go to disk now, the sliding windows later (window_pool.hpp).
+  if (handles.empty()) return;
   if (prefix_cache_->disk_max_bytes() > 0) {
-    auto persist_disk_at = [&](const WinKvSnapshot* ws, int pos) {
-      if (!ws || ws->num_layers <= 0 || ws->data.empty() || pos < static_cast<int>(kPrefixBlockSize) ||
-          (pos % static_cast<int>(kPrefixBlockSize)) != 0) {
-        return;
-      }
-      const int n_blks = pos / static_cast<int>(kPrefixBlockSize);
-      if (n_blks <= 0 || n_blks > static_cast<int>(handles.size())) return;
-      if (prefix_cache_->disk_has_entry(job->all_tokens, pos)) return;
-      std::vector<const KvPage128*> ptrs(static_cast<size_t>(n_blks));
-      for (int b = 0; b < n_blks; ++b) {
-        ptrs[static_cast<size_t>(b)] = handles[static_cast<size_t>(b)].page();
-      }
-      std::vector<uint8_t> boundary;
-      serialize_win_boundary(*ws, boundary);
-      prefix_cache_->save_pages_to_disk(job->all_tokens, pos, ptrs, boundary.data(), boundary.size());
-    };
-    persist_disk_at(end_win, end_pos);
-    persist_disk_at(enc_win20, enc_pos);
+    std::vector<const KvPage128*> pages;
+    for (const auto& h : handles) pages.push_back(h.page());
+    prefix_cache_->save_pages_to_disk(job->all_tokens, static_cast<int>(pages.size() * kPrefixBlockSize), pages);
   }
+  if (job->turn == 0) job->turn = next_turn_++;
+  std::vector<BlockHash> hashes;
+  auto keep_window = [&](const WinKvSnapshot* ws, int pos) {
+    if (!ws || ws->num_layers <= 0 || pos <= 0 || pos % static_cast<int>(kPrefixBlockSize) != 0) return;
+    const size_t blocks = static_cast<size_t>(pos) / kPrefixBlockSize;
+    if (blocks > handles.size()) return;
+    if (hashes.empty()) hashes = prefix_cache_->block_hashes(job->all_tokens, static_cast<int>(handles.size()));
+    windows_.put_new(WindowKey{pos, hashes[blocks - 1]}, WinKvSnapshot(*ws), job->turn, hashes);
+  };
+  keep_window(enc_win20, enc_pos);
+  keep_window(end_win, end_pos);
+  windows_.write_idle();
 }
 
 void Dsv41Scheduler::maybe_snapshot_decode_win(const std::shared_ptr<Job>& job) {
@@ -1076,8 +956,9 @@ GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const Tok
     auto& sm = htr::ServeMetrics::get();
     sm.requests_total.fetch_add(1, std::memory_order_relaxed);
     sm.queued.fetch_add(1, std::memory_order_relaxed);
+    register_live_job(job);
     std::lock_guard<std::mutex> lk(q_mu_);
-    pending_.push(job);
+    pending_.push_back(job);
   }
   q_cv_.notify_one();
 
@@ -1138,8 +1019,13 @@ void Dsv41Scheduler::finish_job(const std::shared_ptr<Job>& job, const char* rea
       sm.requests_finished_length.fetch_add(1, std::memory_order_relaxed);
     } else {
       sm.requests_finished_abort.fetch_add(1, std::memory_order_relaxed);
+      const int cr = job->req.cancel_reason ? job->req.cancel_reason->load(std::memory_order_acquire) : 0;
+      if (cr == 2) sm.requests_cancelled_explicit.fetch_add(1, std::memory_order_relaxed);
+      else if (cr == 3) sm.requests_cancelled_timeout.fetch_add(1, std::memory_order_relaxed);
+      else if (cr == 1 || is_cancelled(job)) sm.requests_cancelled_disconnect.fetch_add(1, std::memory_order_relaxed);
     }
   }
+  unregister_live_job(job);
   {
     std::lock_guard<std::mutex> lk(job->mu);
     job->done = true;
@@ -1904,13 +1790,32 @@ void Dsv41Scheduler::worker_loop() {
     {
       std::unique_lock<std::mutex> lk(q_mu_);
       if (active.empty()) {
-        q_cv_.wait(lk, [&]() { return !pending_.empty() || !running_.load(); });
+        const auto ready = [&]() { return !pending_.empty() || !running_.load(); };
+        while (!ready()) {
+          const auto due = windows_.next_due();
+          if (!due) {
+            q_cv_.wait(lk, ready);
+          } else if (!q_cv_.wait_until(lk, *due, ready)) {
+            lk.unlock();
+            windows_.write_idle();
+            lk.lock();
+          }
+        }
       }
       if (!running_.load() && active.empty() && pending_.empty()) break;
 
+      prune_cancelled_pending_locked();
       while (!pending_.empty() && !free_slots.empty()) {
         auto job = pending_.front();
-        pending_.pop();
+        pending_.pop_front();
+        if (is_cancelled(job)) {
+          auto& sm = htr::ServeMetrics::get();
+          sm.queued.fetch_sub(1, std::memory_order_relaxed);
+          sm.requests_cancelled_queued.fetch_add(1, std::memory_order_relaxed);
+          job->stats.finish_reason = "abort";
+          finish_job(job, "abort");
+          continue;
+        }
         auto min_it = std::min_element(free_slots.begin(), free_slots.end());
         job->slot = *min_it;
         free_slots.erase(min_it);
@@ -1930,9 +1835,18 @@ void Dsv41Scheduler::worker_loop() {
           });
           if (!running_.load()) break;
           bool admitted_any = false;
+          prune_cancelled_pending_locked();
           while (!pending_.empty() && !free_slots.empty()) {
             auto job = pending_.front();
-            pending_.pop();
+            pending_.pop_front();
+            if (is_cancelled(job)) {
+              auto& sm = htr::ServeMetrics::get();
+              sm.queued.fetch_sub(1, std::memory_order_relaxed);
+              sm.requests_cancelled_queued.fetch_add(1, std::memory_order_relaxed);
+              job->stats.finish_reason = "abort";
+              finish_job(job, "abort");
+              continue;
+            }
             auto min_it = std::min_element(free_slots.begin(), free_slots.end());
             job->slot = *min_it;
             free_slots.erase(min_it);
@@ -2100,11 +2014,17 @@ void Dsv41Scheduler::worker_loop() {
           std::vector<EncodedVisionImage> enc_subset;
           if (!to_encode.empty()) {
             try {
-              enc_subset = eng_.encode_vision_patches(to_encode);
+              enc_subset = eng_.encode_vision_patches(to_encode, job->req.cancelled);
             } catch (const std::exception& ex) {
               std::fprintf(stderr, "[Vision] image encode error: %s\n", ex.what());
               eng_.reset_slot(job->slot);
               finish_job(job, "error");
+              free_slots.push_back(job->slot);
+              return;
+            }
+            if (is_cancelled(job) || enc_subset.size() != to_encode.size()) {
+              eng_.reset_slot(job->slot);
+              finish_job(job, "abort");
               free_slots.push_back(job->slot);
               return;
             }
@@ -2425,7 +2345,7 @@ void Dsv41Scheduler::worker_loop() {
       }
       // Tier-3: DSpark-5 (WMMA Post-Markov Adaptive Tree T=6/T=8 default when B=1; linear fallback if budget=0)
       const int tree_bud = configured_tree_budget();
-      if (!did_spec && k_tier >= 2 && room >= 2 && eng_.dspark_ready() &&
+      if (!did_spec && !eng_.moe_streaming() && k_tier >= 2 && room >= 2 && eng_.dspark_ready() &&
           tree_bud >= 2 &&
           (!job->is_prob() || dice_enabled())) {
         const int k_req = std::min(k_tier, room);
@@ -2854,6 +2774,79 @@ void Dsv41Scheduler::worker_loop() {
       still_active.clear();
     }
   }
+}
+
+
+void Dsv41Scheduler::register_live_job(const std::shared_ptr<Job>& job) {
+  if (!job || job->req.request_id.empty()) return;
+  std::lock_guard<std::mutex> lk(live_mu_);
+  live_jobs_[job->req.request_id] = job;
+}
+
+void Dsv41Scheduler::unregister_live_job(const std::shared_ptr<Job>& job) {
+  if (!job || job->req.request_id.empty()) return;
+  std::lock_guard<std::mutex> lk(live_mu_);
+  live_jobs_.erase(job->req.request_id);
+}
+
+void Dsv41Scheduler::prune_cancelled_pending_locked() {
+  if (pending_.empty()) return;
+  auto& sm = htr::ServeMetrics::get();
+  for (auto it = pending_.begin(); it != pending_.end(); ) {
+    auto& job = *it;
+    if (is_cancelled(job)) {
+      sm.queued.fetch_sub(1, std::memory_order_relaxed);
+      sm.requests_cancelled_queued.fetch_add(1, std::memory_order_relaxed);
+      auto dead = std::move(job);
+      it = pending_.erase(it);
+      dead->stats.finish_reason = "abort";
+      finish_job(dead, "abort");
+    } else {
+      ++it;
+    }
+  }
+}
+
+std::vector<Dsv41Scheduler::LiveRequestInfo> Dsv41Scheduler::list_requests() const {
+  std::vector<LiveRequestInfo> out;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lk(live_mu_);
+  out.reserve(live_jobs_.size());
+  for (const auto& kv : live_jobs_) {
+    const auto& j = kv.second;
+    if (!j) continue;
+    LiveRequestInfo info;
+    info.id = kv.first;
+    info.prompt_tokens = static_cast<int>(j->req.prompt_ids.size());
+    info.completion_tokens = j->stats.completion_tokens;
+    info.state = (j->slot < 0) ? "queued" : (j->phase == JobPhase::DECODE ? "decode" : "prefill");
+    info.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - j->t_enqueue).count();
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+bool Dsv41Scheduler::cancel_request(const std::string& id) {
+  std::shared_ptr<Job> target;
+  {
+    std::lock_guard<std::mutex> lk(live_mu_);
+    auto it = live_jobs_.find(id);
+    if (it != live_jobs_.end()) target = it->second;
+  }
+  if (!target) return false;
+  if (target->req.cancel_reason) {
+    int expected = 0;
+    target->req.cancel_reason->compare_exchange_strong(expected, 2, std::memory_order_acq_rel);
+  }
+  if (target->req.cancelled) {
+    target->req.cancelled->store(true, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(q_mu_);
+    prune_cancelled_pending_locked();
+  }
+  q_cv_.notify_one();
+  return true;
 }
 
 }  // namespace dsv41

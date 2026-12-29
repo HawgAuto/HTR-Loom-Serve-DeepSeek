@@ -1,5 +1,6 @@
 #pragma once
 #include "dsv41_config.hpp"
+#include "nvme_io_arbiter.hpp"
 #ifdef DSV41_HAS_CHECKPOINT_INDEX
 #include "safetensors.hpp"
 #endif
@@ -53,6 +54,16 @@ class EngramReader {
   bool is_lm4() const { return is_lm4_; }
   uint64_t table_rows(int li) const {
     return (li >= 0 && li < 2) ? tables_[li].num_rows : 0;
+  }
+
+  // Optional Phase 2 NVMe I/O arbiter: marks active Engram demand reads per physical drive
+  // so MoE streaming yields speculative reads during Engram bursts. Zero-cost when nullptr.
+  void set_io_arbiter(NvmeIoArbiter* arb) {
+    io_arbiter_ = arb;
+    io_drive_id_[0] = (arb && tables_[0].valid && tables_[0].fd_w >= 0)
+                          ? arb->register_fd(tables_[0].fd_w) : -1;
+    io_drive_id_[1] = (arb && tables_[1].valid && tables_[1].fd_w >= 0)
+                          ? arb->register_fd(tables_[1].fd_w) : -1;
   }
 
   // Decode one raw 144-byte LM4_G32_FP16 row into 256 BF16 elements (RNE).
@@ -347,6 +358,8 @@ class EngramReader {
   const HitCopy* sub_hits_ = nullptr;
   size_t sub_nm_ = 0;
   std::string sub_err_[kMaxIoSub];
+  NvmeIoArbiter* io_arbiter_ = nullptr;
+  int io_drive_id_[2] = {-1, -1};
 };
 
 }  // namespace dsv41

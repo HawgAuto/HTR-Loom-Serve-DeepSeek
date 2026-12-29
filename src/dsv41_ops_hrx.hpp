@@ -362,6 +362,16 @@ class Dsv41OpsHrx {
                        const htr::HrxBuffer& src_f32,
                        size_t n) const;
 
+  void k3p_scatter_add_bf16_to_f32(const htr::HrxContext& ctx,
+                                   const htr::HrxBuffer& dst_f32, size_t dst_off,
+                                   const htr::HrxBuffer& src_bf16,
+                                   const htr::HrxBuffer& tok_ids,
+                                   const htr::HrxBuffer& tok_off,
+                                   const htr::HrxBuffer& tok_cnt,
+                                   const htr::HrxBuffer& pair_idx,
+                                   const htr::HrxBuffer& pair_w,
+                                   int n_toks, int D, float scale) const;
+
   void f32_to_bf16(const htr::HrxContext& ctx,
                    const htr::HrxBuffer& dst_bf16,
                    const htr::HrxBuffer& src_f32,

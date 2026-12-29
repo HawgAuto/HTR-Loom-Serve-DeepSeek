@@ -498,6 +498,12 @@ class Emitter:
             self.insn(f"{i0} = v_lshrrev_b32_src0_inline {r3}, 1")
             self.insn(f"{i1} = v_add_u32 {i0}, {c1}")
             idxs = [i0, i1]
+        elif k4 == 16:
+            i0 = self.tmp(f"{tag}i0"); i1 = self.tmp(f"{tag}i1")
+            c1 = self.v_mov(1, f"{tag}c1")
+            self.insn(f"{i0} = v_lshlrev_b32_src0_inline {row_in_tile}, 1")
+            self.insn(f"{i1} = v_add_u32 {i0}, {c1}")
+            idxs = [i0, i1]
         else:
             raise ValueError(f"load_soa_row_states_k4_words: unsupported k4={k4}")
 

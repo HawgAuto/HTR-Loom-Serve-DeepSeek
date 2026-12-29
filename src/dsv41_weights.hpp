@@ -153,6 +153,19 @@ class EmbedRowCache {
   bool full_resident_ = false;
 };
 
+struct MoePrescanInfo {
+  uint64_t routed_moe_qw_bytes = 0;
+  uint64_t routed_moe_meta_bytes = 0;
+  uint32_t w13_k4_mask = 0;
+  uint32_t w2_k4_mask = 0;
+  std::array<uint32_t, 32> w13_k4_hist{};
+  std::array<uint32_t, 32> w2_k4_hist{};
+  std::array<uint8_t, Config::NUM_LAYERS> layer_pool_id{}; // 0 = K3/K3 (Pool A), 1 = K3/K4 (Pool B)
+  int num_layers = 0;
+  int experts_per_layer = 0;
+  bool is_k3p = false;
+};
+
 class Dsv41Weights {
  public:
   Dsv41Weights() = default;
@@ -161,10 +174,22 @@ class Dsv41Weights {
   // directly into GPU-mapped HrxBuffers via parallel pread + POSIX_FADV_DONTNEED.
   // If load_layers > 0 and < 40, loads only [0..load_layers-1] (useful for fast layer tests).
   // If load_dspark=true, also loads draft/mtp_00..02.safetensors (~3.55 GiB).
+  // Authoritative .meta pre-scan (never reads alloc_plan.json).
+  static MoePrescanInfo prescan_moe(const std::string& model_dir,
+                                    int load_layers = Config::NUM_LAYERS);
+
   void load(const htr::HrxContext& ctx, const std::string& model_dir,
             int num_threads = 8, int load_layers = Config::NUM_LAYERS,
             bool load_head = true, bool load_dspark = false,
-            bool load_engram = true);
+            bool load_engram = true, bool moe_streaming = false);
+
+  // Binds all streaming main MoE pools' qweight_pool to the imported HtrExpertCache arena
+  // and initializes every meta[e,0] = K3P_EVICTED_WORD_OFF (UINT64_MAX), meta[e,1] = 0.
+  void attach_streaming_arena(const htr::HrxBuffer& arena);
+
+  Dsv41LayerWeights& mutable_layer(int l) { return layers_.at(static_cast<size_t>(l)); }
+  bool is_moe_streaming() const { return moe_streaming_; }
+  const MoePrescanInfo& moe_prescan() const { return moe_prescan_; }
 
   const Dsv41LayerWeights& layer(int l) const { return layers_.at(static_cast<size_t>(l)); }
   const Dsv41DSparkWeights& dspark() const { return dspark_; }
@@ -187,6 +212,8 @@ class Dsv41Weights {
  private:
   std::string model_dir_;
   int loaded_layers_ = 0;
+  bool moe_streaming_ = false;
+  MoePrescanInfo moe_prescan_;
   uint64_t resident_bytes_ = 0;
   double load_seconds_ = 0.0;
 

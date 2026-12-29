@@ -5,6 +5,7 @@
 #include "dsml_fsm.hpp"
 #include "dual_sam.hpp"
 #include "prefix_cache.hpp"
+#include "window_pool.hpp"
 #include "sampler.hpp"
 #include "serve_metrics.hpp"
 
@@ -17,6 +18,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <deque>
 #include <queue>
 #include <string>
 #include <thread>
@@ -44,6 +46,9 @@ struct GenerationRequest {
 
   // HTTP + sampling + cancellation + tool-calling ABI fields (aligned with #21/#22)
   std::atomic<bool>* cancelled = nullptr;
+  std::string request_id;
+  // 0=none, 1=client_disconnect, 2=explicit_cancel, 3=timeout
+  std::atomic<int>* cancel_reason = nullptr;
   float min_p = 0.0f;
   float repetition_penalty = 1.0f;
   float frequency_penalty = 0.0f;
@@ -139,6 +144,15 @@ class Dsv41Scheduler {
   int prefill_chunk_t() const { return prefill_chunk_t_.load(std::memory_order_relaxed); }
   int effective_k_for_batch(int B) const;
   HealthSnapshot health() const;
+  struct LiveRequestInfo {
+    std::string id;
+    std::string state; // queued | prefill | decode
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    int64_t elapsed_ms = 0;
+  };
+  std::vector<LiveRequestInfo> list_requests() const;
+  bool cancel_request(const std::string& id);
 
   // Thread-safe GenerationFn entry point (blocks caller until request finishes).
   GenerationStats generate(const GenerationRequest& req, const TokenEmitFn& emit);
@@ -170,6 +184,7 @@ class Dsv41Scheduler {
     uint32_t branch_id = 0;        // immutable stream ID for compaction-invariant DiceTokKey
     bool is_prob() const { return sp.temperature > 1e-6f && sp.top_p > 1e-6f; }
 
+    std::chrono::steady_clock::time_point t_enqueue = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point t_decode_start{};
     std::chrono::steady_clock::time_point t_last_emit{};
 
@@ -205,23 +220,9 @@ class Dsv41Scheduler {
     // content-hashed negative synthetic IDs so distinct images never collide in prefix_cache_.
     std::vector<int32_t> cache_prompt_ids;
     std::vector<int32_t> all_tokens;
+    uint64_t turn = 0;  // names the windows saved for this prompt and its reply
     int last_dec_win_pos = 0;
     WinKvSnapshot last_dec_win40;
-  };
-
-  struct WinKey {
-    uint64_t lo = 0;
-    uint64_t hi = 0;
-    int32_t block_idx = -1;
-    bool operator==(const WinKey& o) const noexcept {
-      return lo == o.lo && hi == o.hi && block_idx == o.block_idx;
-    }
-  };
-  struct WinKeyHash {
-    size_t operator()(const WinKey& k) const noexcept {
-      return static_cast<size_t>(k.lo ^ (k.hi * 0x9E3779B97F4A7C15ULL) ^
-                                 (static_cast<uint64_t>(static_cast<uint32_t>(k.block_idx)) << 32));
-    }
   };
 
   int lookup_and_restore_prefix(const std::shared_ptr<Job>& job, bool& out_has_full_win40);
@@ -229,8 +230,6 @@ class Dsv41Scheduler {
                            const WinKvSnapshot* enc_win20, int enc_pos,
                            const WinKvSnapshot* end_win, int end_pos);
   void maybe_snapshot_decode_win(const std::shared_ptr<Job>& job);
-  void win_lru_put(const WinKey& key, WinKvSnapshot&& snap);
-  const WinKvSnapshot* win_lru_get(const WinKey& key);
 
   void worker_loop();
   void finish_job(const std::shared_ptr<Job>& job, const char* reason);
@@ -274,7 +273,12 @@ class Dsv41Scheduler {
   std::thread worker_;
   std::mutex q_mu_;
   std::condition_variable q_cv_;
-  std::queue<std::shared_ptr<Job>> pending_;
+  std::deque<std::shared_ptr<Job>> pending_;
+  mutable std::mutex live_mu_;
+  std::unordered_map<std::string, std::shared_ptr<Job>> live_jobs_;
+  void prune_cancelled_pending_locked();
+  void register_live_job(const std::shared_ptr<Job>& job);
+  void unregister_live_job(const std::shared_ptr<Job>& job);
 
   std::atomic<bool> deep_sam_enabled_{true};
   std::atomic<int> dspark_k_override_{-1};
@@ -282,15 +286,12 @@ class Dsv41Scheduler {
   std::atomic<int> prefill_chunk_t_{512};
   std::atomic<uint32_t> next_branch_id_{1u};
 
-  // Optional Block-128 KV prefix cache + bounded WinKvSnapshot LRU + NVMe Tier-2
+  // Optional Block-128 KV prefix cache + sliding-window states of recent chats + NVMe Tier-2
   size_t prefix_cache_mib_ = 0;
   std::string kv_cache_dir_;
   std::unique_ptr<Dsv41PrefixCache> prefix_cache_;
-  mutable std::mutex win_lru_mu_;
-  size_t win_lru_max_bytes_ = 0;
-  size_t win_lru_used_bytes_ = 0;
-  std::list<std::pair<WinKey, WinKvSnapshot>> win_lru_list_;
-  std::unordered_map<WinKey, std::list<std::pair<WinKey, WinKvSnapshot>>::iterator, WinKeyHash> win_lru_map_;
+  WindowPool<WinKvSnapshot> windows_;
+  uint64_t next_turn_ = 1;
 };
 
 // Measured time (ms) to check `rows` tokens in one step, all chats together. Not smooth: some kernels work in blocks of 8 or 16.

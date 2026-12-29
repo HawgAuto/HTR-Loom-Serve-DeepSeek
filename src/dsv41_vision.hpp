@@ -5,6 +5,7 @@
 #include "hrx_ctx.hpp"
 #include "safetensors.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -63,6 +64,10 @@ class Dsv41Vision {
   bool ready() const { return ready_; }
   bool is_resident() const { return resident_; }
 
+  // Runtime configurable max image tokens (default 1024; matches --vision-max-tokens).
+  static void set_max_image_tokens(int n);
+  static int max_image_tokens();
+
   // Pure CPU decode + resize + pad + BF16 patch extraction (matches inference/image_processor.py).
   static PreparedVisionPatches preprocess_image_bytes(const uint8_t* bytes, size_t len);
   static PreparedVisionPatches preprocess_source(const VisionImageSource& src);
@@ -71,7 +76,8 @@ class Dsv41Vision {
   // In on-demand mode, weights are loaded once for the whole vector and freed before returning.
   std::vector<EncodedVisionImage> encode_patches_batch(
       const Dsv41OpsHrx& ops,
-      const std::vector<PreparedVisionPatches>& batch);
+      const std::vector<PreparedVisionPatches>& batch,
+      std::atomic<bool>* cancelled = nullptr);
 
   // Convenience: decode + preprocess + encode a list of image sources in one on-demand load.
   std::vector<EncodedVisionImage> encode_sources(
@@ -117,7 +123,8 @@ class Dsv41Vision {
   void load_gpu_weights(GpuWeights& dst) const;
   EncodedVisionImage run_single_gpu(const Dsv41OpsHrx& ops,
                                     const GpuWeights& w,
-                                    const PreparedVisionPatches& prep) const;
+                                    const PreparedVisionPatches& prep,
+                                    std::atomic<bool>* cancelled = nullptr) const;
 
   const htr::HrxContext* ctx_ = nullptr;
   std::string vision_sf_path_;

@@ -177,7 +177,7 @@ void k_sparse_attn_mqa_wmma_v2(
   constexpr float kLog2E = 1.4426950408889634f;
   const float scale_log2e = scale * kLog2E;
 
-  const int w_begin = max(0, pos - win_size + 1);
+  const int w_begin = max(win_is_ring ? 0 : win_base_pos, pos - win_size + 1);
   const int w_total = pos - w_begin + 1;
   const int win_mask = win_size - 1;
   const int n_win_tiles = (w_total + 15) >> 4;
@@ -538,7 +538,7 @@ void k_sparse_attn_mqa_wmma_v2_bk16(
   constexpr float kLog2E = 1.4426950408889634f;
   const float scale_log2e = scale * kLog2E;
 
-  const int w_begin = max(0, pos - win_size + 1);
+  const int w_begin = max(win_is_ring ? 0 : win_base_pos, pos - win_size + 1);
   const int w_total = pos - w_begin + 1;
   const int win_mask = win_size - 1;
   const int n_win_tiles = (w_total + 15) >> 4;

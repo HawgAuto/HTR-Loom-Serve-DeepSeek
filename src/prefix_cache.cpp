@@ -26,33 +26,43 @@ namespace dsv41 {
 namespace {
 
 constexpr uint64_t kDiskMagic = 0x3130564B31345344ULL;  // "DS41KV01"
-constexpr uint32_t kDiskFlagHasBoundary = 1u << 0;
+constexpr uint32_t kDiskKindPages = 0;
+constexpr uint32_t kDiskKindWindow = 1;
 
+// Every file starts with one 4 KiB DiskHead. A pages file holds up to kDiskPagesPerFile consecutive blocks and names
+// the block before them, so a longer prompt only adds files. A window file holds the sliding-window state at one block.
 struct DiskHeader {
   uint64_t magic = 0;
   uint32_t disk_version = 0;
   uint32_t state_version = 0;
   uint64_t model_fp = 0;
-  uint64_t digest_lo = 0;
-  uint64_t digest_hi = 0;
-  int32_t  prefix_len = 0;
+  BlockHash parent;            // digest of block first_block - 1 (zero for the first block)
+  uint64_t data_bytes = 0;     // window bytes
+  uint32_t kind = 0;
+  uint32_t first_block = 0;    // window: number of blocks it covers
   uint32_t num_pages = 0;
+  uint32_t data_crc32c = 0;    // window bytes
   uint32_t comp_kv_bytes = 0;
   uint32_t idx_k_bytes = 0;
   uint32_t bmw_bytes = 0;
   uint32_t page_bytes = 0;
   uint32_t page_disk_bytes = 0;
-  uint32_t flags = 0;
-  uint64_t boundary_bytes = 0;
-  uint64_t payload_bytes = 0;
-  uint32_t header_crc32c = 0;
+  uint32_t header_crc32c = 0;  // whole DiskHead, with this field zero
+};
+struct DiskPageRec {
+  BlockHash digest;
+  uint32_t crc32c = 0;
   uint32_t reserved = 0;
 };
-static_assert(sizeof(DiskHeader) == 96, "DiskHeader size must stay 96 bytes");
-static_assert(offsetof(DiskHeader, header_crc32c) == 88, "header_crc32c offset mismatch");
+struct DiskHead {
+  DiskHeader h;
+  DiskPageRec pages[kDiskPagesPerFile];
+};
+static_assert(sizeof(DiskHead) <= kDiskHeaderAlignedBytes, "DiskHead must fit its 4 KiB block");
 
-inline uint32_t compute_header_crc32c(const DiskHeader& h) noexcept {
-  return crc32c_checksum(&h, offsetof(DiskHeader, header_crc32c));
+inline uint32_t compute_head_crc32c(DiskHead head) noexcept {
+  head.h.header_crc32c = 0;
+  return crc32c_checksum(&head, sizeof(head));
 }
 
 inline size_t align_up_4k(size_t n) noexcept {
@@ -692,57 +702,27 @@ int Dsv41PrefixCache::lookup_ram_chain_locked(const std::vector<int32_t>& prompt
 
 int Dsv41PrefixCache::lookup_longest(const std::vector<int32_t>& prompt_ids,
                                      int max_prefix_len) const {
-  std::lock_guard<std::mutex> lk(mu_);
-  // Safe const lookup via const_cast since lookup_ram_chain_locked only mutates LRU when pin_pages=true.
-  const int ram_len = const_cast<Dsv41PrefixCache*>(this)->lookup_ram_chain_locked(
-      prompt_ids, max_prefix_len, nullptr, false);
-
-  // Also check NVMe Tier-2 index from longest candidate length down so a longer disk hit wins.
-  int disk_len = 0;
-  if (!disk_index_.empty() && prompt_ids.size() > kPrefixBlockSize) {
-    const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
-    const int max_blocks = cap / static_cast<int>(kPrefixBlockSize);
-    if (max_blocks > 0) {
-      std::vector<BlockHash> hashes;
-      hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
-      for (auto it = disk_len_counts_.rbegin(); it != disk_len_counts_.rend(); ++it) {
-        const int plen = it->first;
-        if (plen > cap) continue;
-        const int bidx = (plen / static_cast<int>(kPrefixBlockSize)) - 1;
-        if (bidx >= 0 && bidx < max_blocks) {
-          if (disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
-            disk_len = plen;
-            break;
-          }
-        }
-      }
-    }
+  int ram_len = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Const in effect: the lookup only changes the LRU when pin_pages is true.
+    ram_len = const_cast<Dsv41PrefixCache*>(this)->lookup_ram_chain_locked(prompt_ids, max_prefix_len, nullptr, false);
   }
-  return std::max(ram_len, disk_len);
+  return std::max(ram_len, lookup_disk_pages(prompt_ids, max_prefix_len));
 }
 
-std::vector<int> Dsv41PrefixCache::lookup_disk_candidates(
-    const std::vector<int32_t>& prompt_ids,
-    int max_prefix_len) const {
-  std::vector<int> out;
+int Dsv41PrefixCache::lookup_disk_pages(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const {
   std::lock_guard<std::mutex> lk(mu_);
-  if (disk_index_.empty() || prompt_ids.size() <= kPrefixBlockSize) return out;
   const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
-  const int max_blocks = cap / static_cast<int>(kPrefixBlockSize);
-  if (max_blocks <= 0) return out;
+  if (disk_blocks_.empty() || cap < static_cast<int>(kPrefixBlockSize)) return 0;
   std::vector<BlockHash> hashes;
-  hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes,
-                     &stat_hash_updates_);
-  for (auto it = disk_len_counts_.rbegin(); it != disk_len_counts_.rend(); ++it) {
-    const int plen = it->first;
-    if (plen > cap) continue;
-    const int bidx = (plen / static_cast<int>(kPrefixBlockSize)) - 1;
-    if (bidx >= 0 && bidx < max_blocks &&
-        disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
-      out.push_back(plen);
-    }
-  }
-  return out;
+  hash_prefix_blocks(prompt_ids.data(), cap / static_cast<int>(kPrefixBlockSize), kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
+  return disk_chain_blocks_locked(hashes) * static_cast<int>(kPrefixBlockSize);
+}
+
+std::vector<int> Dsv41PrefixCache::lookup_disk_candidates(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return disk_prefixes_locked(prompt_ids, max_prefix_len);
 }
 
 PrefixLookupResult Dsv41PrefixCache::lookup_longest_handles(
@@ -757,24 +737,9 @@ PrefixLookupResult Dsv41PrefixCache::lookup_longest_handles(
     // Check NVMe Tier-2 longest candidate first (metadata-only hash check) so a longer disk hit
     // wins over a shorter RAM prefix without temporarily pinning/unpinning RAM pages.
     int disk_len = 0;
-    if (check_disk && !disk_index_.empty() && prompt_ids.size() > kPrefixBlockSize) {
-      const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
-      const int max_blocks = cap / static_cast<int>(kPrefixBlockSize);
-      if (max_blocks > 0) {
-        std::vector<BlockHash> hashes;
-        hash_prefix_blocks(prompt_ids.data(), max_blocks, kDiskEpoch, hash_mask_, hashes,
-                           &stat_hash_updates_);
-        for (auto it = disk_len_counts_.rbegin(); it != disk_len_counts_.rend(); ++it) {
-          const int plen = it->first;
-          if (plen > cap) continue;
-          const int bidx = (plen / static_cast<int>(kPrefixBlockSize)) - 1;
-          if (bidx >= 0 && bidx < max_blocks &&
-              disk_index_.find(DiskKey{plen, hashes[static_cast<size_t>(bidx)]}) != disk_index_.end()) {
-            disk_len = plen;
-            break;
-          }
-        }
-      }
+    if (check_disk) {
+      const auto lens = disk_prefixes_locked(prompt_ids, max_prefix_len);
+      if (!lens.empty()) disk_len = lens.front();
     }
 
     const int ram_len = lookup_ram_chain_locked(
@@ -961,56 +926,111 @@ bool Dsv41PrefixCache::exec_disk_uring_spans_locked(int fd, bool is_write,
   return all_ok;
 }
 
-bool Dsv41PrefixCache::read_disk_header_odirect_locked(const std::string& path,
-                                                       void* out_hdr96,
-                                                       uint64_t* out_fsz) {
-  int flags = O_RDONLY | O_DIRECT;
-  int fd = ::open(path.c_str(), flags);
-  if (fd < 0 && !strict_odirect_) {
-    fd = ::open(path.c_str(), O_RDONLY);
-  }
-  if (fd < 0) return false;
-  struct stat st {};
-  if (::fstat(fd, &st) != 0) {
-    ::close(fd);
-    return false;
-  }
-  const IoSpan sp{0, 0, static_cast<uint32_t>(kDiskHeaderAlignedBytes)};
-  const bool ok = exec_disk_uring_spans_locked(fd, false, &sp, 1);
-  ::close(fd);
-  if (!ok) return false;
-  std::memcpy(out_hdr96, staging_buf_, sizeof(DiskHeader));
-  if (out_fsz) *out_fsz = static_cast<uint64_t>(st.st_size);
-  return true;
+int Dsv41PrefixCache::open_disk_file(const std::string& path, int flags) const {
+  int fd = ::open(path.c_str(), flags | O_DIRECT, 0644);
+  if (fd < 0 && !strict_odirect_) fd = ::open(path.c_str(), flags, 0644);
+  return fd;
 }
 
-std::string Dsv41PrefixCache::make_disk_path(const std::string& dir, const DiskKey& key) const {
+std::string Dsv41PrefixCache::make_disk_path(const std::string& dir, const DiskMeta& meta) const {
   char name[128];
-  std::snprintf(name, sizeof(name), "p%07d_%016llx%016llx.dsv41kv",
-                key.prefix_len,
-                static_cast<unsigned long long>(key.digest.hi),
-                static_cast<unsigned long long>(key.digest.lo));
+  std::snprintf(name, sizeof(name), "%c%07d_%016llx%016llx.dsv41kv", meta.window ? 'w' : 'p', meta.key.prefix_len,
+                static_cast<unsigned long long>(meta.key.digest.hi), static_cast<unsigned long long>(meta.key.digest.lo));
   return (std::filesystem::path(dir) / name).string();
 }
 
-void Dsv41PrefixCache::remove_disk_entry_locked(std::list<DiskMeta>::iterator it, bool unlink_file) {
-  if (unlink_file) {
-    std::error_code ec;
-    std::filesystem::remove(it->path, ec);
+void Dsv41PrefixCache::add_disk_file_locked(DiskMeta meta, bool newest) {
+  const DiskIt it = disk_lru_.insert(newest ? disk_lru_.begin() : disk_lru_.end(), std::move(meta));
+  disk_used_bytes_ += it->file_bytes;
+  if (it->window) {
+    disk_windows_[it->key] = it;
+    return;
   }
-  disk_index_.erase(it->key);
-  auto lit = disk_len_counts_.find(it->key.prefix_len);
-  if (lit != disk_len_counts_.end()) {
-    if (--lit->second == 0) disk_len_counts_.erase(lit);
+  for (size_t i = 0; i < it->digests.size(); ++i) {
+    const int len = it->parent.prefix_len + static_cast<int>((i + 1) * kPrefixBlockSize);
+    disk_blocks_[DiskKey{len, it->digests[i]}] = DiskLoc{it, static_cast<uint32_t>(i)};
   }
-  disk_used_bytes_ = (disk_used_bytes_ >= it->file_bytes) ? (disk_used_bytes_ - it->file_bytes) : 0;
+}
+
+void Dsv41PrefixCache::remove_disk_file_locked(DiskIt it) {
+  std::error_code ec;
+  std::filesystem::remove(it->path, ec);
+  if (it->window) {
+    disk_windows_.erase(it->key);
+  } else {
+    for (size_t i = 0; i < it->digests.size(); ++i) {
+      disk_blocks_.erase(DiskKey{it->parent.prefix_len + static_cast<int>((i + 1) * kPrefixBlockSize), it->digests[i]});
+    }
+  }
+  disk_used_bytes_ -= it->file_bytes;
   disk_lru_.erase(it);
 }
 
-void Dsv41PrefixCache::evict_disk_to_fit_locked(size_t needed) {
-  while (!disk_lru_.empty() && disk_used_bytes_ + needed > disk_max_bytes_) {
-    remove_disk_entry_locked(std::prev(disk_lru_.end()), true);
+void Dsv41PrefixCache::drop_disk_orphans_locked() {
+  for (bool again = true; again;) {
+    again = false;
+    for (auto it = disk_lru_.begin(); it != disk_lru_.end();) {
+      const auto cur = it++;
+      if (cur->parent.prefix_len > 0 && disk_blocks_.find(cur->parent) == disk_blocks_.end()) {
+        remove_disk_file_locked(cur);
+        again = true;
+      }
+    }
   }
+}
+
+void Dsv41PrefixCache::drop_disk_file_and_orphans_locked(DiskIt it) {
+  remove_disk_file_locked(it);
+  drop_disk_orphans_locked();
+}
+
+// Marks a file and everything it needs as just used. The start of the prompt ends up newest.
+void Dsv41PrefixCache::touch_disk_chain_locked(DiskIt it, bool save_time) {
+  while (true) {
+    disk_lru_.splice(disk_lru_.begin(), disk_lru_, it);
+    if (save_time) (void)::utimensat(AT_FDCWD, it->path.c_str(), nullptr, 0);
+    if (it->parent.prefix_len <= 0) return;
+    const auto p = disk_blocks_.find(it->parent);
+    if (p == disk_blocks_.end()) return;
+    it = p->second.file;
+  }
+}
+
+// Removes the oldest files until `needed` bytes fit, but never the blocks up to `keep`.
+bool Dsv41PrefixCache::make_disk_room_locked(size_t needed, const DiskKey& keep) {
+  if (needed > disk_max_bytes_) return false;
+  std::vector<const DiskMeta*> kept;
+  for (auto b = disk_blocks_.find(keep); b != disk_blocks_.end(); b = disk_blocks_.find(b->second.file->parent)) {
+    kept.push_back(&*b->second.file);
+  }
+  while (disk_used_bytes_ + needed > disk_max_bytes_) {
+    if (disk_lru_.empty()) return false;
+    const DiskIt last = std::prev(disk_lru_.end());
+    if (std::find(kept.begin(), kept.end(), &*last) != kept.end()) return false;
+    remove_disk_file_locked(last);
+  }
+  return true;
+}
+
+int Dsv41PrefixCache::disk_chain_blocks_locked(const std::vector<BlockHash>& hashes) const {
+  int n = 0;
+  while (n < static_cast<int>(hashes.size()) &&
+         disk_blocks_.count(DiskKey{(n + 1) * static_cast<int>(kPrefixBlockSize), hashes[static_cast<size_t>(n)]})) ++n;
+  return n;
+}
+
+// Saved prefixes of this prompt that can be resumed, longest first.
+std::vector<int> Dsv41PrefixCache::disk_prefixes_locked(const std::vector<int32_t>& prompt_ids, int max_prefix_len) const {
+  std::vector<int> out;
+  if (disk_windows_.empty() || prompt_ids.size() <= kPrefixBlockSize) return out;
+  const int cap = std::min<int>(static_cast<int>(prompt_ids.size()) - 1, max_prefix_len);
+  std::vector<BlockHash> hashes;
+  hash_prefix_blocks(prompt_ids.data(), cap / static_cast<int>(kPrefixBlockSize), kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
+  for (int n = disk_chain_blocks_locked(hashes); n > 0; --n) {
+    const int len = n * static_cast<int>(kPrefixBlockSize);
+    if (disk_windows_.count(DiskKey{len, hashes[static_cast<size_t>(n - 1)]})) out.push_back(len);
+  }
+  return out;
 }
 
 bool Dsv41PrefixCache::configure_disk_tier(const std::string& dir,
@@ -1020,8 +1040,8 @@ bool Dsv41PrefixCache::configure_disk_tier(const std::string& dir,
   std::lock_guard<std::mutex> dlk(disk_io_mu_);
   std::lock_guard<std::mutex> lk(mu_);
   disk_lru_.clear();
-  disk_index_.clear();
-  disk_len_counts_.clear();
+  disk_blocks_.clear();
+  disk_windows_.clear();
   disk_used_bytes_ = 0;
   disk_dir_.clear();
   disk_max_bytes_ = 0;
@@ -1063,6 +1083,7 @@ bool Dsv41PrefixCache::configure_disk_tier(const std::string& dir,
     DiskMeta meta;
   };
   std::vector<Scanned> found;
+  int old_files = 0;
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
     if (!entry.is_regular_file()) continue;
     const auto p = entry.path();
@@ -1072,50 +1093,73 @@ bool Dsv41PrefixCache::configure_disk_tier(const std::string& dir,
       continue;
     }
     if (p.extension() != ".dsv41kv") continue;
-    DiskHeader hdr{};
-    uint64_t fsz = 0;
-    if (!read_disk_header_odirect_locked(p.string(), &hdr, &fsz)) continue;
-    if (hdr.header_crc32c != compute_header_crc32c(hdr)) {
+    const int fd = open_disk_file(p.string(), O_RDONLY);
+    if (fd < 0) continue;
+    struct stat st {};
+    const IoSpan sp{0, 0, static_cast<uint32_t>(kDiskHeaderAlignedBytes)};
+    const bool ok = ::fstat(fd, &st) == 0 && exec_disk_uring_spans_locked(fd, false, &sp, 1);
+    ::close(fd);
+    if (!ok) continue;
+    DiskHead head;
+    std::memcpy(&head, staging_buf_, sizeof(head));
+    const DiskHeader& hdr = head.h;
+    std::error_code file_ec;
+    if (hdr.magic == kDiskMagic && hdr.disk_version < kDiskVersion) {
+      std::filesystem::remove(p, file_ec);  // written by an older version, which stored whole prompts
+      ++old_files;
+      continue;
+    }
+    if (hdr.magic != kDiskMagic || hdr.disk_version != kDiskVersion || hdr.model_fp != model_fingerprint) continue;
+    if (hdr.header_crc32c != compute_head_crc32c(head)) {
       stat_disk_crc_failures_.fetch_add(1, std::memory_order_relaxed);
-      std::fprintf(stderr, "[PrefixCache] [WARN] CRC32C mismatch on %s; skipping.\n",
-                   p.c_str());
+      std::fprintf(stderr, "[PrefixCache] [WARN] Removing damaged file %s\n", p.c_str());
+      std::filesystem::remove(p, file_ec);
       continue;
     }
-    if (hdr.magic != kDiskMagic || hdr.disk_version != kDiskVersion ||
-        hdr.state_version != kStateVersion || hdr.model_fp != model_fingerprint ||
-        hdr.comp_kv_bytes != kCompKvSlotBytes || hdr.idx_k_bytes != kIdxKSlotBytes ||
-        hdr.bmw_bytes != kBmwV2BlockBytes || hdr.page_bytes != kKvPage128Bytes ||
-        hdr.page_disk_bytes != kDiskPagePaddedBytes ||
-        hdr.prefix_len < static_cast<int32_t>(kPrefixBlockSize) ||
-        (hdr.prefix_len % static_cast<int32_t>(kPrefixBlockSize)) != 0 ||
-        hdr.num_pages != static_cast<uint32_t>(hdr.prefix_len / static_cast<int32_t>(kPrefixBlockSize))) {
-      continue;
-    }
-    const uint64_t exp_payload =
-        static_cast<uint64_t>(hdr.num_pages) * kDiskPagePaddedBytes + align_up_4k(hdr.boundary_bytes);
-    if (hdr.payload_bytes != exp_payload || fsz != kDiskHeaderAlignedBytes + exp_payload) continue;
+    if (hdr.state_version != kStateVersion || hdr.comp_kv_bytes != kCompKvSlotBytes || hdr.idx_k_bytes != kIdxKSlotBytes ||
+        hdr.bmw_bytes != kBmwV2BlockBytes || hdr.page_bytes != kKvPage128Bytes || hdr.page_disk_bytes != kDiskPagePaddedBytes) continue;
 
     DiskMeta dm;
-    dm.key = DiskKey{hdr.prefix_len, BlockHash{hdr.digest_lo, hdr.digest_hi}};
+    dm.window = hdr.kind == kDiskKindWindow;
+    dm.parent = DiskKey{static_cast<int32_t>(hdr.first_block * kPrefixBlockSize), hdr.parent};
     dm.path = p.string();
-    dm.file_bytes = static_cast<size_t>(fsz);
-    dm.boundary_bytes = static_cast<size_t>(hdr.boundary_bytes);
-    std::error_code mt_ec;
-    found.push_back(Scanned{std::filesystem::last_write_time(p, mt_ec), std::move(dm)});
+    dm.file_bytes = static_cast<size_t>(st.st_size);
+    size_t want = kDiskHeaderAlignedBytes + align_up_4k(hdr.data_bytes);
+    if (dm.window) {
+      dm.key = dm.parent;
+    } else {
+      if (hdr.num_pages == 0 || hdr.num_pages > kDiskPagesPerFile) continue;
+      for (uint32_t i = 0; i < hdr.num_pages; ++i) dm.digests.push_back(head.pages[i].digest);
+      dm.key = DiskKey{static_cast<int32_t>((hdr.first_block + hdr.num_pages) * kPrefixBlockSize), dm.digests.back()};
+      want = kDiskHeaderAlignedBytes + hdr.num_pages * kDiskPagePaddedBytes;
+    }
+    if (dm.file_bytes != want) {
+      std::filesystem::remove(p, file_ec);  // cut short
+      continue;
+    }
+    found.push_back(Scanned{std::filesystem::last_write_time(p, file_ec), std::move(dm)});
   }
 
-  std::sort(found.begin(), found.end(), [](const Scanned& a, const Scanned& b) {
-    return a.mtime > b.mtime;
-  });
+  std::sort(found.begin(), found.end(), [](const Scanned& a, const Scanned& b) { return a.mtime > b.mtime; });
   for (auto& sc : found) {
-    if (disk_index_.find(sc.meta.key) != disk_index_.end()) continue;
-    disk_used_bytes_ += sc.meta.file_bytes;
-    disk_lru_.push_back(std::move(sc.meta));
-    auto it = std::prev(disk_lru_.end());
-    disk_index_[it->key] = it;
-    ++disk_len_counts_[it->key.prefix_len];
+    bool known = sc.meta.window && disk_windows_.count(sc.meta.key);
+    for (size_t i = 0; i < sc.meta.digests.size() && !known; ++i) {
+      known = disk_blocks_.count(DiskKey{sc.meta.parent.prefix_len + static_cast<int>((i + 1) * kPrefixBlockSize), sc.meta.digests[i]}) > 0;
+    }
+    if (known) {
+      std::error_code rm_ec;
+      std::filesystem::remove(sc.meta.path, rm_ec);
+    } else {
+      add_disk_file_locked(std::move(sc.meta), false);
+    }
   }
-  evict_disk_to_fit_locked(0);
+  drop_disk_orphans_locked();
+  // Restore the order rule: oldest to newest, each file followed by the files it needs.
+  std::vector<DiskIt> order;
+  for (auto it = disk_lru_.begin(); it != disk_lru_.end(); ++it) order.push_back(it);
+  for (auto it = order.rbegin(); it != order.rend(); ++it) touch_disk_chain_locked(*it, false);
+  make_disk_room_locked(0, DiskKey{});
+  if (old_files > 0) std::fprintf(stderr, "[PrefixCache] Removed %d files from an older version\n", old_files);
   std::fprintf(stderr,
                "[PrefixCache] NVMe Tier-2 O_DIRECT ready: dir=%s entries=%zu used=%.2f MiB / %.2f GiB uring=%d fixed_buf=%d staging=%zu KiB\n",
                disk_dir_.c_str(), disk_lru_.size(),
@@ -1166,295 +1210,271 @@ bool Dsv41PrefixCache::disk_has_entry(const std::vector<int32_t>& prompt_ids, in
   }
   const BlockHash digest = hash_prefix_final(prompt_ids.data(), prefix_len, kDiskEpoch, mask, nullptr);
   std::lock_guard<std::mutex> lk(mu_);
-  return disk_index_.find(DiskKey{prefix_len, digest}) != disk_index_.end();
+  return disk_windows_.count(DiskKey{prefix_len, digest}) > 0;
 }
 
-bool Dsv41PrefixCache::save_pages_to_disk(const std::vector<int32_t>& prompt_ids,
-                                          int prefix_len,
-                                          const std::vector<const KvPage128*>& pages,
-                                          const void* boundary_data,
-                                          size_t boundary_bytes) {
-  if (prefix_len < static_cast<int>(kPrefixBlockSize) ||
-      (prefix_len % static_cast<int>(kPrefixBlockSize)) != 0 ||
-      prefix_len > static_cast<int>(prompt_ids.size())) {
+bool Dsv41PrefixCache::write_disk_file_locked(DiskMeta meta, const KvPage128* const* pages, const void* window, size_t window_bytes) {
+  DiskHead head{};
+  head.h.magic = kDiskMagic;
+  head.h.disk_version = kDiskVersion;
+  head.h.state_version = kStateVersion;
+  head.h.model_fp = disk_model_fp_;
+  head.h.parent = meta.parent.digest;
+  head.h.data_bytes = window_bytes;
+  head.h.kind = meta.window ? kDiskKindWindow : kDiskKindPages;
+  head.h.first_block = static_cast<uint32_t>(meta.parent.prefix_len) / static_cast<uint32_t>(kPrefixBlockSize);
+  head.h.num_pages = static_cast<uint32_t>(meta.digests.size());
+  head.h.data_crc32c = window_bytes ? crc32c_checksum(window, window_bytes) : 0u;
+  head.h.comp_kv_bytes = static_cast<uint32_t>(kCompKvSlotBytes);
+  head.h.idx_k_bytes = static_cast<uint32_t>(kIdxKSlotBytes);
+  head.h.bmw_bytes = static_cast<uint32_t>(kBmwV2BlockBytes);
+  head.h.page_bytes = static_cast<uint32_t>(kKvPage128Bytes);
+  head.h.page_disk_bytes = static_cast<uint32_t>(kDiskPagePaddedBytes);
+  for (size_t i = 0; i < meta.digests.size(); ++i) {
+    head.pages[i] = DiskPageRec{meta.digests[i], crc32c_checksum(pages[i], kKvPage128Bytes), 0u};
+  }
+  head.h.header_crc32c = compute_head_crc32c(head);
+
+  meta.path = make_disk_path(disk_dir_, meta);
+  meta.file_bytes = kDiskHeaderAlignedBytes + meta.digests.size() * kDiskPagePaddedBytes + align_up_4k(window_bytes);
+  const std::string tmp = meta.path + ".tmp." + std::to_string(::getpid());
+  const int fd = open_disk_file(tmp, O_WRONLY | O_CREAT | O_TRUNC);
+  if (fd < 0) {
+    std::fprintf(stderr, "[PrefixCache] Could not create %s (%s)\n", tmp.c_str(), std::strerror(errno));
     return false;
   }
-  const size_t num_pages = static_cast<size_t>(prefix_len) / kPrefixBlockSize;
-  if (pages.size() != num_pages) return false;
-  for (const KvPage128* p : pages) {
-    if (!p) return false;
+  std::memset(staging_buf_, 0, kDiskHeaderAlignedBytes);
+  std::memcpy(staging_buf_, &head, sizeof(head));
+  const IoSpan hspan{0, 0, static_cast<uint32_t>(kDiskHeaderAlignedBytes)};
+  bool ok = exec_disk_uring_spans_locked(fd, true, &hspan, 1);
+
+  const size_t batch = staging_bytes_ / kDiskPagePaddedBytes;
+  std::vector<IoSpan> spans;
+  for (size_t base = 0; ok && base < meta.digests.size(); base += batch) {
+    const size_t cnt = std::min(batch, meta.digests.size() - base);
+    spans.clear();
+    for (size_t i = 0; i < cnt; ++i) {
+      uint8_t* dst = staging_buf_ + i * kDiskPagePaddedBytes;
+      std::memcpy(dst, pages[base + i], kKvPage128Bytes);
+      std::memset(dst + kKvPage128Bytes, 0, kDiskPagePaddedBytes - kKvPage128Bytes);
+      spans.push_back(IoSpan{kDiskHeaderAlignedBytes + (base + i) * kDiskPagePaddedBytes,
+                             static_cast<uint32_t>(i * kDiskPagePaddedBytes), static_cast<uint32_t>(kDiskPagePaddedBytes)});
+    }
+    ok = exec_disk_uring_spans_locked(fd, true, spans.data(), spans.size());
   }
-
-  std::string dir;
-  uint64_t fp = 0, mask = ~0ULL;
-  size_t dcap = 0;
-  bool strict_od = true;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (disk_dir_.empty() || disk_max_bytes_ == 0) return false;
-    dir = disk_dir_;
-    fp = disk_model_fp_;
-    mask = hash_mask_;
-    dcap = disk_max_bytes_;
-    strict_od = strict_odirect_;
+  for (size_t off = 0; ok && off < window_bytes; off += staging_bytes_) {
+    const size_t n = std::min(staging_bytes_, window_bytes - off), padded = align_up_4k(n);
+    std::memcpy(staging_buf_, static_cast<const uint8_t*>(window) + off, n);
+    std::memset(staging_buf_ + n, 0, padded - n);
+    const IoSpan sp{kDiskHeaderAlignedBytes + off, 0, static_cast<uint32_t>(padded)};
+    ok = exec_disk_uring_spans_locked(fd, true, &sp, 1);
   }
-
-  const size_t bnd_padded = align_up_4k(boundary_bytes);
-  const uint64_t payload_bytes =
-      static_cast<uint64_t>(num_pages) * kDiskPagePaddedBytes + bnd_padded;
-  const size_t file_bytes = kDiskHeaderAlignedBytes + static_cast<size_t>(payload_bytes);
-  if (file_bytes > dcap) return false;
-
-  const BlockHash digest = hash_prefix_final(prompt_ids.data(), prefix_len, kDiskEpoch, mask, &stat_hash_updates_);
-  const DiskKey dkey{prefix_len, digest};
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = disk_index_.find(dkey);
-    if (it != disk_index_.end()) {
-      disk_lru_.splice(disk_lru_.begin(), disk_lru_, it->second);
-      return true;
-    }
+  if (::close(fd) != 0) ok = false;
+  std::error_code ec;
+  if (ok) {
+    std::filesystem::rename(tmp, meta.path, ec);
+    ok = !ec;
   }
-
-  const std::string final_path = make_disk_path(dir, dkey);
-  const std::string tmp_path = final_path + ".tmp." + std::to_string(::getpid());
-
-  {
-    std::lock_guard<std::mutex> dlk(disk_io_mu_);
-    if (!staging_buf_ || staging_bytes_ < kDiskPagePaddedBytes) return false;
-    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
-    if (fd < 0) {
-      if (strict_od) {
-        std::fprintf(stderr, "[PrefixCache] [FATAL] O_DIRECT open(write) failed for %s (%s)\n",
-                     tmp_path.c_str(), std::strerror(errno));
-        return false;
-      }
-      fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      if (fd < 0) return false;
-    }
-
-    // 1) Write 4 KiB-aligned DiskHeader with SSE4.2 CRC32C.
-    DiskHeader hdr{};
-    hdr.magic = kDiskMagic;
-    hdr.disk_version = kDiskVersion;
-    hdr.state_version = kStateVersion;
-    hdr.model_fp = fp;
-    hdr.digest_lo = digest.lo;
-    hdr.digest_hi = digest.hi;
-    hdr.prefix_len = prefix_len;
-    hdr.num_pages = static_cast<uint32_t>(num_pages);
-    hdr.comp_kv_bytes = static_cast<uint32_t>(kCompKvSlotBytes);
-    hdr.idx_k_bytes = static_cast<uint32_t>(kIdxKSlotBytes);
-    hdr.bmw_bytes = static_cast<uint32_t>(kBmwV2BlockBytes);
-    hdr.page_bytes = static_cast<uint32_t>(kKvPage128Bytes);
-    hdr.page_disk_bytes = static_cast<uint32_t>(kDiskPagePaddedBytes);
-    hdr.flags = (boundary_bytes > 0) ? kDiskFlagHasBoundary : 0u;
-    hdr.boundary_bytes = boundary_bytes;
-    hdr.payload_bytes = payload_bytes;
-    hdr.header_crc32c = compute_header_crc32c(hdr);
-
-    std::memset(staging_buf_, 0, kDiskHeaderAlignedBytes);
-    std::memcpy(staging_buf_, &hdr, sizeof(hdr));
-    IoSpan hspan{0, 0, static_cast<uint32_t>(kDiskHeaderAlignedBytes)};
-    bool ok = exec_disk_uring_spans_locked(fd, true, &hspan, 1);
-
-    // 2) Stream KvPage128 blocks in 4 KiB-padded chunks (29 * 4 KiB = 118,784 B/pg).
-    const size_t max_batch_pages = staging_bytes_ / kDiskPagePaddedBytes;
-    std::vector<IoSpan> spans;
-    spans.reserve(max_batch_pages);
-    for (size_t base = 0; ok && base < num_pages; base += max_batch_pages) {
-      const size_t cnt = std::min(max_batch_pages, num_pages - base);
-      spans.clear();
-      for (size_t i = 0; i < cnt; ++i) {
-        uint8_t* dst = staging_buf_ + i * kDiskPagePaddedBytes;
-        std::memcpy(dst, pages[base + i], kKvPage128Bytes);
-        std::memset(dst + kKvPage128Bytes, 0, kDiskPagePaddedBytes - kKvPage128Bytes);
-        spans.push_back(IoSpan{
-            kDiskHeaderAlignedBytes + (base + i) * kDiskPagePaddedBytes,
-            static_cast<uint32_t>(i * kDiskPagePaddedBytes),
-            static_cast<uint32_t>(kDiskPagePaddedBytes),
-        });
-      }
-      ok = exec_disk_uring_spans_locked(fd, true, spans.data(), spans.size());
-    }
-
-    // 3) Stream optional boundary bytes padded to 4 KiB multiple.
-    if (ok && boundary_bytes > 0 && boundary_data) {
-      const auto* src = static_cast<const uint8_t*>(boundary_data);
-      const uint64_t bnd_file_base = kDiskHeaderAlignedBytes + num_pages * kDiskPagePaddedBytes;
-      size_t off = 0;
-      while (ok && off < boundary_bytes) {
-        const size_t chunk = std::min(staging_bytes_, boundary_bytes - off);
-        const size_t chunk_p = align_up_4k(chunk);
-        std::memcpy(staging_buf_, src + off, chunk);
-        if (chunk_p > chunk) std::memset(staging_buf_ + chunk, 0, chunk_p - chunk);
-        IoSpan bspan{bnd_file_base + off, 0, static_cast<uint32_t>(chunk_p)};
-        ok = exec_disk_uring_spans_locked(fd, true, &bspan, 1);
-        off += chunk;
-      }
-    }
-
-    if (::close(fd) != 0) ok = false;
-    if (!ok) {
-      std::error_code rm_ec;
-      std::filesystem::remove(tmp_path, rm_ec);
-      return false;
-    }
-    std::error_code rn_ec;
-    std::filesystem::rename(tmp_path, final_path, rn_ec);
-    if (rn_ec) {
-      std::error_code rm_ec;
-      std::filesystem::remove(tmp_path, rm_ec);
-      return false;
-    }
+  if (!ok) {
+    std::filesystem::remove(tmp, ec);
+    return false;
   }
-
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = disk_index_.find(dkey);
-    if (it != disk_index_.end()) {
-      disk_lru_.splice(disk_lru_.begin(), disk_lru_, it->second);
-    } else {
-      evict_disk_to_fit_locked(file_bytes);
-      disk_lru_.push_front(DiskMeta{dkey, final_path, file_bytes, boundary_bytes});
-      disk_index_[dkey] = disk_lru_.begin();
-      ++disk_len_counts_[prefix_len];
-      disk_used_bytes_ += file_bytes;
-    }
-  }
-  stat_disk_saves_.fetch_add(1, std::memory_order_relaxed);
-  stat_disk_save_bytes_.fetch_add(file_bytes, std::memory_order_relaxed);
+  stat_disk_save_bytes_.fetch_add(meta.file_bytes, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lk(mu_);
+  add_disk_file_locked(std::move(meta), true);
+  touch_disk_chain_locked(disk_lru_.begin(), true);
   return true;
 }
 
-bool Dsv41PrefixCache::restore_pages_from_disk(const std::vector<int32_t>& prompt_ids,
-                                               int prefix_len,
-                                               const std::vector<KvPage128*>& out_pages,
-                                               std::vector<uint8_t>* out_boundary) {
-  if (prefix_len < static_cast<int>(kPrefixBlockSize) ||
-      (prefix_len % static_cast<int>(kPrefixBlockSize)) != 0 ||
-      prefix_len > static_cast<int>(prompt_ids.size())) {
-    return false;
-  }
-  const size_t num_pages = static_cast<size_t>(prefix_len) / kPrefixBlockSize;
-  if (out_pages.size() != num_pages) return false;
-  for (KvPage128* p : out_pages) {
-    if (!p) return false;
-  }
+bool Dsv41PrefixCache::save_pages_to_disk(const std::vector<int32_t>& prompt_ids, int prefix_len,
+                                          const std::vector<const KvPage128*>& pages, const void* boundary_data, size_t boundary_bytes) {
+  constexpr int kBlock = static_cast<int>(kPrefixBlockSize);
+  if (prefix_len < kBlock || prefix_len % kBlock != 0 || prefix_len > static_cast<int>(prompt_ids.size())) return false;
+  const int num = prefix_len / kBlock;
+  if (static_cast<int>(pages.size()) != num || std::find(pages.begin(), pages.end(), nullptr) != pages.end()) return false;
 
-  uint64_t fp = 0, mask = ~0ULL;
-  bool strict_od = true;
+  std::lock_guard<std::mutex> dlk(disk_io_mu_);
+  std::vector<BlockHash> hashes;
+  int have = 0;
+  bool add_window = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (disk_dir_.empty() || disk_max_bytes_ == 0) return false;
-    fp = disk_model_fp_;
+    if (disk_dir_.empty() || disk_max_bytes_ == 0 || !staging_buf_) return false;
+    hash_prefix_blocks(prompt_ids.data(), num, kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
+    have = disk_chain_blocks_locked(hashes);
+    const DiskKey end{prefix_len, hashes.back()};
+    const auto win = disk_windows_.find(end);
+    add_window = boundary_data && boundary_bytes > 0 && win == disk_windows_.end();
+    DiskKey keep;
+    if (have > 0) {
+      keep = DiskKey{have * kBlock, hashes[static_cast<size_t>(have - 1)]};
+      touch_disk_chain_locked(win != disk_windows_.end() ? win->second : disk_blocks_.at(keep).file, true);
+    }
+    if (have == num && !add_window) return true;
+    const size_t files = (static_cast<size_t>(num - have) + kDiskPagesPerFile - 1) / kDiskPagesPerFile;
+    const size_t needed = files * kDiskHeaderAlignedBytes + static_cast<size_t>(num - have) * kDiskPagePaddedBytes +
+                          (add_window ? kDiskHeaderAlignedBytes + align_up_4k(boundary_bytes) : 0);
+    if (!make_disk_room_locked(needed, keep)) return false;
+  }
+  auto key_at = [&](int blocks) { return blocks > 0 ? DiskKey{blocks * kBlock, hashes[static_cast<size_t>(blocks - 1)]} : DiskKey{}; };
+  for (int b = have; b < num;) {
+    const int n = std::min(num - b, static_cast<int>(kDiskPagesPerFile));
+    DiskMeta m;
+    m.parent = key_at(b);
+    m.key = key_at(b + n);
+    m.digests.assign(hashes.begin() + b, hashes.begin() + b + n);
+    if (!write_disk_file_locked(std::move(m), pages.data() + b, nullptr, 0)) return false;
+    b += n;
+  }
+  if (add_window) {
+    DiskMeta m;
+    m.window = true;
+    m.parent = m.key = key_at(num);
+    if (!write_disk_file_locked(std::move(m), nullptr, boundary_data, boundary_bytes)) return false;
+  }
+  stat_disk_saves_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+std::vector<BlockHash> Dsv41PrefixCache::block_hashes(const std::vector<int32_t>& prompt_ids, int num_blocks) const {
+  uint64_t mask;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
     mask = hash_mask_;
-    strict_od = strict_odirect_;
   }
-  const BlockHash digest = hash_prefix_final(prompt_ids.data(), prefix_len, kDiskEpoch, mask, &stat_hash_updates_);
-  const DiskKey dkey{prefix_len, digest};
-  std::string path;
+  std::vector<BlockHash> hashes;
+  num_blocks = std::min(num_blocks, static_cast<int>(prompt_ids.size() / kPrefixBlockSize));
+  if (num_blocks > 0) hash_prefix_blocks(prompt_ids.data(), num_blocks, kDiskEpoch, mask, hashes, nullptr);
+  return hashes;
+}
+
+bool Dsv41PrefixCache::save_window_to_disk(int prefix_len, const BlockHash& digest, const void* data, size_t bytes) {
+  if (!data || bytes == 0) return false;
+  std::lock_guard<std::mutex> dlk(disk_io_mu_);
+  const DiskKey key{prefix_len, digest};
   {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = disk_index_.find(dkey);
-    if (it == disk_index_.end()) return false;
-    disk_lru_.splice(disk_lru_.begin(), disk_lru_, it->second);
-    path = it->second->path;
+    if (disk_dir_.empty() || disk_max_bytes_ == 0 || !staging_buf_) return false;
+    if (disk_windows_.count(key)) return true;
+    if (!disk_blocks_.count(key)) return false;
+    if (!make_disk_room_locked(kDiskHeaderAlignedBytes + align_up_4k(bytes), key)) return false;
   }
+  DiskMeta m;
+  m.window = true;
+  m.parent = m.key = key;
+  if (!write_disk_file_locked(std::move(m), nullptr, data, bytes)) return false;
+  stat_disk_saves_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
 
-  size_t restored_bytes = 0;
+bool Dsv41PrefixCache::read_disk_pages_locked(const DiskMeta& meta, uint32_t first, uint32_t count, KvPage128* const* out) {
+  const int fd = open_disk_file(meta.path, O_RDONLY);
+  if (fd < 0) return false;
+  const IoSpan hspan{0, 0, static_cast<uint32_t>(kDiskHeaderAlignedBytes)};
+  bool ok = exec_disk_uring_spans_locked(fd, false, &hspan, 1);
+  DiskHead head;
+  std::memcpy(&head, staging_buf_, sizeof(head));
+  ok = ok && head.h.magic == kDiskMagic && head.h.header_crc32c == compute_head_crc32c(head) &&
+       head.h.num_pages == meta.digests.size() && head.h.model_fp == disk_model_fp_;
+  const size_t batch = staging_bytes_ / kDiskPagePaddedBytes;
+  std::vector<IoSpan> spans;
+  for (size_t base = 0; ok && base < count; base += batch) {
+    const size_t cnt = std::min<size_t>(batch, count - base);
+    spans.clear();
+    for (size_t i = 0; i < cnt; ++i) {
+      spans.push_back(IoSpan{kDiskHeaderAlignedBytes + (first + base + i) * kDiskPagePaddedBytes,
+                             static_cast<uint32_t>(i * kDiskPagePaddedBytes), static_cast<uint32_t>(kDiskPagePaddedBytes)});
+    }
+    ok = exec_disk_uring_spans_locked(fd, false, spans.data(), spans.size());
+    for (size_t i = 0; ok && i < cnt; ++i) {
+      const size_t p = first + base + i;
+      const uint8_t* src = staging_buf_ + i * kDiskPagePaddedBytes;
+      ok = head.pages[p].digest == meta.digests[p] && head.pages[p].crc32c == crc32c_checksum(src, kKvPage128Bytes);
+      if (ok) std::memcpy(out[base + i], src, kKvPage128Bytes);
+    }
+  }
+  ::close(fd);
+  return ok;
+}
+
+bool Dsv41PrefixCache::read_disk_window_locked(const DiskMeta& meta, std::vector<uint8_t>& out) {
+  const int fd = open_disk_file(meta.path, O_RDONLY);
+  if (fd < 0) return false;
+  const IoSpan hspan{0, 0, static_cast<uint32_t>(kDiskHeaderAlignedBytes)};
+  bool ok = exec_disk_uring_spans_locked(fd, false, &hspan, 1);
+  DiskHead head;
+  std::memcpy(&head, staging_buf_, sizeof(head));
+  ok = ok && head.h.magic == kDiskMagic && head.h.header_crc32c == compute_head_crc32c(head) &&
+       head.h.kind == kDiskKindWindow && head.h.parent == meta.key.digest && head.h.model_fp == disk_model_fp_ &&
+       kDiskHeaderAlignedBytes + align_up_4k(head.h.data_bytes) == meta.file_bytes;
+  if (ok) out.resize(static_cast<size_t>(head.h.data_bytes));
+  for (size_t off = 0; ok && off < out.size(); off += staging_bytes_) {
+    const size_t n = std::min(staging_bytes_, out.size() - off);
+    const IoSpan sp{kDiskHeaderAlignedBytes + off, 0, static_cast<uint32_t>(align_up_4k(n))};
+    ok = exec_disk_uring_spans_locked(fd, false, &sp, 1);
+    if (ok) std::memcpy(out.data() + off, staging_buf_, n);
+  }
+  ::close(fd);
+  return ok && crc32c_checksum(out.data(), out.size()) == head.h.data_crc32c;
+}
+
+bool Dsv41PrefixCache::restore_pages_from_disk(const std::vector<int32_t>& prompt_ids, int prefix_len,
+                                               const std::vector<KvPage128*>& out_pages, std::vector<uint8_t>* out_boundary,
+                                               int first_block) {
+  constexpr int kBlock = static_cast<int>(kPrefixBlockSize);
+  if (prefix_len < kBlock || prefix_len % kBlock != 0 || prefix_len > static_cast<int>(prompt_ids.size())) return false;
+  const int num = prefix_len / kBlock;
+  if (first_block < 0 || first_block > num || static_cast<int>(out_pages.size()) != num - first_block || std::find(out_pages.begin(), out_pages.end(), nullptr) != out_pages.end()) return false;
+
+  struct Run {
+    DiskIt file;
+    uint32_t page = 0, count = 0;
+    int block = 0;
+  };
+  std::lock_guard<std::mutex> dlk(disk_io_mu_);
+  std::vector<Run> runs;
+  DiskIt window{}, last{};
   {
-    std::lock_guard<std::mutex> dlk(disk_io_mu_);
-    if (!staging_buf_ || staging_bytes_ < kDiskPagePaddedBytes) return false;
-    int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-    if (fd < 0) {
-      if (strict_od) {
-        std::fprintf(stderr, "[PrefixCache] [FATAL] O_DIRECT open(read) failed for %s (%s)\n",
-                     path.c_str(), std::strerror(errno));
-        return false;
-      }
-      fd = ::open(path.c_str(), O_RDONLY);
-      if (fd < 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (disk_dir_.empty() || disk_max_bytes_ == 0 || !staging_buf_) return false;
+    std::vector<BlockHash> hashes;
+    hash_prefix_blocks(prompt_ids.data(), num, kDiskEpoch, hash_mask_, hashes, &stat_hash_updates_);
+    for (int b = 0; b < num; ++b) {
+      const auto it = disk_blocks_.find(DiskKey{(b + 1) * kBlock, hashes[static_cast<size_t>(b)]});
+      if (it == disk_blocks_.end()) return false;
+      last = it->second.file;
+      if (b < first_block) continue;
+      if (runs.empty() || runs.back().file != it->second.file) runs.push_back(Run{it->second.file, it->second.page, 0, b});
+      ++runs.back().count;
     }
-
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) {
-      ::close(fd);
-      return false;
+    if (out_boundary) {
+      const auto w = disk_windows_.find(DiskKey{prefix_len, hashes.back()});
+      if (w == disk_windows_.end()) return false;
+      window = w->second;
     }
-    const IoSpan hspan{0, 0, static_cast<uint32_t>(kDiskHeaderAlignedBytes)};
-    if (!exec_disk_uring_spans_locked(fd, false, &hspan, 1)) {
-      ::close(fd);
-      return false;
-    }
-    DiskHeader hdr{};
-    std::memcpy(&hdr, staging_buf_, sizeof(hdr));
-    if (hdr.header_crc32c != compute_header_crc32c(hdr)) {
-      stat_disk_crc_failures_.fetch_add(1, std::memory_order_relaxed);
-      std::fprintf(stderr, "[PrefixCache] [ERROR] CRC32C header check FAILED on restore: %s\n",
-                   path.c_str());
-      ::close(fd);
-      return false;
-    }
-    const uint64_t exp_payload =
-        static_cast<uint64_t>(num_pages) * kDiskPagePaddedBytes + align_up_4k(hdr.boundary_bytes);
-    if (hdr.magic != kDiskMagic || hdr.disk_version != kDiskVersion ||
-        hdr.state_version != kStateVersion || hdr.model_fp != fp ||
-        hdr.digest_lo != digest.lo || hdr.digest_hi != digest.hi ||
-        hdr.prefix_len != prefix_len || hdr.num_pages != static_cast<uint32_t>(num_pages) ||
-        hdr.comp_kv_bytes != kCompKvSlotBytes || hdr.idx_k_bytes != kIdxKSlotBytes ||
-        hdr.bmw_bytes != kBmwV2BlockBytes || hdr.page_bytes != kKvPage128Bytes ||
-        hdr.page_disk_bytes != kDiskPagePaddedBytes ||
-        hdr.payload_bytes != exp_payload ||
-        static_cast<uint64_t>(st.st_size) != kDiskHeaderAlignedBytes + exp_payload) {
-      ::close(fd);
-      return false;
-    }
-
-    const size_t max_batch_pages = staging_bytes_ / kDiskPagePaddedBytes;
-    std::vector<IoSpan> spans;
-    spans.reserve(max_batch_pages);
-    bool ok = true;
-    for (size_t base = 0; ok && base < num_pages; base += max_batch_pages) {
-      const size_t cnt = std::min(max_batch_pages, num_pages - base);
-      spans.clear();
-      for (size_t i = 0; i < cnt; ++i) {
-        spans.push_back(IoSpan{
-            kDiskHeaderAlignedBytes + (base + i) * kDiskPagePaddedBytes,
-            static_cast<uint32_t>(i * kDiskPagePaddedBytes),
-            static_cast<uint32_t>(kDiskPagePaddedBytes),
-        });
-      }
-      ok = exec_disk_uring_spans_locked(fd, false, spans.data(), spans.size());
-      if (ok) {
-        for (size_t i = 0; i < cnt; ++i) {
-          std::memcpy(out_pages[base + i], staging_buf_ + i * kDiskPagePaddedBytes, kKvPage128Bytes);
-        }
-      }
-    }
-
-    if (ok && out_boundary) {
-      const size_t bbytes = static_cast<size_t>(hdr.boundary_bytes);
-      out_boundary->resize(bbytes);
-      const uint64_t bnd_file_base = kDiskHeaderAlignedBytes + num_pages * kDiskPagePaddedBytes;
-      size_t off = 0;
-      while (ok && off < bbytes) {
-        const size_t chunk = std::min(staging_bytes_, bbytes - off);
-        const size_t chunk_p = align_up_4k(chunk);
-        IoSpan bspan{bnd_file_base + off, 0, static_cast<uint32_t>(chunk_p)};
-        ok = exec_disk_uring_spans_locked(fd, false, &bspan, 1);
-        if (ok) std::memcpy(out_boundary->data() + off, staging_buf_, chunk);
-        off += chunk;
-      }
-    }
-
-    ::close(fd);
-    if (!ok) return false;
-    restored_bytes = kDiskHeaderAlignedBytes + static_cast<size_t>(exp_payload);
   }
-
-  stat_disk_restore_hits_.fetch_add(1, std::memory_order_relaxed);
-  stat_disk_restore_bytes_.fetch_add(restored_bytes, std::memory_order_relaxed);
+  auto bad = [&](DiskIt file) {
+    stat_disk_crc_failures_.fetch_add(1, std::memory_order_relaxed);
+    std::fprintf(stderr, "[PrefixCache] [WARN] Could not read %s; removing it from the cache\n", file->path.c_str());
+    std::lock_guard<std::mutex> lk(mu_);
+    drop_disk_file_and_orphans_locked(file);
+    return false;
+  };
+  uint64_t bytes = 0;
+  if (out_boundary) {
+    if (!read_disk_window_locked(*window, *out_boundary)) return bad(window);
+    bytes += window->file_bytes;
+  }
+  for (const Run& r : runs) {
+    if (!read_disk_pages_locked(*r.file, r.page, r.count, out_pages.data() + r.block - first_block)) return bad(r.file);
+    bytes += kDiskHeaderAlignedBytes + r.count * kDiskPagePaddedBytes;
+  }
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    touch_disk_chain_locked(out_boundary ? window : last, true);
+  }
+  if (!out_pages.empty()) stat_disk_restore_hits_.fetch_add(1, std::memory_order_relaxed);  // window-only reads belong to a later page read
+  stat_disk_restore_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   return true;
 }
 

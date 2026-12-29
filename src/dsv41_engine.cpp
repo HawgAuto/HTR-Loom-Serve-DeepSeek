@@ -511,12 +511,51 @@ void drop_aux(const Dsv41Engine* self) {
 
 Dsv41Engine::Dsv41Engine() = default;
 
+static uint64_t read_mem_available_bytes_engine() {
+  std::FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  uint64_t kb = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+      unsigned long long v = 0;
+      if (std::sscanf(line + 13, "%llu", &v) == 1) kb = static_cast<uint64_t>(v);
+      break;
+    }
+  }
+  std::fclose(f);
+  return kb * 1024ULL;
+}
+
 Dsv41Engine::~Dsv41Engine() {
   if (npu_sh_) npu_sh_->wait_npu_done();
   if (ctx_) { try { ctx_->sync(); } catch (...) {} }
+  if (moe_streaming_) {
+    save_hot_experts_now();
+    crystal_prefetch_.shutdown();
+    if (!streaming_pinned_prev_.empty()) {
+      expert_cache_.unpin_slots(streaming_pinned_prev_);
+      streaming_pinned_prev_.clear();
+    }
+    expert_cache_.shutdown();
+  }
   npu_sh_.reset();
   engram_.shutdown();
   drop_aux(this);
+}
+
+void Dsv41Engine::save_hot_experts_now() const {
+  if (moe_streaming_ && !opts_.save_hot_experts.empty()) {
+    expert_cache_.save_hot_experts(opts_.save_hot_experts);
+  }
+}
+
+int Dsv41Engine::recommended_dspark_k(int base_k) const {
+  if (!moe_streaming_ || !opts_.spec_shed || base_k <= 0) return base_k;
+  const float bud = static_cast<float>(std::max(1, opts_.spec_miss_budget));
+  if (ema_moe_misses_per_tok_ >= 2.0f * bud) return 0;
+  if (ema_moe_misses_per_tok_ >= bud) return std::max(1, base_k / 2);
+  return base_k;
 }
 
 bool Dsv41Engine::dspark_ready() const {
@@ -554,6 +593,7 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
     const int def_ced = 256;  // Quality-safe default: 128-tok SWA warmup + 128-tok window (4/4 top1=MATCH, cos=0.984..0.993)
     set_ced_tail((e && *e) ? std::atoi(e) : def_ced);
   }
+  l39_shortcut_ = !env_flag_enabled("DSV41_NO_L39_SHORTCUT");
   ced_stash_len_ = 0;
 
   graphs_ready_ = false;
@@ -605,10 +645,40 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
     }
   }
 
+  // Phase 3A: Decide resident vs SSD-streamed MoE via authoritative .meta pre-scan
+  MoePrescanInfo moe_scan;
+  if (opts_.moe_streaming_mode == "on") {
+    moe_streaming_ = true;
+    moe_scan = Dsv41Weights::prescan_moe(opts_.model_dir, opts_.load_layers);
+  } else if (opts_.moe_streaming_mode == "off") {
+    moe_streaming_ = false;
+  } else {
+    moe_scan = Dsv41Weights::prescan_moe(opts_.model_dir, opts_.load_layers);
+    // Auto mode enables K3P SSD streaming strictly for K3Plus (k4 in {12,16}) models
+    // so 1.55/1.65 bpw (mixed k4 in {4..12}) ALWAYS stay on their zero-overhead RAM-resident path.
+    moe_streaming_ = (moe_scan.routed_moe_qw_bytes > 0) && moe_scan.is_k3p;
+  }
+  int num_pool_a_layers = 0, num_pool_b_layers = 0;
+  for (int l = 0; l < moe_scan.num_layers; ++l) {
+    if (moe_scan.layer_pool_id[static_cast<size_t>(l)] == 0) num_pool_a_layers++;
+    else num_pool_b_layers++;
+  }
+  if (moe_streaming_) {
+    opts_.use_graph = false;
+    if (!htr_.has_moe_k3p() || !htr_.has_moe_k3p_f16()) {
+      throw std::runtime_error("Dsv41Engine: K3P streaming mode requires htr_w11_moe_k3p*.hsaco");
+    }
+    std::printf("[Dsv41Engine] MoE streaming ENABLED (mode=%s, raw_moe=%.2f GiB, poolA=%dL poolB=%dL, w13=0x%06X w2=0x%06X)\n",
+                opts_.moe_streaming_mode.c_str(),
+                static_cast<double>(moe_scan.routed_moe_qw_bytes) / (1024.0 * 1024.0 * 1024.0),
+                num_pool_a_layers, num_pool_b_layers,
+                moe_scan.w13_k4_mask, moe_scan.w2_k4_mask);
+  }
+
   const bool want_dspark = (opts_.dspark_k > 0);
   weights_.load(ctx, opts_.model_dir, opts_.load_threads,
                 opts_.load_layers, opts_.load_head, want_dspark,
-                opts_.enable_engram);
+                opts_.enable_engram, moe_streaming_);
 
   if (opts_.enable_engram) {
     const std::string& ed = opts_.engram_dir.empty() ? opts_.model_dir : opts_.engram_dir;
@@ -616,6 +686,8 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
     if (!ok) {
       std::fprintf(stderr,
                    "[Dsv41Engine] WARNING: Engram SSD reader not ready (continuing without Engram)\n");
+    } else if (moe_streaming_) {
+      engram_.set_io_arbiter(&io_arbiter_);
     }
   }
 
@@ -630,6 +702,78 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
     std::fprintf(stderr,
                  "[Dsv41Engine] WARNING: dspark_k=%d requested but draft weights not loaded\n",
                  opts_.dspark_k);
+  }
+
+  if (moe_streaming_) {
+    // Size UMA expert cache AFTER all resident weights, KV pools, Engram, and DSpark are allocated!
+    const uint64_t avail_b = read_mem_available_bytes_engine();
+    const double avail_gib = static_cast<double>(avail_b) / (1024.0 * 1024.0 * 1024.0);
+    const double safe_headroom = std::max(2.0, opts_.headroom_gb);
+    const double max_safe_gib = std::max(4.0, avail_gib - safe_headroom);
+    double target_gib = (opts_.expert_cache_gb > 0.0)
+                            ? std::min(opts_.expert_cache_gb, max_safe_gib)
+                            : max_safe_gib;
+    if (opts_.expert_cache_gb > max_safe_gib) {
+      std::fprintf(stderr,
+                   "[Dsv41Engine] WARNING: clamping --expert-cache-gb %.1f -> %.1f GiB "
+                   "(MemAvailable=%.1f GiB, headroom=%.1f GiB)\n",
+                   opts_.expert_cache_gb, target_gib, avail_gib, safe_headroom);
+    }
+    const double target_bytes = target_gib * 1024.0 * 1024.0 * 1024.0;
+    const float pa_frac = std::clamp(opts_.pool_a_frac, 0.25f, 0.85f);
+    const int max_a_experts = std::max(384, num_pool_a_layers * Config::N_ROUTED_EXPERTS);
+    const int max_b_experts = std::max(384, num_pool_b_layers * Config::N_ROUTED_EXPERTS);
+    int slots_a = static_cast<int>((target_bytes * pa_frac) / static_cast<double>(K3P_POOL_A_BYTES));
+    int slots_b = static_cast<int>((target_bytes * (1.0f - pa_frac)) / static_cast<double>(K3P_POOL_B_BYTES));
+    slots_a = std::clamp(slots_a, 64, max_a_experts);
+    slots_b = std::clamp(slots_b, 64, max_b_experts);
+    // If one pool hit its full-model ceiling, give surplus bytes to the other pool
+    const double used_bytes = static_cast<double>(slots_a) * K3P_POOL_A_BYTES +
+                              static_cast<double>(slots_b) * K3P_POOL_B_BYTES;
+    if (used_bytes + static_cast<double>(K3P_POOL_B_BYTES) < target_bytes) {
+      const double rem_b = target_bytes - used_bytes;
+      if (slots_a < max_a_experts) {
+        slots_a = std::min(max_a_experts, slots_a + static_cast<int>(rem_b / static_cast<double>(K3P_POOL_A_BYTES)));
+      } else if (slots_b < max_b_experts) {
+        slots_b = std::min(max_b_experts, slots_b + static_cast<int>(rem_b / static_cast<double>(K3P_POOL_B_BYTES)));
+      }
+    }
+
+    HtrExpertCache::Options copts;
+    copts.num_slots_a = slots_a;
+    copts.num_slots_b = slots_b;
+    copts.io_qd = std::clamp(opts_.io_qd, 16, 128);
+    copts.load_layers = weights_.loaded_layers();
+    copts.packed_dirs = opts_.packed_dirs;
+    if (copts.packed_dirs.empty()) {
+      const std::string auto_pack = opts_.model_dir + "/k3p_pack";
+      std::FILE* fchk = std::fopen((auto_pack + "/k3p_index.bin").c_str(), "rb");
+      if (fchk) {
+        std::fclose(fchk);
+        copts.packed_dirs.push_back(auto_pack);
+      }
+    }
+    expert_cache_.init(ctx, opts_.model_dir, copts, &io_arbiter_);
+    weights_.attach_streaming_arena(expert_cache_.arena_buffer());
+    for (int l = 0; l < weights_.loaded_layers(); ++l) {
+      const auto& lw = weights_.layer(l);
+      expert_cache_.attach_layer_meta(
+          l,
+          static_cast<uint64_t*>(lw.moe.w13.meta.host_ptr()),
+          static_cast<uint64_t*>(lw.moe.w2.meta.host_ptr()),
+          lw.moe.w13.orig_meta_info,
+          lw.moe.w2.orig_meta_info);
+    }
+    if (!opts_.load_hot_experts.empty()) {
+      expert_cache_.preload_hot_experts(opts_.load_hot_experts);
+    }
+    if (!opts_.crystal_moe_prefetch_bin.empty()) {
+      if (crystal_prefetch_.init(opts_.crystal_moe_prefetch_bin)) {
+        crystal_prefetch_.start_async_worker([this](int target_l, const std::vector<int>& eids) {
+          expert_cache_.prefetch_layer(target_l, eids);
+        });
+      }
+    }
   }
 
   npu_sh_.reset();
@@ -648,6 +792,7 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
     }
   }
 
+  Dsv41Vision::set_max_image_tokens(opts_.vision_max_tokens);
   vision_.reset();
   if (weights_.has_image_delims()) {
     auto vcand = std::make_unique<Dsv41Vision>();
@@ -906,14 +1051,32 @@ void Dsv41Engine::alloc_runtime_buffers() {
   // b_htr_sx_ spans msu2 (op 4..5), wq_b (13), woa (15), msu3 (18..19) -> keep conservative [4..19] unless split
   add_item(b_htr_sx_,      sx_bytes, 0, 27);
   add_item(b_rlogits_,     T * E * sizeof(float), 17, 17);
-  add_item(b_topk_idx_,    T * K * sizeof(int32_t), 17, 25);
-  add_item(b_topk_w_,      T * K * sizeof(float), 17, 25);
+  if (moe_streaming_) {
+    b_topk_idx_ = alloc(T * K * sizeof(int32_t));
+    b_topk_w_   = alloc(T * K * sizeof(float));
+    const size_t max_pairs = std::max<size_t>(T * K, 16384u);
+    const size_t max_k3p_groups = std::max<size_t>(2048u, static_cast<size_t>(E) + max_pairs / 256u + 64u);
+    b_k3p_grp_e_      = alloc(max_k3p_groups * sizeof(int32_t));
+    b_k3p_grp_off_    = alloc(max_k3p_groups * sizeof(int32_t));
+    b_k3p_grp_cnt_    = alloc(max_k3p_groups * sizeof(int32_t));
+    b_k3p_ssl_        = alloc(max_pairs * sizeof(int32_t));
+    b_k3p_stk_        = alloc(max_pairs * sizeof(int32_t));
+    b_k3p_ngrp_       = alloc(64);
+    b_k3p_sc_tok_ids_ = alloc(max_pairs * sizeof(int32_t));
+    b_k3p_sc_tok_off_ = alloc(max_pairs * sizeof(int32_t));
+    b_k3p_sc_tok_cnt_ = alloc(max_pairs * sizeof(int32_t));
+    b_k3p_sc_pair_idx_= alloc(max_pairs * sizeof(int32_t));
+    b_k3p_sc_pair_w_  = alloc(max_pairs * sizeof(float));
+  } else {
+    add_item(b_topk_idx_,    T * K * sizeof(int32_t), 17, 25);
+    add_item(b_topk_w_,      T * K * sizeof(float), 17, 25);
+  }
   const size_t sh_f32_bytes = T * INTER * sizeof(float);
   add_item(b_sh_gate_,     sh_f32_bytes, 19, 20);
   add_item(b_sh_up_,       sh_f32_bytes, 19, 20);
   add_item(b_sh_mid_,      T * INTER * sizeof(uint16_t), 20, 21);
   add_item(b_ffn_acc_,     T * D * sizeof(float), 21, 25);
-  add_item(b_moe_xrot_,    T * D * sizeof(uint16_t), 18, 22);
+  add_item(b_moe_xrot_,    T * D * sizeof(uint16_t), 18, moe_streaming_ ? 25 : 22);
   add_item(b_moe_mid_,     moe_mid_b, 22, 23);
   add_item(b_moe_h_,       moe_h_b, 22, 24);
   add_item(b_moe_out_,     moe_out_b, 24, 25);
@@ -1039,6 +1202,8 @@ void Dsv41Engine::reset_slot(int slot) {
   if (ctx_) ctx_->sync();
   auto& s = slots_[static_cast<size_t>(slot)];
   s.cur_pos = 0;
+  s.win_first[0] = s.win_first[1] = 0;
+  s.cached_kv = 0;
   s.engram_hist.clear();
   const size_t win_slot_bytes = win_kv_slot_bytes();
   const size_t win_slot_off = static_cast<size_t>(slot) * win_slot_bytes;
@@ -1094,6 +1259,7 @@ void Dsv41Engine::rollback_slot(int slot, int n_tokens) {
   auto& s = slots_[static_cast<size_t>(slot)];
   const int actual = std::min(n_tokens, s.cur_pos);
   s.cur_pos -= actual;
+  s.cached_kv = std::min(s.cached_kv, s.cur_pos);
   if (static_cast<size_t>(actual) <= s.engram_hist.size()) {
     s.engram_hist.resize(s.engram_hist.size() - static_cast<size_t>(actual));
   } else {
@@ -1431,7 +1597,8 @@ void Dsv41Engine::ensure_graphs_slot0() {
 
 void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                                      bool use_engram_stage, const StageDumpHook& hook,
-                                     bool skip_l20_comp_write) {
+                                     bool skip_l20_comp_write,
+                                     bool stop_before_moe) {
   const auto& lw = weights_.layer(l);
   auto& aux = get_aux(this);
 
@@ -1540,7 +1707,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     if (do_prof) pr.engram += prof_ms(*ctx_, pt0);
 
     const bool use_fused_mhc = fused_mhc_enabled(ops_);
-    const bool attn_mhc_ready = use_fused_mhc && !hook && (l > 0) &&
+    const bool attn_mhc_ready = !stop_before_moe && use_fused_mhc && !hook && (l > 0) &&
                                 (Config::engram_idx(l) < 0) &&
                                 !(skip_l20_comp_write && l == 20);
     const bool attn_pre_ready =
@@ -1580,11 +1747,12 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   bool kv_ring_written = false;
 
   static const bool no_attn_opt_fb = env_flag_enabled("DSV41_NO_ATTN_OPT");
+  static const bool allow_attn_opt_ced = env_flag_enabled("DSV41_ATTN_OPT_CED");
   const bool may_use_ced_clamp =
-      (ced_tail_ > 0 && l >= 20 && start_pos > 0);
+      !allow_attn_opt_ced && (ced_tail_ > 0 && l >= 20 && start_pos > 0);
   const bool use_attn_opt_qrope =
       !no_attn_opt_fb && can_fused_rope &&
-      T >= 16 && !skip_l20_comp_write && !may_use_ced_clamp && ops_.has_attn_opt() &&
+      T >= 16 && (allow_attn_opt_ced || !skip_l20_comp_write) && !may_use_ced_clamp && ops_.has_attn_opt() &&
       aux.has_batch_rope && aux.b_rope_cos_f32[rope_idx] && aux.b_rope_sin_f32[rope_idx] &&
       Config::ROPE_DIM == 64 && HD == 512 && (H % 64 == 0);
   if (can_fused_rope) {
@@ -1643,7 +1811,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     attn_win_base_pos = 0;
   } else {
     // Case C: Chunks 1..N -> snapshot prior ring window + current b_kv_ into linear b_win_hist BEFORE write.
-    const int hist_len = std::min(start_pos, Config::SLIDING_WINDOW - 1);
+    const int hist_len = window_rows(slot, l, start_pos);
     const int win_base_pos = start_pos - hist_len;
     ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_kv_pool_[static_cast<size_t>(l)], win_slot_off,
                           b_kv_, 0, hist_len, T, HD, win_base_pos, Config::SLIDING_WINDOW);
@@ -1732,17 +1900,20 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
         }
       }
 
-      if (lat_count > 0) {
+      const int have = cached_entries(slot, lat_start_slot, lat_count, cr);
+      const int lat_new = lat_count - have, lat0 = lat_start_slot + have;
+      const size_t lat_off = static_cast<size_t>(have) * HD * sizeof(uint16_t);
+      if (lat_new > 0) {
         ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src)],
-                           comp_slot_off + static_cast<size_t>(lat_start_slot) * Config::COMP_KV_SLOT_BYTES,
-                           b_comp_lat_, 0, b_cos_[1], lat_count, HD, lat_start_slot * cr, cr);
+                           comp_slot_off + static_cast<size_t>(lat0) * Config::COMP_KV_SLOT_BYTES,
+                           b_comp_lat_, lat_off, b_cos_[1], lat_new, HD, lat0 * cr, cr);
         if (lw.has_indexer_kv) {
-          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0,
-                           lat_count, Config::INDEX_HEAD_DIM, HD, true);
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, lat_off, lw.idx_wk, 0,
+                           lat_new, Config::INDEX_HEAD_DIM, HD, true);
           ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src)],
-                                        idx_k_slot_off + static_cast<size_t>(lat_start_slot) * Config::IDX_K_SLOT_BYTES,
+                                        idx_k_slot_off + static_cast<size_t>(lat0) * Config::IDX_K_SLOT_BYTES,
                                         b_idx_k_tmp_, 0, lw.idx_k_norm, b_cos_[1],
-                                        lat_count, lat_start_slot * cr, cr, Config::RMS_EPS);
+                                        lat_new, lat0 * cr, cr, Config::RMS_EPS);
         }
       }
     }
@@ -1892,7 +2063,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       b_oa_.size() >= static_cast<size_t>(T) * static_cast<size_t>(Config::O_GROUPS * Config::O_LORA_RANK + 128) * 2u;
   const int oa_stride = use_oa_pad ? (Config::O_GROUPS * Config::O_LORA_RANK + 128) : (Config::O_GROUPS * Config::O_LORA_RANK);
   static const bool attn_opt_bk16 = env_flag_enabled("DSV41_ATTN_OPT_BK16");
-  if (use_attn_opt_qrope && !attn_ced_clamp &&
+  if (use_attn_opt_qrope && (allow_attn_opt_ced || !attn_ced_clamp) &&
       (attn_opt_bk16 ? ops_.has_attn_opt_bk16() : ops_.has_attn_opt())) {
     ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, 0, b_q_, 0,
                                  *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
@@ -1969,7 +2140,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       const char* e = std::getenv("DSV41_NPU_SH_MIN_T");
       return (e && *e) ? std::atoi(e) : 512;
     }();
-    const bool use_npu_sh = !hook && npu_sh_ && npu_sh_->can_run(l, T) &&
+    const bool use_npu_sh = !moe_streaming_ && !stop_before_moe && !hook && npu_sh_ && npu_sh_->can_run(l, T) &&
                             T >= npu_sh_min_t && htr_.moe_one_pass(lw.moe) &&
                             lw.moe.w13.shared_layer_su && npu_sh_->awake();
     if (use_npu_sh) {
@@ -1994,6 +2165,12 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       } else {
         ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
                          T, E, K, 0, /*route_scale=*/1.0f);
+      }
+      if (routing_trace_cb_) {
+        ctx_->sync();
+        std::vector<int32_t> rt_tmp(static_cast<size_t>(T) * K);
+        ctx_->copy_d2h(b_topk_idx_, 0, rt_tmp.data(), rt_tmp.size() * sizeof(int32_t));
+        routing_trace_cb_(l, T, rt_tmp.data());
       }
       htr_.moe_routed_prefill(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                               b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
@@ -2025,6 +2202,12 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                          T, E, K, 0, /*route_scale=*/1.0f);
       }
 
+      if (routing_trace_cb_) {
+        ctx_->sync();
+        std::vector<int32_t> rt_tmp(static_cast<size_t>(T) * K);
+        ctx_->copy_d2h(b_topk_idx_, 0, rt_tmp.data(), rt_tmp.size() * sizeof(int32_t));
+        routing_trace_cb_(l, T, rt_tmp.data());
+      }
       const int dedup_max_t = htr_.has_moe_dedup() ? (htr_.has_fused_wmma() ? 31 : 48) : 8;
       const bool fuse_next_attn_pre =
           use_fused_mhc && !hook && (l + 1 < weights_.loaded_layers()) && (Config::engram_idx(l + 1) < 0);
@@ -2035,19 +2218,26 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
         return false;
       }();
       const bool want_mhc_comb6 =
-          !no_mhc_comb6 && fuse_next_attn_pre && ops_.has_mhc_post_comb6() && T > dedup_max_t &&
+          !moe_streaming_ && !stop_before_moe && !no_mhc_comb6 && fuse_next_attn_pre && ops_.has_mhc_post_comb6() && T > dedup_max_t &&
           htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, T, K) &&
           ops_.can_mhc_post_mixes_pre_chunked(T, D, weights_.layer(l + 1).hc_attn_fn);
       static const bool no_sh_w2_bf16 = env_flag_enabled("DSV41_NO_COMB6_BF16");
       sh_w2_bf16 = want_mhc_comb6 && !no_sh_w2_bf16 && ops_.has_mhc_post_comb6_bf16();
+      if (moe_streaming_ && !stop_before_moe && T <= 48) {
+        prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/(T > 16));
+      }
       htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
       htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
       ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
       htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, sh_w2_bf16);
 
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
+      if (stop_before_moe) return;
       bool moe_skipped_comb = false;
-      if (T <= dedup_max_t) {
+      if (moe_streaming_) {
+        dispatch_streaming_moe(l, T, /*skip_rht_x=*/false, /*is_prefill_chunk=*/(T > 16),
+                               /*overwrite_y=*/false, /*use_prefill_groups=*/(T > 48));
+      } else if (T <= dedup_max_t) {
         htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                                b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
                                T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
@@ -2112,6 +2302,10 @@ void Dsv41Engine::forward_layer_range_slot(int slot, int l0, int l1, int T, int 
   const PrefillSubmit submit(*ctx_, T);
   for (int l = l0; l < l1; ++l) {
     forward_layer_slot(slot, l, T, start_pos, use_engram_l0, hook, skip_l20_comp_write);
+  }
+  if (moe_streaming_) {
+    const bool is_dec = (T <= 16) && (l1 == weights_.loaded_layers());
+    finish_streaming_step(is_dec, T);
   }
 }
 
@@ -2354,7 +2548,7 @@ void Dsv41Engine::export_kv_page(int slot, int block_idx, KvPage128* dst) const 
 
 void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>& pages,
                                   const int32_t* prefix_tokens, int prefix_len,
-                                  const WinKvSnapshot* win_snap) {
+                                  const WinKvSnapshot* win_snap, int resume_at) {
   if (slot < 0 || slot >= max_seqs_) {
     throw std::runtime_error("Dsv41Engine::import_kv_pages: slot out of range");
   }
@@ -2362,6 +2556,10 @@ void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>&
       static_cast<size_t>(prefix_len / static_cast<int>(kPrefixBlockSize)) != pages.size() ||
       prefix_len > opts_.max_seq_len) {
     throw std::runtime_error("Dsv41Engine::import_kv_pages: invalid prefix_len/pages");
+  }
+  if (resume_at < 0) resume_at = prefix_len;
+  if (resume_at > prefix_len || resume_at % static_cast<int>(kPrefixBlockSize) != 0) {
+    throw std::runtime_error("Dsv41Engine::import_kv_pages: invalid resume_at");
   }
   reset_slot(slot);
   for (size_t b = 0; b < pages.size(); ++b) {
@@ -2404,10 +2602,19 @@ void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>&
       dspark_->restore_win_kv(slot, prefix_len, win_snap->dspark_layers, win_snap->dspark_data);
     }
   }
-  if (prefix_tokens && prefix_len > 0) {
-    push_slot_engram_hist(slot, prefix_tokens, prefix_len);
+  if (prefix_tokens && resume_at > 0) {
+    push_slot_engram_hist(slot, prefix_tokens, resume_at);
   }
-  slots_[static_cast<size_t>(slot)].cur_pos = prefix_len;
+  auto& st = slots_[static_cast<size_t>(slot)];
+  st.cur_pos = resume_at;
+  st.cached_kv = prefix_len;
+  // Only the Loom attention kernels can start a window part-way; with the older ones the empty rows stay zero.
+  static const bool old_attn = env_flag_enabled("DSV41_USE_HIP_ATTN_OPT") || env_flag_enabled("DSV41_ATTN_OPT_BK16");
+  if (ops_.has_loom_mqa_v6_bk32() && !mqa_wmma_disabled() && !old_attn) {
+    const int have = win_snap ? win_snap->num_layers : 0;
+    st.win_first[0] = have >= 20 ? 0 : resume_at;
+    st.win_first[1] = have >= Config::NUM_LAYERS ? 0 : resume_at;
+  }
 }
 
 void Dsv41Engine::capture_win_kv(int slot, int num_layers, WinKvSnapshot& dst) const {
@@ -2462,7 +2669,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   }
 
   auto& aux = get_aux(this);
-  if (prefix_len == 0 && !aux.vl_active && T >= min_shared_prompt() && T < kMinSharedRows && aux.has_rope_tables()) {  // same path as in a shared step
+  if (!moe_streaming_ && prefix_len == 0 && !aux.vl_active && T >= min_shared_prompt() && T < kMinSharedRows && aux.has_rope_tables()) {  // same path as in a shared step
     PrefillItem it;
     it.slot = slot;
     it.tokens = tokens;
@@ -2544,6 +2751,28 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
     return;
   }
 
+  // Phase 3A: Snapshot hot decode experts before long streaming prefill, restore on exit!
+  std::vector<int> saved_decode_hot;
+  struct StreamingPrefillRestoreGuard {
+    Dsv41Engine* eng;
+    std::vector<int>* saved;
+    ~StreamingPrefillRestoreGuard() {
+      if (eng->moe_streaming_) {
+        eng->finish_streaming_step(false, 0);
+        if (saved && !saved->empty()) {
+          const size_t n_rest = eng->expert_cache_.replay_warm_pass(*saved);
+          if (n_rest > 0) {
+            std::fprintf(stderr, "[HtrExpertCache] post-prefill decode restore: re-warmed %zu hot experts\n", n_rest);
+          }
+        }
+      }
+    }
+  } streaming_pf_guard{this, &saved_decode_hot};
+  if (moe_streaming_ && rem_total >= 512) {
+    saved_decode_hot = expert_cache_.snapshot_hot_decode_experts();
+    expert_cache_.begin_prefill_epoch();
+  }
+
   // ---- CED (Chunked Encoder-Decoder) L20..L39 Decoder-Tail Replay ----
   // 1. Encoder pass over tokens [prefix_len..T-1]: run L00..L19 + L20 compressor ONLY
   //    (bit-exact comp_kv_pool_[3] & idx_k_pool_[3] for ALL tokens), stash final
@@ -2581,7 +2810,13 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
   }
 
   ced_stash_len_ = 0;
-  for (int pos0 = prefix_len; pos0 < T; ) {
+  bool used_layer_first = false;
+  if (moe_streaming_ && rem_total > max_t_ && opts_.super_chunk_t > max_t_) {
+    used_layer_first = prefill_slot_streaming_layer_first(
+        slot, tokens, T, prefix_len, eff_ced_tail, comp_ids, comp_base,
+        cancelled, enc_checkpoint_pos, out_enc_win20);
+  }
+  for (int pos0 = used_layer_first ? T : prefix_len; pos0 < T; ) {
     if (cancelled && cancelled->load(std::memory_order_relaxed)) {
       if (engram_.ready()) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
       ctx_->sync();
@@ -2729,16 +2964,20 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       if (lw20.has_compressor) {
         ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, 0, lw20.comp_wkv, 0, tc, HD, D, true);
         ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, tc, HD, Config::RMS_EPS);
-        ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
-                           comp_slot_off20 + static_cast<size_t>(pos0) * Config::COMP_KV_SLOT_BYTES,
-                           b_comp_lat_, 0, b_cos_[1], tc, HD, pos0, 1);
-        if (lw20.has_indexer_kv) {
-          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw20.idx_wk, 0,
-                           tc, Config::INDEX_HEAD_DIM, HD, true);
+        const int have = cached_entries(slot, pos0, tc, 1), first = pos0 + have, fresh = tc - have;
+        const size_t lat_off = static_cast<size_t>(have) * HD * sizeof(uint16_t);
+        if (fresh > 0) {
+          ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
+                             comp_slot_off20 + static_cast<size_t>(first) * Config::COMP_KV_SLOT_BYTES,
+                             b_comp_lat_, lat_off, b_cos_[1], fresh, HD, first, 1);
+        }
+        if (lw20.has_indexer_kv && fresh > 0) {
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, lat_off, lw20.idx_wk, 0,
+                           fresh, Config::INDEX_HEAD_DIM, HD, true);
           ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src20)],
-                                        idx_k_slot_off20 + static_cast<size_t>(pos0) * Config::IDX_K_SLOT_BYTES,
+                                        idx_k_slot_off20 + static_cast<size_t>(first) * Config::IDX_K_SLOT_BYTES,
                                         b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1],
-                                        tc, pos0, 1, Config::RMS_EPS);
+                                        fresh, first, 1, Config::RMS_EPS);
         }
       }
       if (do_prof) LayerProf::get().attn += prof_ms(*ctx_, ct0);
@@ -2845,11 +3084,10 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
     }
   }
 
-  // W3.5-L1: Bit-exact L39 last-token shortcut (cos=1.000000).
+  // L39 last-token shortcut: one token takes the T=1 kernels, so it rounds differently from the full tail.
   // L39 only feeds final_norm/lm_head via token T-1; tokens [0..tail_t-2] only need wkv+rope -> win_kv_pool_[39].
-  static const bool no_l39_sc = env_flag_enabled("DSV41_NO_L39_SHORTCUT");
   const bool use_l39_sc =
-      !no_l39_sc && !dspark_ready() && weights_.head().valid() &&
+      l39_shortcut_ && !dspark_ready() && weights_.head().valid() &&
       n_layers == Config::NUM_LAYERS && tail_t > 1 &&
       fused_mhc_enabled(ops_) && ops_.has_loom_qkv_fused() &&
       aux.has_batch_rope && aux.b_rope_cos_f32[1] && aux.b_rope_sin_f32[1] &&
@@ -3039,7 +3277,7 @@ void Dsv41Engine::shared_attention(int l, const SharedSeq& q, bool tail) {
   size_t win_buf_off = kv_off;
   int win_base = tail ? pos0 : 0;
   if (pos0 > 0 && !tail) {
-    const int hist = std::min(pos0, WIN - 1);
+    const int hist = window_rows(q.slot, l, pos0);
     win_base = pos0 - hist;
     ops_.copy_window_hist(*ctx_, aux.b_win_hist, win_pool, win_off, b_kv_, kv_off, hist, T, HD, win_base, WIN);
     ops_.write_window_kv(*ctx_, win_pool, kv, T, HD, pos0, WIN, win_off);
@@ -3319,7 +3557,7 @@ void Dsv41Engine::forward_shared(const std::vector<SharedSeq>& seqs, int total_T
       const char* e = std::getenv("DSV41_NPU_SH_MIN_T");
       return (e && *e) ? std::atoi(e) : 256;
     }();
-    const bool use_npu_sh_b = npu_sh_ && npu_sh_->can_run(l, total_T) &&
+    const bool use_npu_sh_b = !moe_streaming_ && npu_sh_ && npu_sh_->can_run(l, total_T) &&
                               total_T >= npu_sh_min_t_b && htr_.moe_one_pass(lw.moe) &&
                               lw.moe.w13.shared_layer_su && npu_sh_->awake();
     bool moe_skipped_comb_b = false;
@@ -3351,7 +3589,7 @@ void Dsv41Engine::forward_shared(const std::vector<SharedSeq>& seqs, int total_T
       static const bool no_comb6_bf16_b = env_flag_enabled("DSV41_NO_COMB6_BF16");
       const int dedup_max_t_b = htr_.has_moe_dedup() ? (htr_.has_fused_wmma() ? 31 : 48) : 8;
       const bool want_comb6_b =
-          !no_comb6_b && fuse_next_attn && ops_.has_mhc_post_comb6() && total_T > dedup_max_t_b &&
+          !moe_streaming_ && !no_comb6_b && fuse_next_attn && ops_.has_mhc_post_comb6() && total_T > dedup_max_t_b &&
           htr_.moe_prefill_can_skip_combine(lw.moe, b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_, total_T, K) &&
           ops_.can_mhc_post_mixes_pre_chunked(total_T, D, weights_.layer(l + 1).hc_attn_fn);
       sh_w2_bf16_b = want_comb6_b && !no_comb6_bf16_b && ops_.has_mhc_post_comb6_bf16();
@@ -3364,7 +3602,10 @@ void Dsv41Engine::forward_shared(const std::vector<SharedSeq>& seqs, int total_T
                         total_T, sh_w2_bf16_b);
 
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
-      if (total_T <= dedup_max_t_b) {
+      if (moe_streaming_) {
+        dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/false, /*is_prefill_chunk=*/(total_T > 16),
+                               /*overwrite_y=*/false, /*use_prefill_groups=*/(total_T > 48));
+      } else if (total_T <= dedup_max_t_b) {
         htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                                b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
                                total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
@@ -4109,6 +4350,9 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
     const bool use_msu3_f16_b = !use_moe_wmma_b && !no_msu_f16_b && htr_.has_multi_su_f16() &&
                                 D == 5120 && lw.moe.w13.shared_layer_su && 
                                 B <= 32 && b_htr_sx_.size() >= 2u * x_f16_str_b && b_moe_xrot_.size() >= x_f16_str_b;
+    if (moe_streaming_ && B <= 48) {
+      prefetch_streaming_moe_after_router(l, B, /*is_prefill_chunk=*/false);
+    }
     if (use_msu3_f16_b) {
       htr_.rht128_multi_su_3_f16(*ctx_, b_x_, 0,
                                  lw.sh_w1.su, b_htr_sx_, 0,
@@ -4123,7 +4367,10 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
     ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, B, INTER, Config::SWIGLU_LIMIT);
     htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, B, false);
 
-    if (use_moe_wmma_b) {
+    if (moe_streaming_) {
+      dispatch_streaming_moe(l, B, /*skip_rht_x=*/use_msu3_f16_b, /*is_prefill_chunk=*/false,
+                             /*overwrite_y=*/false, /*use_prefill_groups=*/(B > 48));
+    } else if (use_moe_wmma_b) {
       htr_.moe_routed_prefill(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                               b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
                               B, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
@@ -4155,6 +4402,7 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
       htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
                         b_htr_sx_, b_logits_, B, /*out_bf16=*/false);
     }
+    if (moe_streaming_ && l == n_layers - 1) finish_streaming_step(true, B);
   };
 
   auto run_host_layer = [&](int l) {
@@ -5223,6 +5471,9 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
                                 lw.moe.w13.shared_layer_su &&
                                 b_htr_sx_.size() >= 2u * x_f16_stride &&
                                 b_moe_xrot_.size() >= x_f16_stride;
+      if (moe_streaming_ && total_T <= 48) {
+        prefetch_streaming_moe_after_router(l, total_T, /*is_prefill_chunk=*/false);
+      }
       if (use_msu3_f16) {
         htr_.rht128_multi_su_3_f16(*ctx_, b_x_, 0,
                                    lw.sh_w1.su, b_htr_sx_, 0,
@@ -5239,10 +5490,15 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
         htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, total_T, false);
       }
 
-      htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
-                             b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
-                             total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
-                             /*skip_rht_x=*/use_msu3_f16);
+      if (moe_streaming_) {
+        dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/use_msu3_f16, /*is_prefill_chunk=*/false,
+                               /*overwrite_y=*/false, /*use_prefill_groups=*/(total_T > 48));
+      } else {
+        htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
+                               b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
+                               total_T, K, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
+                               /*skip_rht_x=*/use_msu3_f16);
+      }
 
       const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
       if (fuse_next_attn) {
@@ -5276,7 +5532,8 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
     htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
                       b_htr_sx_, b_logits_, total_T, /*out_bf16=*/false);
   }
-  ctx_->sync();
+  if (moe_streaming_) finish_streaming_step(true, total_T);
+  else ctx_->sync();
   if (out_logits) {
     std::memcpy(out_logits, b_logits_.host_ptr(),
                 static_cast<size_t>(total_T) * V * sizeof(float));
@@ -5363,16 +5620,20 @@ void Dsv41Engine::step_mixed_yoco(const int* pf_slots, const int32_t* const* pf_
       if (lw20.has_compressor) {
         ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, 0, lw20.comp_wkv, 0, tc, HD, D, true);
         ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, tc, HD, Config::RMS_EPS);
-        ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
-                           comp_slot_off20 + static_cast<size_t>(pos0) * Config::COMP_KV_SLOT_BYTES,
-                           b_comp_lat_, 0, b_cos_[1], tc, HD, pos0, 1);
-        if (lw20.has_indexer_kv) {
-          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, 0, lw20.idx_wk, 0,
-                           tc, Config::INDEX_HEAD_DIM, HD, true);
+        const int have = cached_entries(slot, pos0, tc, 1), first = pos0 + have, fresh = tc - have;
+        const size_t lat_off = static_cast<size_t>(have) * HD * sizeof(uint16_t);
+        if (fresh > 0) {
+          ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
+                             comp_slot_off20 + static_cast<size_t>(first) * Config::COMP_KV_SLOT_BYTES,
+                             b_comp_lat_, lat_off, b_cos_[1], fresh, HD, first, 1);
+        }
+        if (lw20.has_indexer_kv && fresh > 0) {
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, lat_off, lw20.idx_wk, 0,
+                           fresh, Config::INDEX_HEAD_DIM, HD, true);
           ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src20)],
-                                        idx_k_slot_off20 + static_cast<size_t>(pos0) * Config::IDX_K_SLOT_BYTES,
+                                        idx_k_slot_off20 + static_cast<size_t>(first) * Config::IDX_K_SLOT_BYTES,
                                         b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1],
-                                        tc, pos0, 1, Config::RMS_EPS);
+                                        fresh, first, 1, Config::RMS_EPS);
         }
       }
 
@@ -5494,11 +5755,12 @@ int32_t Dsv41Engine::argmax_logits() const {
 }
 
 std::vector<EncodedVisionImage> Dsv41Engine::encode_vision_patches(
-    const std::vector<PreparedVisionPatches>& patches) {
+    const std::vector<PreparedVisionPatches>& patches,
+    std::atomic<bool>* cancelled) {
   if (!vision_ || !vision_->ready()) {
     throw std::runtime_error("Dsv41Engine: vision tower not initialized");
   }
-  return vision_->encode_patches_batch(ops_, patches);
+  return vision_->encode_patches_batch(ops_, patches, cancelled);
 }
 
 void Dsv41Engine::prefill_slot_vl(int slot,
@@ -5597,6 +5859,9 @@ void Dsv41Engine::prefill_slot_vl_from_prefix(int slot,
 
 void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_t* parents,
                                    const int32_t* depths, int T, float* out_logits_t) {
+  if (moe_streaming_) {
+    throw std::runtime_error("Dsv41Engine::verify_tree_slot: unsupported in MoE streaming mode (use linear verify_slot)");
+  }
   if (slot < 0 || slot >= max_seqs_ || T < 1 || T > 16) {
     throw std::runtime_error("Dsv41Engine::verify_tree_slot: requires valid slot and 1 <= T <= 16");
   }
@@ -6063,6 +6328,802 @@ void Dsv41Engine::commit_tree_path(int slot, const int32_t* tokens, const int32_
   for (int k = 0; k < L; ++k) win_toks[static_cast<size_t>(k)] = tokens[path_nodes[k]];
   push_slot_engram_hist(slot, win_toks.data(), L);
   st.cur_pos = start_pos + L;
+}
+
+
+void Dsv41Engine::finish_streaming_step(bool is_decode_step, int n_toks) {
+  if (!moe_streaming_) return;
+  if (!streaming_pinned_cur_.empty()) {
+    ctx_->sync();
+    expert_cache_.unpin_slots(streaming_pinned_cur_);
+    streaming_pinned_cur_.clear();
+  }
+  streaming_prefetched_layer_ = -1;
+  streaming_prefetched_all_hit_ = false;
+  if (!streaming_pinned_prev_.empty()) {
+    ctx_->sync();
+    expert_cache_.unpin_slots(streaming_pinned_prev_);
+    streaming_pinned_prev_.clear();
+  }
+  if (is_decode_step && n_toks > 0) {
+    const float mpt = static_cast<float>(step_moe_misses_) / static_cast<float>(n_toks);
+    ema_moe_misses_per_tok_ = 0.80f * ema_moe_misses_per_tok_ + 0.20f * mpt;
+    expert_cache_.step_decay(n_toks);
+  }
+  step_moe_misses_ = 0;
+}
+
+void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_prefill_chunk) {
+  static const bool no_early = env_flag_enabled("DSV41_NO_EARLY_ROUTER_PREFETCH");
+  if (no_early || !moe_streaming_ || T <= 0 || T > 48) return;
+  constexpr int E = Config::N_ROUTED_EXPERTS;
+  constexpr int K = Config::TOP_K;
+
+  ctx_->sync();
+  const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
+  const int n_pairs = T * K;
+  if (T == 1 && crystal_prefetch_.loaded()) {
+    crystal_prefetch_.observe_and_trigger_async(l, ids, K, /*lookahead=*/4, /*max_experts=*/6);
+  }
+  uint8_t seen[E] = {};
+  int uniq_g[E];
+  int n_uniq = 0;
+  for (int i = 0; i < n_pairs; ++i) {
+    int le = ids[i];
+    if (le >= 0 && le < E && !seen[le]) {
+      seen[le] = 1;
+      uniq_g[n_uniq++] = l * E + le;
+    }
+  }
+  streaming_pinned_cur_.clear();
+  if (expert_cache_.try_pin_layer_all(uniq_g, n_uniq, streaming_pinned_cur_)) {
+    if (!streaming_pinned_prev_.empty()) {
+      expert_cache_.unpin_slots(streaming_pinned_prev_);
+      streaming_pinned_prev_.clear();
+    }
+    streaming_prefetched_layer_ = l;
+    streaming_prefetched_all_hit_ = true;
+    return;
+  }
+  // Launch io_uring NVMe DMA IMMEDIATELY before Shared Expert runs on GPU!
+  expert_cache_.request_layer_into(l, uniq_g, n_uniq, nullptr, 0, is_prefill_chunk,
+                                   nullptr, streaming_pinned_cur_, &streaming_pinned_prev_);
+  for (const auto& r : streaming_pinned_cur_) {
+    if (!r.already_ready) step_moe_misses_++;
+  }
+  streaming_prefetched_layer_ = l;
+  streaming_prefetched_all_hit_ = false;
+}
+
+void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
+                                         bool is_prefill_chunk, bool overwrite_y,
+                                         bool use_prefill_groups) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int E = Config::N_ROUTED_EXPERTS;
+  constexpr int K = Config::TOP_K;
+  const auto& lw = weights_.layer(l);
+
+  if (!use_prefill_groups && T <= 48) {
+    if (streaming_prefetched_layer_ != l) {
+      ctx_->sync();
+      const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
+      const int n_pairs = T * K;
+      if (T == 1 && crystal_prefetch_.loaded()) {
+        crystal_prefetch_.observe_and_trigger_async(l, ids, K, /*lookahead=*/4, /*max_experts=*/6);
+      }
+      uint8_t seen[E] = {};
+      int uniq_g[E];
+      int n_uniq = 0;
+      for (int i = 0; i < n_pairs; ++i) {
+        int le = ids[i];
+        if (le >= 0 && le < E && !seen[le]) {
+          seen[le] = 1;
+          uniq_g[n_uniq++] = l * E + le;
+        }
+      }
+      streaming_pinned_cur_.clear();
+      if (expert_cache_.try_pin_layer_all(uniq_g, n_uniq, streaming_pinned_cur_)) {
+        if (!streaming_pinned_prev_.empty()) {
+          expert_cache_.unpin_slots(streaming_pinned_prev_);
+          streaming_pinned_prev_.clear();
+        }
+        streaming_prefetched_all_hit_ = true;
+      } else {
+        expert_cache_.request_layer_into(l, uniq_g, n_uniq, nullptr, 0, is_prefill_chunk,
+                                         nullptr, streaming_pinned_cur_, &streaming_pinned_prev_);
+        for (const auto& r : streaming_pinned_cur_) {
+          if (!r.already_ready) step_moe_misses_++;
+        }
+        streaming_prefetched_all_hit_ = false;
+      }
+    }
+    const bool all_hit = streaming_prefetched_all_hit_;
+    streaming_prefetched_layer_ = -1;
+    streaming_prefetched_all_hit_ = false;
+
+    if (all_hit) {
+      htr_.moe_routed_decode_k3p_w13(*ctx_, b_x_, lw.moe, b_topk_idx_,
+                                     b_moe_xrot_, b_moe_mid_, b_moe_h_,
+                                     T, K, Config::SWIGLU_LIMIT, skip_rht_x);
+      htr_.moe_routed_decode_k3p_w2(*ctx_, b_ffn_acc_, lw.moe, b_topk_idx_, b_topk_w_,
+                                    b_moe_h_, b_moe_out_,
+                                    T, K, Config::ROUTED_SCALING_FACTOR);
+      streaming_pinned_prev_.swap(streaming_pinned_cur_);
+      streaming_pinned_cur_.clear();
+      return;
+    }
+
+    // Flush Shared Expert GPU work immediately so it executes IN PARALLEL with w13 NVMe DMA!
+    ctx_->flush();
+    for (const auto& r : streaming_pinned_cur_) expert_cache_.wait_gu_ready(r.slot_id);
+    htr_.moe_routed_decode_k3p_w13(*ctx_, b_x_, lw.moe, b_topk_idx_,
+                                   b_moe_xrot_, b_moe_mid_, b_moe_h_,
+                                   T, K, Config::SWIGLU_LIMIT, skip_rht_x);
+    ctx_->flush(); // GPU runs w13+SwiGLU+RHT128 while io_uring finishes w2!
+    for (const auto& r : streaming_pinned_cur_) expert_cache_.wait_all_ready(r.slot_id);
+    htr_.moe_routed_decode_k3p_w2(*ctx_, b_ffn_acc_, lw.moe, b_topk_idx_, b_topk_w_,
+                                  b_moe_h_, b_moe_out_,
+                                  T, K, Config::ROUTED_SCALING_FACTOR);
+    streaming_pinned_prev_.swap(streaming_pinned_cur_);
+    streaming_pinned_cur_.clear();
+    return;
+  }
+
+  ctx_->sync();
+  const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
+  const int n_pairs = T * K;
+
+  // Large-chunk K3P prefill: partition hits vs misses + overlap hits GPU compute with borrowed prefill_ring DMA!
+  if (!streaming_pinned_prev_.empty()) {
+    expert_cache_.unpin_slots(streaming_pinned_prev_);
+    streaming_pinned_prev_.clear();
+  }
+  if (!skip_rht_x) {
+    htr_.rht128_bf16(*ctx_, b_moe_xrot_, 0, b_x_, 0, lw.moe.w13.su, 0, T, D, /*out_f16=*/true);
+  }
+
+  // Group all (slot, tok) pairs by local expert on CPU
+  std::array<std::vector<int32_t>, E> exp_slots;
+  std::vector<int> active_gids;
+  std::vector<float> active_utils;
+  active_gids.reserve(E);
+  active_utils.reserve(E);
+  for (int i = 0; i < n_pairs; ++i) {
+    int le = ids[i];
+    if (le >= 0 && le < E) exp_slots[static_cast<size_t>(le)].push_back(i);
+  }
+  for (int le = 0; le < E; ++le) {
+    if (!exp_slots[static_cast<size_t>(le)].empty()) {
+      active_gids.push_back(l * E + le);
+      active_utils.push_back(static_cast<float>(exp_slots[static_cast<size_t>(le)].size()));
+    }
+  }
+
+  std::vector<HtrExpertReq> hit_reqs;
+  std::vector<int> miss_gids;
+  expert_cache_.partition_prefill_layer(l, active_gids, hit_reqs, miss_gids, &active_utils);
+
+  auto run_group_subset = [&](const std::vector<int>& local_eids) {
+    if (local_eids.empty()) return;
+    auto* ge   = static_cast<int32_t*>(b_k3p_grp_e_.host_ptr());
+    auto* goff = static_cast<int32_t*>(b_k3p_grp_off_.host_ptr());
+    auto* gcnt = static_cast<int32_t*>(b_k3p_grp_cnt_.host_ptr());
+    auto* ssl  = static_cast<int32_t*>(b_k3p_ssl_.host_ptr());
+    auto* stk  = static_cast<int32_t*>(b_k3p_stk_.host_ptr());
+    auto* ngrp = static_cast<int32_t*>(b_k3p_ngrp_.host_ptr());
+    int cur = 0;
+    int max_c = 0;
+    int ng = 0;
+    const int max_grps = static_cast<int>(b_k3p_grp_e_.size() / sizeof(int32_t));
+    for (int le : local_eids) {
+      const auto& vec = exp_slots[static_cast<size_t>(le)];
+      for (size_t off = 0; off < vec.size(); off += 256u) {
+        const int chunk = static_cast<int>(std::min<size_t>(256u, vec.size() - off));
+        if (ng >= max_grps) {
+          *ngrp = ng;
+          htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
+                                      b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
+                                      b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
+                                      static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT);
+          ctx_->sync();
+          ng = 0; cur = 0; max_c = 0;
+        }
+        ge[ng] = le;
+        goff[ng] = cur;
+        gcnt[ng] = chunk;
+        if (chunk > max_c) max_c = chunk;
+        for (int j = 0; j < chunk; ++j) {
+          const int32_t sl = vec[off + static_cast<size_t>(j)];
+          ssl[cur] = sl;
+          stk[cur] = sl / K;
+          cur++;
+        }
+        ng++;
+      }
+    }
+    if (ng == 0) return;
+    *ngrp = ng;
+    htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
+                                b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
+                                b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
+                                static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT);
+  };
+
+  int ring_n = 0;
+  if (!miss_gids.empty()) ring_n = expert_cache_.acquire_prefill_ring(32);
+
+  // Submit initial misses to saturate 2x NVMe while GPU computes hits!
+  std::vector<HtrExpertReq> ring_inflight;
+  size_t next_miss = 0;
+  if (ring_n > 0) {
+    ring_inflight.resize(static_cast<size_t>(ring_n));
+    for (int r = 0; r < ring_n && next_miss < miss_gids.size(); ++r) {
+      ring_inflight[static_cast<size_t>(r)] = expert_cache_.prefill_ring_submit(r, l, miss_gids[next_miss++]);
+    }
+  }
+
+  // Execute all cached hits on GPU
+  if (!hit_reqs.empty()) {
+    std::vector<int> hit_locals;
+    hit_locals.reserve(hit_reqs.size());
+    for (const auto& r : hit_reqs) hit_locals.push_back(r.expert_id % E);
+    run_group_subset(hit_locals);
+    ctx_->sync();
+    expert_cache_.unpin_slots(hit_reqs);
+  }
+
+  // Pipeline misses through borrowed prefill_ring (or direct fallback if ring unavailable)
+  if (!miss_gids.empty()) {
+    if (ring_n > 0) {
+      const int half = std::max(1, ring_n / 2);
+      size_t done_miss = 0;
+      int head = 0;
+      while (done_miss < miss_gids.size()) {
+        const int batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(half), miss_gids.size() - done_miss));
+        std::vector<int> b_locals;
+        b_locals.reserve(static_cast<size_t>(batch));
+        for (int i = 0; i < batch; ++i) {
+          int ridx = (head + i) % ring_n;
+          const auto& req = ring_inflight[static_cast<size_t>(ridx)];
+          expert_cache_.wait_all_ready(req.slot_id);
+          expert_cache_.prefill_ring_publish_meta(ridx, req.expert_id);
+          b_locals.push_back(req.expert_id % E);
+        }
+        run_group_subset(b_locals);
+        ctx_->sync();
+        for (int i = 0; i < batch; ++i) {
+          int ridx = (head + i) % ring_n;
+          const auto& req = ring_inflight[static_cast<size_t>(ridx)];
+          const int le = req.expert_id % E;
+          expert_cache_.promote_from_prefill_ring(
+              l, req.expert_id, ridx, static_cast<float>(exp_slots[static_cast<size_t>(le)].size()));
+          expert_cache_.prefill_ring_clear_meta(ridx, req.expert_id);
+          if (next_miss < miss_gids.size()) {
+            ring_inflight[static_cast<size_t>(ridx)] = expert_cache_.prefill_ring_submit(ridx, l, miss_gids[next_miss++]);
+          }
+        }
+        head = (head + batch) % ring_n;
+        done_miss += static_cast<size_t>(batch);
+      }
+      expert_cache_.release_prefill_ring();
+    } else {
+      // Fallback: batch through regular cache slots
+      for (size_t off = 0; off < miss_gids.size(); off += 16) {
+        int nb = static_cast<int>(std::min<size_t>(16, miss_gids.size() - off));
+        std::vector<HtrExpertReq> reqs;
+        expert_cache_.request_layer_into(l, miss_gids.data() + off, nb, nullptr, 0, true, nullptr, reqs, nullptr);
+        std::vector<int> locals;
+        for (const auto& r : reqs) {
+          expert_cache_.wait_all_ready(r.slot_id);
+          locals.push_back(r.expert_id % E);
+        }
+        run_group_subset(locals);
+        ctx_->sync();
+        expert_cache_.unpin_slots(reqs);
+      }
+    }
+  }
+
+  htr_.moe_combine_bf16_to_f32(*ctx_, b_moe_out_, b_topk_w_, 0, b_ffn_acc_, 0,
+                               D, T, K, Config::ROUTED_SCALING_FACTOR, overwrite_y);
+}
+
+bool Dsv41Engine::prefill_slot_streaming_layer_first(
+    int slot, const int32_t* tokens, int T, int prefix_len,
+    int eff_ced_tail, const std::vector<int64_t>& comp_ids, int comp_base,
+    std::atomic<bool>* cancelled,
+    int enc_checkpoint_pos, WinKvSnapshot* out_enc_win20) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int E = Config::N_ROUTED_EXPERTS;
+  constexpr int K = Config::TOP_K;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr size_t kRowBytes  = static_cast<size_t>(Config::HC_DIM) * sizeof(uint16_t);
+  constexpr size_t kPreBytes  = static_cast<size_t>(Config::HC_MULT) * sizeof(float);
+  constexpr size_t kPostBytes = static_cast<size_t>(Config::HC_MULT) * sizeof(float);
+  constexpr size_t kCombBytes = static_cast<size_t>(Config::HC_MULT * Config::HC_MULT) * sizeof(float);
+  constexpr size_t kXBytes    = static_cast<size_t>(D) * sizeof(uint16_t);
+  constexpr size_t kAccBytes  = static_cast<size_t>(D) * sizeof(float);
+  constexpr size_t kCidsBytes = static_cast<size_t>(Config::INDEX_TOPK) * sizeof(int32_t);
+  const size_t kPerTokScratch = kRowBytes + kPreBytes + kPostBytes + kCombBytes + kXBytes + kAccBytes + kCidsBytes; // ~79.5 KiB/tok
+
+  const int ub = std::min(max_t_, 2048);
+  const int rem_total = T - prefix_len;
+  int sb_max = std::min(rem_total, std::max(ub * 2, opts_.super_chunk_t));
+  // Align sb_max down to ub unless rem_total < sb_max
+  if (sb_max > ub && sb_max < rem_total) sb_max = (sb_max / ub) * ub;
+
+  size_t sb_byte_off = 0;
+  size_t need_bytes = align_up(static_cast<size_t>(sb_max) * kPerTokScratch + 4096u, 4096u);
+  bool got_sb = false;
+  while (sb_max >= ub * 2) {
+    if (expert_cache_.acquire_super_block_scratch(need_bytes, sb_byte_off)) { got_sb = true; break; }
+    sb_max /= 2;
+    need_bytes = align_up(static_cast<size_t>(sb_max) * kPerTokScratch + 4096u, 4096u);
+  }
+  if (!got_sb) {
+    return false; // Not enough Pool A tail slots; cleanly fall back to chunked CED!
+  }
+
+  struct SbReleaseGuard {
+    HtrExpertCache* c;
+    ~SbReleaseGuard() {
+      c->release_prefill_ring();
+      c->release_super_block_scratch();
+    }
+  } sb_guard{&expert_cache_};
+
+  auto& aux = get_aux(this);
+  auto& st = slots_[static_cast<size_t>(slot)];
+  const auto& arena = expert_cache_.arena_buffer();
+
+  const size_t off_h    = sb_byte_off;
+  const size_t off_pre  = align_up(off_h    + static_cast<size_t>(sb_max) * kRowBytes, 256u);
+  const size_t off_post = align_up(off_pre  + static_cast<size_t>(sb_max) * kPreBytes, 256u);
+  const size_t off_comb = align_up(off_post + static_cast<size_t>(sb_max) * kPostBytes, 256u);
+  const size_t off_x    = align_up(off_comb + static_cast<size_t>(sb_max) * kCombBytes, 256u);
+  const size_t off_acc  = align_up(off_x    + static_cast<size_t>(sb_max) * kXBytes, 256u);
+  const size_t off_cids = align_up(off_acc  + static_cast<size_t>(sb_max) * kAccBytes, 256u);
+
+  const auto& lw20 = weights_.layer(20);
+  const int kv_src20 = Config::kv_source_idx(20);
+  const size_t comp_slot_off20 = static_cast<size_t>(slot) * comp_kv_slot_bytes(kv_src20);
+  const size_t idx_k_slot_off20 = static_cast<size_t>(slot) * idx_k_slot_bytes(kv_src20);
+
+  auto build_tails = [&](int start, int len, std::vector<std::array<int64_t, 4>>& dst) {
+    dst.resize(static_cast<size_t>(len));
+    for (int i = 0; i < len; ++i) {
+      const int p = start + i;
+      std::array<int64_t, 4> t4{-1, -1, -1, -1};
+      for (int k = 0; k < 4 && p >= k; ++k) {
+        t4[static_cast<size_t>(k)] = comp_ids[static_cast<size_t>(p - k - comp_base)];
+      }
+      dst[static_cast<size_t>(i)] = t4;
+    }
+  };
+
+  const int ring_n = expert_cache_.acquire_prefill_ring(32);
+  const size_t max_batch_pairs = static_cast<size_t>(max_t_) * K;
+  int yoco_prewarm_cursor = 0;
+
+  std::fprintf(stderr, "[LayerFirstPrefill] slot=%d rem=%d super_block=%d ub=%d ring=%d scratch=%.1f MiB\n",
+               slot, rem_total, sb_max, ub, ring_n, static_cast<double>(need_bytes) / (1024.0 * 1024.0));
+
+  for (int sb_pos = prefix_len; sb_pos < T; ) {
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+      ctx_->sync();
+      st.cur_pos = sb_pos;
+      return true;
+    }
+    int S = std::min(sb_max, T - sb_pos);
+    if (out_enc_win20 && enc_checkpoint_pos > sb_pos && enc_checkpoint_pos < sb_pos + S) {
+      S = enc_checkpoint_pos - sb_pos;
+    }
+
+    // 0. Embed tokens [sb_pos .. sb_pos + S) into h_sb (micro-chunked) + record engram history
+    if (engram_.ready() && !comp_ids.empty()) {
+      st.engram_hist.insert(st.engram_hist.end(),
+                            comp_ids.begin() + (sb_pos - comp_base),
+                            comp_ids.begin() + (sb_pos + S - comp_base));
+    } else {
+      push_slot_engram_hist(slot, tokens + sb_pos, S);
+    }
+    for (int mc = 0; mc < S; mc += ub) {
+      const int tc = std::min(ub, S - mc);
+      weights_.embed().gather_hc_bf16(tokens + sb_pos + mc, tc, Config::HC_MULT,
+                                      static_cast<uint16_t*>(b_h_.host_ptr()));
+      if (aux.vl_active && aux.vl_row_ptrs) {
+        auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
+        for (int t = 0; t < tc; ++t) {
+          const int p = sb_pos + mc + t;
+          if (p >= 0 && p < aux.vl_total_len && aux.vl_row_ptrs[p] != nullptr) {
+            const uint16_t* row = aux.vl_row_ptrs[p];
+            for (int m = 0; m < Config::HC_MULT; ++m) {
+              std::memcpy(h_dst + (static_cast<size_t>(t) * Config::HC_MULT + m) * D,
+                          row, static_cast<size_t>(D) * sizeof(uint16_t));
+            }
+          }
+        }
+      }
+      ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes,
+                     static_cast<size_t>(tc) * kRowBytes);
+      ctx_->sync(); // MUST complete D2D before next mc overwrites host-mapped b_h_!
+    }
+    if (engram_.ready() && !comp_ids.empty()) {
+      st.engram_hist.insert(st.engram_hist.end(),
+                            comp_ids.begin() + (sb_pos - comp_base),
+                            comp_ids.begin() + (sb_pos + S - comp_base));
+    } else {
+      push_slot_engram_hist(slot, tokens + sb_pos, S);
+    }
+
+    std::vector<int32_t> sb_topk_idx(static_cast<size_t>(S) * K);
+    std::vector<float>   sb_topk_w(static_cast<size_t>(S) * K);
+    std::vector<std::array<int64_t, 4>> tails_mc;
+
+    // 1. Layer-First loop: ONE layer l = 0..19 at a time across ALL S tokens!
+    for (int l = 0; l < 20; ++l) {
+      if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        if (engram_.ready()) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
+        ctx_->sync();
+        st.cur_pos = sb_pos;
+        return true;
+      }
+      const auto& lw = weights_.layer(l);
+      const bool has_eng = (Config::engram_idx(l) >= 0) && lw.has_engram && engram_.ready();
+
+      // Sub-pass 1: Attention + Shared Expert + Router TopK across micro-chunks mc = 0..S
+      for (int mc = 0; mc < S; mc += ub) {
+        const int tc = std::min(ub, S - mc);
+        const int pos_mc = sb_pos + mc;
+        if (has_eng && !comp_ids.empty()) {
+          build_tails(pos_mc, tc, tails_mc);
+          engram_.set_direct_outputs(
+              static_cast<uint16_t*>(b_eng_in_.host_ptr()), b_eng_in_.size() / sizeof(uint16_t),
+              static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
+          engram_.start_read_batch_tails_async(tails_mc.data(), tc);
+        }
+        ctx_->copy_d2d(arena, off_h + static_cast<size_t>(mc) * kRowBytes,
+                       b_h_, 0, static_cast<size_t>(tc) * kRowBytes);
+        if (l > 0) {
+          ctx_->copy_d2d(arena, off_pre + static_cast<size_t>(mc) * kPreBytes,
+                         b_mhc_pre_, 0, static_cast<size_t>(tc) * kPreBytes);
+        }
+        // Prepare causal cids for cr=2 if needed
+        aux.prefill_cids_cr2_ready = false;
+        aux.prefill_cids_cr1_ready = false;
+        const int comp_len2 = (pos_mc + tc) / 2;
+        if (comp_len2 > 0 && comp_len2 <= Config::INDEX_TOPK && aux.b_prefill_cids_cr2.host_ptr()) {
+          ctx_->sync();
+          auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
+          for (int t = 0; t < tc; ++t) {
+            const int clen = std::min(comp_len2, (pos_mc + t + 1) / 2);
+            int32_t* row = cids + static_cast<size_t>(t) * comp_len2;
+            for (int j = 0; j < comp_len2; ++j) row[j] = (j < clen) ? j : -1;
+          }
+          aux.prefill_cids_cr2_ready = true;
+        }
+
+        const int cr_l = Config::compress_ratio(l);
+        const bool need_cids_save = (cr_l > 0 && comp_len2 > Config::INDEX_TOPK);
+        if (need_cids_save && !Config::is_index_source(l)) {
+          ctx_->copy_d2d(arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
+                         b_comp_idxs_, 0, static_cast<size_t>(tc) * kCidsBytes);
+        }
+        forward_layer_slot(slot, l, tc, pos_mc, /*use_engram_stage=*/false, {},
+                           /*skip_l20_comp_write=*/false, /*stop_before_moe=*/true);
+        if (need_cids_save && Config::is_index_source(l)) {
+          ctx_->copy_d2d(b_comp_idxs_, 0, arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
+                         static_cast<size_t>(tc) * kCidsBytes);
+        }
+
+        // Save per-token state to super-block scratch + in-place RHT128(b_x_ -> F16) into x_sb!
+        ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes,
+                       static_cast<size_t>(tc) * kRowBytes);
+        ctx_->copy_d2d(b_mhc_pre_, 0, arena, off_pre + static_cast<size_t>(mc) * kPreBytes,
+                       static_cast<size_t>(tc) * kPreBytes);
+        ctx_->copy_d2d(b_mhc_post_, 0, arena, off_post + static_cast<size_t>(mc) * kPostBytes,
+                       static_cast<size_t>(tc) * kPostBytes);
+        ctx_->copy_d2d(b_mhc_comb_, 0, arena, off_comb + static_cast<size_t>(mc) * kCombBytes,
+                       static_cast<size_t>(tc) * kCombBytes);
+        ctx_->copy_d2d(b_ffn_acc_, 0, arena, off_acc + static_cast<size_t>(mc) * kAccBytes,
+                       static_cast<size_t>(tc) * kAccBytes);
+        htr_.rht128_bf16(*ctx_, b_moe_xrot_, 0, b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
+        ctx_->copy_d2d(b_moe_xrot_, 0, arena, off_x + static_cast<size_t>(mc) * kXBytes,
+                       static_cast<size_t>(tc) * kXBytes);
+        ctx_->sync();
+
+        std::memcpy(sb_topk_idx.data() + static_cast<size_t>(mc) * K,
+                    b_topk_idx_.host_ptr(), static_cast<size_t>(tc) * K * sizeof(int32_t));
+        std::memcpy(sb_topk_w.data() + static_cast<size_t>(mc) * K,
+                    b_topk_w_.host_ptr(), static_cast<size_t>(tc) * K * sizeof(float));
+      }
+      if (has_eng) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
+
+      // Sub-pass 2: Layer-First Routed MoE across ALL S tokens (each expert read <= ONCE!)
+      struct PairRef { int32_t tok; float w; };
+      std::array<std::vector<PairRef>, E> exp_pairs;
+      for (int t = 0; t < S; ++t) {
+        for (int k = 0; k < K; ++k) {
+          const int le = sb_topk_idx[static_cast<size_t>(t) * K + k];
+          if (le >= 0 && le < E) {
+            exp_pairs[static_cast<size_t>(le)].push_back({t, sb_topk_w[static_cast<size_t>(t) * K + k]});
+          }
+        }
+      }
+      std::vector<int> active_gids;
+      std::vector<float> active_utils;
+      active_gids.reserve(E);
+      active_utils.reserve(E);
+      for (int le = 0; le < E; ++le) {
+        if (!exp_pairs[static_cast<size_t>(le)].empty()) {
+          active_gids.push_back(l * E + le);
+          active_utils.push_back(static_cast<float>(exp_pairs[static_cast<size_t>(le)].size()));
+        }
+      }
+
+      std::vector<HtrExpertReq> hit_reqs;
+      std::vector<int> miss_gids;
+      expert_cache_.partition_prefill_layer(l, active_gids, hit_reqs, miss_gids, &active_utils);
+
+      // Slice view of xrot_sb (`F16 [S, 5120]`) inside arena
+      auto b_xrot_sb = arena.alias_slice(off_x, static_cast<size_t>(S) * kXBytes);
+
+      // Execute a subset of resident experts in compact batches (sum(pairs) <= max_batch_pairs)
+      // and deterministically scatter-add into ffn_acc_sb (`F32 [S, 5120]`).
+      std::vector<int32_t> tok_map(static_cast<size_t>(S), -1);
+      std::vector<int32_t> touched_toks;
+      std::vector<std::array<int32_t, 6>> tok_pidx;
+      std::vector<std::array<float, 6>>   tok_pw;
+      std::vector<int32_t>                tok_pcnt;
+
+      auto run_sb_expert_batch = [&](const std::vector<int>& local_eids) {
+        const int max_grps = static_cast<int>(b_k3p_grp_e_.size() / sizeof(int32_t));
+        size_t pos = 0;
+        int pair_off = 0;
+        while (pos < local_eids.size()) {
+          auto* ge   = static_cast<int32_t*>(b_k3p_grp_e_.host_ptr());
+          auto* goff = static_cast<int32_t*>(b_k3p_grp_off_.host_ptr());
+          auto* gcnt = static_cast<int32_t*>(b_k3p_grp_cnt_.host_ptr());
+          auto* ssl  = static_cast<int32_t*>(b_k3p_ssl_.host_ptr());
+          auto* stk  = static_cast<int32_t*>(b_k3p_stk_.host_ptr());
+          auto* ngrp = static_cast<int32_t*>(b_k3p_ngrp_.host_ptr());
+
+          int ng = 0;
+          int cur_p = 0;
+          int max_c = 0;
+          touched_toks.clear();
+          tok_pidx.clear();
+          tok_pw.clear();
+          tok_pcnt.clear();
+
+          // Split every expert strictly into <=256-token sub-groups (hard upper bound of fused256/g256)
+          // while packing up to max_batch_pairs pairs and max_grps sub-groups per GPU dispatch.
+          while (pos < local_eids.size() && ng < max_grps && static_cast<size_t>(cur_p) < max_batch_pairs) {
+            const int le = local_eids[pos];
+            const auto& pv = exp_pairs[static_cast<size_t>(le)];
+            const int cnt = static_cast<int>(pv.size());
+            if (pair_off >= cnt) {
+              pos++;
+              pair_off = 0;
+              continue;
+            }
+            const int rem_exp = cnt - pair_off;
+            const int rem_buf = static_cast<int>(max_batch_pairs - static_cast<size_t>(cur_p));
+            const int take = std::min(256, std::min(rem_exp, rem_buf));
+            ge[ng] = le;
+            goff[ng] = cur_p;
+            gcnt[ng] = take;
+            if (take > max_c) max_c = take;
+            for (int j = 0; j < take; ++j) {
+              const int32_t t = pv[static_cast<size_t>(pair_off + j)].tok;
+              const float   w = pv[static_cast<size_t>(pair_off + j)].w;
+              ssl[cur_p] = cur_p; // compact row index into b_moe_h_ / b_moe_out_!
+              stk[cur_p] = t;     // token index into b_xrot_sb[0..S)!
+              int32_t ti = tok_map[static_cast<size_t>(t)];
+              if (ti < 0) {
+                ti = static_cast<int32_t>(touched_toks.size());
+                tok_map[static_cast<size_t>(t)] = ti;
+                touched_toks.push_back(t);
+                tok_pidx.push_back({});
+                tok_pw.push_back({});
+                tok_pcnt.push_back(0);
+              }
+              int c = tok_pcnt[static_cast<size_t>(ti)];
+              if (c < 6) {
+                tok_pidx[static_cast<size_t>(ti)][static_cast<size_t>(c)] = cur_p;
+                tok_pw[static_cast<size_t>(ti)][static_cast<size_t>(c)] = w;
+                tok_pcnt[static_cast<size_t>(ti)] = c + 1;
+              }
+              cur_p++;
+            }
+            ng++;
+            pair_off += take;
+            if (pair_off >= cnt) {
+              pos++;
+              pair_off = 0;
+            }
+          }
+          if (ng > 0) {
+            *ngrp = ng;
+            htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_xrot_sb, b_moe_h_, b_moe_out_,
+                                        b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
+                                        b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
+                                        static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT);
+            auto* stids = static_cast<int32_t*>(b_k3p_sc_tok_ids_.host_ptr());
+            auto* stoff = static_cast<int32_t*>(b_k3p_sc_tok_off_.host_ptr());
+            auto* stcnt = static_cast<int32_t*>(b_k3p_sc_tok_cnt_.host_ptr());
+            auto* spidx = static_cast<int32_t*>(b_k3p_sc_pair_idx_.host_ptr());
+            auto* spw   = static_cast<float*>(b_k3p_sc_pair_w_.host_ptr());
+            int sc_cur = 0;
+            const int nt = static_cast<int>(touched_toks.size());
+            for (int i = 0; i < nt; ++i) {
+              stids[i] = touched_toks[static_cast<size_t>(i)];
+              stoff[i] = sc_cur;
+              stcnt[i] = tok_pcnt[static_cast<size_t>(i)];
+              for (int c = 0; c < stcnt[i]; ++c) {
+                spidx[sc_cur] = tok_pidx[static_cast<size_t>(i)][static_cast<size_t>(c)];
+                spw[sc_cur]   = tok_pw[static_cast<size_t>(i)][static_cast<size_t>(c)];
+                sc_cur++;
+              }
+              tok_map[static_cast<size_t>(touched_toks[static_cast<size_t>(i)])] = -1;
+            }
+            ops_.k3p_scatter_add_bf16_to_f32(*ctx_, arena, off_acc, b_moe_out_,
+                                             b_k3p_sc_tok_ids_, b_k3p_sc_tok_off_, b_k3p_sc_tok_cnt_,
+                                             b_k3p_sc_pair_idx_, b_k3p_sc_pair_w_,
+                                             nt, D, Config::ROUTED_SCALING_FACTOR);
+            ctx_->sync();
+          }
+        }
+      };
+
+      // Submit initial misses to 2x NVMe while GPU computes cached hits!
+      std::vector<HtrExpertReq> ring_inflight;
+      size_t next_miss = 0;
+      if (ring_n > 0 && !miss_gids.empty()) {
+        ring_inflight.resize(static_cast<size_t>(ring_n));
+        for (int r = 0; r < ring_n && next_miss < miss_gids.size(); ++r) {
+          ring_inflight[static_cast<size_t>(r)] = expert_cache_.prefill_ring_submit(r, l, miss_gids[next_miss++]);
+        }
+      }
+
+      if (!hit_reqs.empty()) {
+        std::vector<int> hit_locals;
+        hit_locals.reserve(hit_reqs.size());
+        for (const auto& r : hit_reqs) hit_locals.push_back(r.expert_id % E);
+        run_sb_expert_batch(hit_locals);
+        expert_cache_.unpin_slots(hit_reqs);
+      }
+
+      if (!miss_gids.empty()) {
+        if (ring_n > 0) {
+          const int half = std::max(1, ring_n / 2);
+          size_t done_miss = 0;
+          int head = 0;
+          while (done_miss < miss_gids.size()) {
+            const int batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(half), miss_gids.size() - done_miss));
+            std::vector<int> b_locals;
+            b_locals.reserve(static_cast<size_t>(batch));
+            for (int i = 0; i < batch; ++i) {
+              int ridx = (head + i) % ring_n;
+              const auto& req = ring_inflight[static_cast<size_t>(ridx)];
+              expert_cache_.wait_all_ready(req.slot_id);
+              expert_cache_.prefill_ring_publish_meta(ridx, req.expert_id);
+              b_locals.push_back(req.expert_id % E);
+            }
+            run_sb_expert_batch(b_locals);
+            for (int i = 0; i < batch; ++i) {
+              int ridx = (head + i) % ring_n;
+              const auto& req = ring_inflight[static_cast<size_t>(ridx)];
+              const int le = req.expert_id % E;
+              expert_cache_.promote_from_prefill_ring(
+                  l, req.expert_id, ridx, static_cast<float>(exp_pairs[static_cast<size_t>(le)].size()));
+              expert_cache_.prefill_ring_clear_meta(ridx, req.expert_id);
+              if (next_miss < miss_gids.size()) {
+                ring_inflight[static_cast<size_t>(ridx)] = expert_cache_.prefill_ring_submit(ridx, l, miss_gids[next_miss++]);
+              }
+            }
+            head = (head + batch) % ring_n;
+            done_miss += static_cast<size_t>(batch);
+          }
+        } else {
+          for (size_t off = 0; off < miss_gids.size(); off += 16) {
+            int nb = static_cast<int>(std::min<size_t>(16, miss_gids.size() - off));
+            std::vector<HtrExpertReq> reqs;
+            expert_cache_.request_layer_into(l, miss_gids.data() + off, nb, nullptr, 0, true, nullptr, reqs, nullptr);
+            std::vector<int> locals;
+            for (const auto& r : reqs) {
+              expert_cache_.wait_all_ready(r.slot_id);
+              locals.push_back(r.expert_id % E);
+            }
+            run_sb_expert_batch(locals);
+            expert_cache_.unpin_slots(reqs);
+          }
+        }
+      }
+
+      // During late encoder layers (L15..L19), prewarm hot L20..L39 experts in idle SSD headroom!
+      if (l >= 15 && sb_pos + S == T) {
+        expert_cache_.set_prefill_bg_mode(true);
+        expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, 24, 128);
+      }
+
+      // Sub-pass 3: Post-FFN mHC across micro-chunks mc = 0..S
+      for (int mc = 0; mc < S; mc += ub) {
+        const int tc = std::min(ub, S - mc);
+        ctx_->copy_d2d(arena, off_h    + static_cast<size_t>(mc) * kRowBytes,  b_h_,        0, static_cast<size_t>(tc) * kRowBytes);
+        ctx_->copy_d2d(arena, off_acc  + static_cast<size_t>(mc) * kAccBytes,  b_ffn_acc_,  0, static_cast<size_t>(tc) * kAccBytes);
+        ctx_->copy_d2d(arena, off_post + static_cast<size_t>(mc) * kPostBytes, b_mhc_post_, 0, static_cast<size_t>(tc) * kPostBytes);
+        ctx_->copy_d2d(arena, off_comb + static_cast<size_t>(mc) * kCombBytes, b_mhc_comb_, 0, static_cast<size_t>(tc) * kCombBytes);
+        ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, tc, D);
+        ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes, static_cast<size_t>(tc) * kRowBytes);
+      }
+      ctx_->sync();
+    } // end layer l = 0..19
+
+    expert_cache_.set_prefill_bg_mode(false);
+
+    // 2. Run L20 compressor ONLY across micro-chunks mc = 0..S
+    for (int mc = 0; mc < S; mc += ub) {
+      const int tc = std::min(ub, S - mc);
+      const int pos_mc = sb_pos + mc;
+      ctx_->copy_d2d(arena, off_h   + static_cast<size_t>(mc) * kRowBytes, b_h_,       0, static_cast<size_t>(tc) * kRowBytes);
+      ctx_->copy_d2d(arena, off_pre + static_cast<size_t>(mc) * kPreBytes, b_mhc_pre_, 0, static_cast<size_t>(tc) * kPreBytes);
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_, lw20.attn_norm, tc, D, Config::RMS_EPS);
+      if (lw20.has_compressor) {
+        ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, 0, lw20.comp_wkv, 0, tc, HD, D, true);
+        ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, tc, HD, Config::RMS_EPS);
+        const int have = cached_entries(slot, pos_mc, tc, 1), first = pos_mc + have, fresh = tc - have;
+        const size_t lat_off = static_cast<size_t>(have) * HD * sizeof(uint16_t);
+        if (fresh > 0) {
+          ops_.pack_nvfp4_kv(*ctx_, comp_kv_pool_[static_cast<size_t>(kv_src20)],
+                             comp_slot_off20 + static_cast<size_t>(first) * Config::COMP_KV_SLOT_BYTES,
+                             b_comp_lat_, lat_off, b_cos_[1], fresh, HD, first, 1);
+        }
+        if (lw20.has_indexer_kv && fresh > 0) {
+          ops_.bf16_linear(*ctx_, b_idx_k_tmp_, 0, b_comp_lat_, lat_off, lw20.idx_wk, 0,
+                           fresh, Config::INDEX_HEAD_DIM, HD, true);
+          ops_.idx_k_norm_rope_pack_fp4(*ctx_, idx_k_pool_[static_cast<size_t>(kv_src20)],
+                                        idx_k_slot_off20 + static_cast<size_t>(first) * Config::IDX_K_SLOT_BYTES,
+                                        b_idx_k_tmp_, 0, lw20.idx_k_norm, b_cos_[1],
+                                        fresh, first, 1, Config::RMS_EPS);
+        }
+      }
+    }
+
+    // 3. Stash trailing eff_ced_tail rows of L19 into b_ced_stash_h_ & b_ced_stash_pre_
+    if (S >= eff_ced_tail) {
+      ctx_->copy_d2d(arena, off_h + static_cast<size_t>(S - eff_ced_tail) * kRowBytes,
+                     b_ced_stash_h_, 0, static_cast<size_t>(eff_ced_tail) * kRowBytes);
+      ctx_->copy_d2d(arena, off_pre + static_cast<size_t>(S - eff_ced_tail) * kPreBytes,
+                     b_ced_stash_pre_, 0, static_cast<size_t>(eff_ced_tail) * kPreBytes);
+      ced_stash_len_ = eff_ced_tail;
+    } else {
+      const int keep = std::min(ced_stash_len_, eff_ced_tail - S);
+      if (keep > 0) {
+        ctx_->sync();
+        auto* sp = static_cast<uint8_t*>(b_ced_stash_h_.host_ptr());
+        std::memmove(sp, sp + static_cast<size_t>(ced_stash_len_ - keep) * kRowBytes,
+                     static_cast<size_t>(keep) * kRowBytes);
+        auto* pp = static_cast<uint8_t*>(b_ced_stash_pre_.host_ptr());
+        std::memmove(pp, pp + static_cast<size_t>(ced_stash_len_ - keep) * kPreBytes,
+                     static_cast<size_t>(keep) * kPreBytes);
+      }
+      ctx_->copy_d2d(arena, off_h, b_ced_stash_h_, static_cast<size_t>(keep) * kRowBytes,
+                     static_cast<size_t>(S) * kRowBytes);
+      ctx_->copy_d2d(arena, off_pre, b_ced_stash_pre_, static_cast<size_t>(keep) * kPreBytes,
+                     static_cast<size_t>(S) * kPreBytes);
+      ced_stash_len_ = keep + S;
+    }
+    ctx_->sync();
+
+    st.cur_pos = sb_pos + S;
+    if (out_enc_win20 && enc_checkpoint_pos > 0 && (sb_pos + S) == enc_checkpoint_pos) {
+      capture_win_kv(slot, 20, *out_enc_win20);
+    }
+    sb_pos += S;
+  }
+
+  return true;
 }
 
 }  // namespace dsv41
