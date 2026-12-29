@@ -169,7 +169,7 @@ inline bool loom_attn_cr2_enabled() {
 }
 
 
-inline void dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& ctx,
+inline bool dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& ctx,
                                  const htr::HrxBuffer& out_bf16,
                                  const htr::HrxBuffer& q_bf16,
                                  const htr::HrxBuffer& win_kv_bf16, int win_size,
@@ -182,7 +182,9 @@ inline void dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& 
                                  size_t comp_kv_off = 0,
                                  size_t cidx_off = 0,
                                  bool ced_clamp = false,
-                                 int n_comp_slots = 0) {
+                                 int n_comp_slots = 0,
+                                 const htr::HrxBuffer* rope_cos_f32 = nullptr,
+                                 const htr::HrxBuffer* rope_sin_f32 = nullptr) {
   // DeepInfer #1 / §3.2.2 CED tail SWA clamp: when ced_clamp is set,
   // use Loom sparse attention which clamps w_begin = max(pos - W + 1, win_base_pos, 0).
   const bool use_loom_cr2 = loom_attn_cr2_enabled() && !ced_clamp &&
@@ -210,12 +212,14 @@ inline void dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& 
                              T, H, D, /*rope_dim=*/0, start_pos, scale, 0, 0,
                              win_kv_off, comp_kv_off);
   } else {
-    ops.sparse_attn_off(ctx, out_bf16, 0, q_bf16, 0,
-                        win_kv_bf16, win_size, win_is_ring, win_base_pos,
-                        comp_kv_nvfp4, comp_idxs_i32, n_comp_sel,
-                        attn_sink_f32, T, H, D, start_pos, scale,
-                        win_kv_off, comp_kv_off, cidx_off);
+    return ops.sparse_attn_off(ctx, out_bf16, 0, q_bf16, 0,
+                               win_kv_bf16, win_size, win_is_ring, win_base_pos,
+                               comp_kv_nvfp4, comp_idxs_i32, n_comp_sel,
+                               attn_sink_f32, T, H, D, start_pos, scale,
+                               win_kv_off, comp_kv_off, cidx_off,
+                               rope_cos_f32, rope_sin_f32);
   }
+  return false;
 }
 
 inline void dispatch_woa8(const HtrW11Kernels& htr, const htr::HrxContext& ctx,
@@ -1501,7 +1505,7 @@ void Dsv41Engine::ensure_graphs_slot0() {
     aux.b_lane_sh_up = ctx_->alloc_buffer(rows * INTER * sizeof(float), false, false);
     aux.b_lane_sh_mid = ctx_->alloc_buffer(rows * INTER * sizeof(uint16_t), false, false);
   }
-  auto emit_pre_layer = [&](int ll) {
+  auto emit_pre_layer = [&](int ll, bool skip_pre_rmsnorm = false) {
     const auto& llw = weights_.layer(ll);
     const bool ll_attn_mhc_ready = use_fused_mhc && (ll > 0) && (Config::engram_idx(ll) < 0);
     const int ti = dsp_on ? dspark_target_idx(ll) : -1;
@@ -1521,8 +1525,10 @@ void Dsv41Engine::ensure_graphs_slot0() {
                                b_mhc_pmix_, b_mhc_pss_, llw.hc_attn_scale, llw.hc_attn_base,
                                T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
     }
-    const auto& prev_pre_g = (ll == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
-    ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_g, llw.attn_norm, T, D, Config::RMS_EPS);
+    if (!skip_pre_rmsnorm) {
+      const auto& prev_pre_g = (ll == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_g, llw.attn_norm, T, D, Config::RMS_EPS);
+    }
 
     static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
     const size_t x_f16_stride = static_cast<size_t>(T) * static_cast<size_t>(D) * 2u;
@@ -1574,6 +1580,7 @@ void Dsv41Engine::ensure_graphs_slot0() {
     ctx_->graph_lanes_end();
   };
 
+  bool prev_fused_attn_pre = false;
   for (int l = 0; l < n_layers; ++l) {
     const auto& lw = weights_.layer(l);
     const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
@@ -1585,10 +1592,11 @@ void Dsv41Engine::ensure_graphs_slot0() {
       g.begin(ctx_->gpu());
       {
         CaptureGuard cg(*ctx_, &g);
-        emit_pre_layer(l);
+        emit_pre_layer(l, /*skip_pre_rmsnorm=*/(!moe_streaming_ && prev_fused_attn_pre));
       }
       g.instantiate(ctx_->compute_queue());
     }
+    prev_fused_attn_pre = false;
 
     if (moe_streaming_) {
       static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
@@ -1607,13 +1615,14 @@ void Dsv41Engine::ensure_graphs_slot0() {
           CaptureGuard cg(*ctx_, &g);
           dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, T);
           htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, T, true);
+          bool fused_ffn_pre = false;
           if (use_fused_mhc) {
-            ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+            fused_ffn_pre = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
                                    b_mhc_pmix_, b_mhc_pss_,
                                    b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
                                    lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                                    T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                                   /*sub_is_f32=*/false);
+                                   /*sub_is_f32=*/false, &b_mhc_pre_next_, &b_x_, &lw.ffn_norm);
           } else {
             ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
             ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, T, D);
@@ -1621,7 +1630,9 @@ void Dsv41Engine::ensure_graphs_slot0() {
                                      b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
                                      T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
           }
-          ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
+          if (!fused_ffn_pre) {
+            ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
+          }
           ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, T, E, D, false);
           ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
                            T, E, K, 0, /*route_scale=*/1.0f);
@@ -1698,14 +1709,18 @@ void Dsv41Engine::ensure_graphs_slot0() {
             htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
                                                T, K, Config::ROUTED_SCALING_FACTOR);
           }
+          bool fused_next_pre = false;
           if (fuse_next_attn) {
             const auto& nlw = weights_.layer(l + 1);
-            ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+            fused_next_pre = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
                                    b_mhc_pmix_, b_mhc_pss_,
                                    b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
                                    nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
                                    T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                                   /*sub_is_f32=*/true);
+                                   /*sub_is_f32=*/true,
+                                   stream_fuse_pre ? &b_mhc_pre_ : nullptr,
+                                   stream_fuse_pre ? &b_x_ : nullptr,
+                                   stream_fuse_pre ? &nlw.attn_norm : nullptr);
           } else if (ops_.has_mhc_post_f32()) {
             ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
           } else {
@@ -1713,7 +1728,7 @@ void Dsv41Engine::ensure_graphs_slot0() {
             ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
           }
           if (stream_fuse_pre) {
-            emit_pre_layer(l + 1);
+            emit_pre_layer(l + 1, /*skip_pre_rmsnorm=*/fused_next_pre);
           } else if (l == n_layers - 1 && weights_.head().valid()) {
             ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(), T, D, Config::RMS_EPS);
             htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
@@ -1730,13 +1745,14 @@ void Dsv41Engine::ensure_graphs_slot0() {
         CaptureGuard cg(*ctx_, &g);
         dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, T);
         htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, T, true);
+        bool fused_ffn_pre = false;
         if (use_fused_mhc) {
-          ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+          fused_ffn_pre = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
                                  b_mhc_pmix_, b_mhc_pss_,
                                  b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
                                  lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                                  T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                                 /*sub_is_f32=*/false);
+                                 /*sub_is_f32=*/false, &b_mhc_pre_next_, &b_x_, &lw.ffn_norm);
         } else {
           ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
           ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, T, D);
@@ -1744,7 +1760,9 @@ void Dsv41Engine::ensure_graphs_slot0() {
                                    b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
                                    T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
         }
-        ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
+        if (!fused_ffn_pre) {
+          ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
+        }
 
         static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
         const size_t x_f16_stride = static_cast<size_t>(T) * static_cast<size_t>(D) * 2u;
@@ -1822,12 +1840,12 @@ void Dsv41Engine::ensure_graphs_slot0() {
 
         if (fuse_next_attn) {
           const auto& nlw = weights_.layer(l + 1);
-          ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+          prev_fused_attn_pre = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
                                  b_mhc_pmix_, b_mhc_pss_,
                                  b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
                                  nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
                                  T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                                 /*sub_is_f32=*/true);
+                                 /*sub_is_f32=*/true, &b_mhc_pre_, &b_x_, &nlw.attn_norm);
         } else if (ops_.has_mhc_post_f32()) {
           ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
         } else {
@@ -2055,10 +2073,25 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     if (!use_g) {
       ops_.rmsnorm(*ctx_, b_kv_, 0, b_kv_, 0, lw.kv_norm, T, HD, Config::RMS_EPS);
     }
-    ops_.rope_inplace(*ctx_, b_q_, 0, b_cos_[rope_idx], T, H, HD, Config::ROPE_DIM,
-                      start_pos, 1, /*inverse=*/false);
-    ops_.rope_inplace(*ctx_, b_kv_, 0, b_cos_[rope_idx], T, 1, HD, Config::ROPE_DIM,
-                      start_pos, 1, /*inverse=*/false);
+    static const bool no_qkv_rope_win = env_flag_enabled("DSV41_NO_QKV_ROPE_WIN");
+    const bool can_qkv_rope_win =
+        !no_qkv_rope_win && !hook && ops_.has_loom_qkv_rope_win() &&
+        aux.has_batch_rope && aux.has_rope_range(start_pos + T) &&
+        HD == 512 && Config::ROPE_DIM == 64 && (H % 16 == 0) &&
+        ((Config::SLIDING_WINDOW & (Config::SLIDING_WINDOW - 1)) == 0);
+    if (can_qkv_rope_win) {
+      const bool write_ring_now = (T == 1);
+      ops_.qkv_rope_win_loom(*ctx_, b_q_, b_kv_,
+                             aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
+                             win_kv_pool_[static_cast<size_t>(l)], win_slot_off,
+                             T, H, HD, start_pos, Config::SLIDING_WINDOW, write_ring_now);
+      kv_ring_written = write_ring_now;
+    } else {
+      ops_.rope_inplace(*ctx_, b_q_, 0, b_cos_[rope_idx], T, H, HD, Config::ROPE_DIM,
+                        start_pos, 1, /*inverse=*/false);
+      ops_.rope_inplace(*ctx_, b_kv_, 0, b_cos_[rope_idx], T, 1, HD, Config::ROPE_DIM,
+                        start_pos, 1, /*inverse=*/false);
+    }
   }
   const htr::HrxBuffer* attn_win_buf = &win_kv_pool_[static_cast<size_t>(l)];
   size_t attn_win_off = win_slot_off;
@@ -2362,6 +2395,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       b_oa_.size() >= static_cast<size_t>(T) * static_cast<size_t>(Config::O_GROUPS * Config::O_LORA_RANK + 128) * 2u;
   const int oa_stride = use_oa_pad ? (Config::O_GROUPS * Config::O_LORA_RANK + 128) : (Config::O_GROUPS * Config::O_LORA_RANK);
   static const bool attn_opt_bk16 = env_flag_enabled("DSV41_ATTN_OPT_BK16");
+  bool inv_rope_done = false;
   if (use_attn_opt_qrope && (allow_attn_opt_ced || !attn_ced_clamp) &&
       (attn_opt_bk16 ? ops_.has_attn_opt_bk16() : ops_.has_attn_opt())) {
     ops_.sparse_attn_mqa_wmma_v2(*ctx_, b_attn_o_, 0, b_q_, 0,
@@ -2372,14 +2406,23 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                                  T, H, HD, /*rope_dim=*/-Config::ROPE_DIM, start_pos, attn_scale,
                                  attn_o_stride, H * HD, attn_win_off, comp_slot_off, attn_opt_bk16, comp_len_for_attn);
   } else {
-    dispatch_sparse_attn(ops_, *ctx_, b_attn_o_, b_q_,
-                         *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
-                         comp_kv_ptr, comp_idx_ptr, n_comp_sel,
-                         lw.attn_sink, T, H, HD, start_pos, attn_scale,
-                         attn_win_off, comp_slot_off, 0, attn_ced_clamp, comp_len_for_attn);
+    const bool can_inline_inv_rope =
+        !fuse_inv_rope_woa && !hook &&
+        aux.has_batch_rope && aux.has_rope_range(start_pos + T) &&
+        HD == 512 && Config::ROPE_DIM == 64;
+    inv_rope_done = dispatch_sparse_attn(
+        ops_, *ctx_, b_attn_o_, b_q_,
+        *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
+        comp_kv_ptr, comp_idx_ptr, n_comp_sel,
+        lw.attn_sink, T, H, HD, start_pos, attn_scale,
+        attn_win_off, comp_slot_off, 0, attn_ced_clamp, comp_len_for_attn,
+        can_inline_inv_rope ? &aux.b_rope_cos_f32[rope_idx] : nullptr,
+        can_inline_inv_rope ? &aux.b_rope_sin_f32[rope_idx] : nullptr);
   }
-  if (!fuse_inv_rope_woa) {
-    if (can_fused_rope) {
+  if (!fuse_inv_rope_woa && !inv_rope_done) {
+    if (can_fused_rope || (!hook && ops_.has_loom_qkv_fused() &&
+                           aux.has_batch_rope && aux.has_rope_range(start_pos + T) &&
+                           Config::ROPE_DIM == 64 && HD == 512 && (H % 2 == 0))) {
       ops_.q_rope_inplace_loom(*ctx_, b_attn_o_,
                                aux.b_rope_cos_f32[rope_idx], aux.b_rope_sin_f32[rope_idx],
                                T, H, HD, start_pos, /*inverse=*/true);
@@ -2438,13 +2481,15 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                                               T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                                               /*sub_is_f32=*/false, nullptr, nullptr, 1.5f, &b_mhc_pre_next_);
     } else if (use_fused_mhc) {
-      ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+      const bool fused_ffn_pre = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
                              b_mhc_pmix_, b_mhc_pss_,
                              b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
                              lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                              T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                             /*sub_is_f32=*/false);
-      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
+                             /*sub_is_f32=*/false, &b_mhc_pre_next_, &b_x_, &lw.ffn_norm);
+      if (!fused_ffn_pre) {
+        ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
+      }
     } else {
       ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
       ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, T, D);
@@ -4556,9 +4601,12 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
   };
 
   const bool use_fused_mhc = fused_mhc_enabled(ops_);
+  bool db_attn_pre_fused = false;
   auto emit_pre_layer = [&](int l) {
     const auto& lw = weights_.layer(l);
     const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0);
+    const bool skip_db_pre = attn_mhc_ready && db_attn_pre_fused;
+    db_attn_pre_fused = false;
     const int ti = dsp_on ? dspark_target_idx(l) : -1;
     if (ti >= 0) {
       dspark_->capture_main_h(*ctx_, b_h_, B, ti);
@@ -4576,8 +4624,10 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
                                b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
                                B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
     }
-    const auto& prev_pre_db = (l == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
-    ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_db, lw.attn_norm, B, D, Config::RMS_EPS);
+    if (!skip_db_pre) {
+      const auto& prev_pre_db = (l == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_db, lw.attn_norm, B, D, Config::RMS_EPS);
+    }
 
     static const bool no_msu_f16_q = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
     const size_t x_f16_str_q = static_cast<size_t>(B) * static_cast<size_t>(D) * 2u;
@@ -4679,13 +4729,14 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
     }
     dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, B);
     htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, B, true);
+    bool db_fused_ffn = false;
     if (use_fused_mhc) {
-      ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+      db_fused_ffn = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
                              b_mhc_pmix_, b_mhc_pss_,
                              b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
                              lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                              B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                             /*sub_is_f32=*/false);
+                             /*sub_is_f32=*/false, &b_mhc_pre_next_, &b_x_, &lw.ffn_norm);
     } else {
       ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, B, D);
       ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, B, D);
@@ -4693,7 +4744,9 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
                                b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
                                B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
     }
-    ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, B, D, Config::RMS_EPS);
+    if (!db_fused_ffn) {
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, B, D, Config::RMS_EPS);
+    }
 
     ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, B, E, D, false);
     ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
@@ -4737,14 +4790,15 @@ void Dsv41Engine::decode_batch_impl(const int* slots, const int32_t* tokens, int
     }
 
     const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
+    db_attn_pre_fused = false;
     if (fuse_next_attn) {
       const auto& nlw = weights_.layer(l + 1);
-      ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+      db_attn_pre_fused = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
                              b_mhc_pmix_, b_mhc_pss_,
                              b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
                              nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
                              B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
-                             /*sub_is_f32=*/true);
+                             /*sub_is_f32=*/true, &b_mhc_pre_, &b_x_, &nlw.attn_norm);
     } else if (ops_.has_mhc_post_f32()) {
       ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, B, D);
     } else {

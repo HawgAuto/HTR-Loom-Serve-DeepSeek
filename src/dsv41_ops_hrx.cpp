@@ -140,6 +140,10 @@ inline constexpr const char* kSymLoomCompUnpackBf16 = "dsv41_comp_kv_unpack_bf16
 inline constexpr const char* kSymLoomSnapshotCarryRing = "dsv41_snapshot_carry_ring_loom";
 inline constexpr const char* kSymLoomKvNormRopeWin = "dsv41_kv_norm_rope_win_loom";
 inline constexpr const char* kSymLoomQRopeInplace = "dsv41_q_rope_inplace_loom";
+inline constexpr const char* kSymLoomQkvRopeWin = "dsv41_qkv_rope_win_loom";
+inline constexpr const char* kSymLoomDecodeAttnReduceInvRope = "dsv41_sparse_attn_splitk_reduce_invrope_loom";
+inline constexpr const char* kSymLoomMhcSk5PreT1 = "dsv41_mhc_sk5_pre_rmsnorm_t1_loom";
+inline constexpr const char* kSymLoomMhcSk5PreMt = "dsv41_mhc_sk5_pre_rmsnorm_mt_loom";
 inline constexpr const char* kSymIndexerScoresWmma         = "k_indexer_scores_wmma";
 inline constexpr const char* kSymBuildIdxBmw               = "k_build_idx_bmw";
 inline constexpr const char* kSymIndexerBmwUbWmma          = "k_indexer_bmw_ub_wmma";
@@ -212,6 +216,9 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
   has_loom_decode_attn_ = false;
   has_loom_decode_attn_2h_ = false;
   has_loom_qkv_fused_ = false;
+  has_loom_qkv_rope_win_ = false;
+  has_loom_decode_attn_invrope_ = false;
+  has_loom_mhc_sk5_pre_par_ = false;
   if (!env_flag_enabled("DSV41_NO_LOOM_PREFILL")) {
     const auto pf_path = std::filesystem::path(hsaco_path).parent_path() / "dsv41_prefill.hsaco";
     if (std::filesystem::exists(pf_path)) {
@@ -249,6 +256,12 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
       has_loom_snapshot_carry_ring_ = has_export(mod_prefill_, kSymLoomSnapshotCarryRing);
       has_loom_qkv_fused_ = has_export(mod_prefill_, kSymLoomKvNormRopeWin) &&
                             has_export(mod_prefill_, kSymLoomQRopeInplace);
+      has_loom_qkv_rope_win_ = has_export(mod_prefill_, kSymLoomQkvRopeWin);
+      has_loom_decode_attn_invrope_ = has_loom_decode_attn_ &&
+                                      has_export(mod_prefill_, kSymLoomDecodeAttnReduceInvRope);
+      has_loom_mhc_sk5_pre_par_ = has_loom_mhc_t1_ && has_loom_mhc_mt_ &&
+                                  has_export(mod_prefill_, kSymLoomMhcSk5PreT1) &&
+                                  has_export(mod_prefill_, kSymLoomMhcSk5PreMt);
     }
   }
   has_mqa_short_t1k_ = false;
@@ -464,7 +477,7 @@ void Dsv41OpsHrx::mhc_post_f32(const htr::HrxContext& ctx,
                refs, 6, &c, sizeof(c), 256, 1, 1);
 }
 
-void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
+bool Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
                                     const htr::HrxBuffer& out_h,
                                     const htr::HrxBuffer& pre_out,
                                     const htr::HrxBuffer& post_out,
@@ -479,10 +492,18 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
                                     const htr::HrxBuffer& hc_scale,
                                     const htr::HrxBuffer& hc_base,
                                     int T, int D, float rms_eps, float hc_eps, int sinkhorn_iters,
-                                    bool sub_is_f32) const {
-  if (T <= 0) return;
+                                    bool sub_is_f32,
+                                    const htr::HrxBuffer* fused_pre_in,
+                                    const htr::HrxBuffer* fused_out_x,
+                                    const htr::HrxBuffer* fused_norm_w) const {
+  if (T <= 0) return false;
   const size_t bf16_bytes = static_cast<size_t>(24) * 4u * static_cast<size_t>(D) * sizeof(uint16_t);
   const bool hc_is_bf16 = (hc_fn.size() >= bf16_bytes && hc_fn.size() < 2u * bf16_bytes);
+  static const bool no_fused_sk5_pre = env_flag_enabled("DSV41_NO_FUSED_SK5_PRE");
+  const bool can_fuse_pre =
+      !no_fused_sk5_pre && has_loom_mhc_sk5_pre_par_ &&
+      fused_pre_in && fused_out_x && fused_norm_w &&
+      (fused_pre_in->handle() != pre_out.handle() || fused_pre_in->ref().offset != pre_out.ref().offset);
   // Fast Pure-Loom T=1 path (0.263 ms/40L = 289.4 GB/s, 7.30x faster than legacy 1.92 ms).
   static const bool no_mhc_t1 = env_flag_enabled("DSV41_NO_MHC_T1");
   if (!no_mhc_t1 && has_loom_mhc_t1_ && T == 1 && D == 5120 && hc_is_bf16) {
@@ -499,6 +520,20 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
       ctx.dispatch(mod_prefill_, kSymLoomHcFn120,
                    5u, 24u, 1u, refs, 3, &d_arg, sizeof(d_arg), 128u, 1u, 1u);
     }
+    if (can_fuse_pre) {
+      hrx_buffer_ref_t srefs[11] = {
+          pre_out.ref(), post_out.ref(), comb_out.ref(),
+          part_mix.ref(), part_ss.ref(), hc_scale.ref(), hc_base.ref(),
+          out_h.ref(), fused_pre_in->ref(), fused_out_x->ref(), fused_norm_w->ref()};
+      struct __attribute__((packed)) SC5 {
+        int32_t D;
+        float rms_eps, hc_eps;
+        int32_t sinkhorn_iters;
+      } sc5{D, rms_eps, hc_eps, sinkhorn_iters};
+      ctx.dispatch(mod_prefill_, kSymLoomMhcSk5PreT1,
+                   1u, 1u, 1u, srefs, 11, &sc5, sizeof(sc5), 288u, 1u, 1u);
+      return true;
+    }
     {
       hrx_buffer_ref_t srefs[7] = {
           pre_out.ref(), post_out.ref(), comb_out.ref(),
@@ -511,7 +546,7 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
       ctx.dispatch(mod_prefill_, kSymLoomMhcSk5,
                    1u, 1u, 1u, srefs, 7, &sc5, sizeof(sc5), 32u, 1u, 1u);
     }
-    return;
+    return false;
   }
   // Fast Pure-Loom T=2..15 path: reads hc_fn ONCE from DRAM for all T tokens (8x less traffic at T=8!).
   static const bool no_mhc_mt = env_flag_enabled("DSV41_NO_MHC_MT_LOOM");
@@ -531,6 +566,20 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
       ctx.dispatch(mod_prefill_, kSymLoomHcFn120Mt,
                    5u, 24u, 1u, refs, 3, &hmc, sizeof(hmc), 128u, 1u, 1u);
     }
+    if (can_fuse_pre) {
+      hrx_buffer_ref_t srefs[11] = {
+          pre_out.ref(), post_out.ref(), comb_out.ref(),
+          part_mix.ref(), part_ss.ref(), hc_scale.ref(), hc_base.ref(),
+          out_h.ref(), fused_pre_in->ref(), fused_out_x->ref(), fused_norm_w->ref()};
+      struct __attribute__((packed)) SC5 {
+        int32_t D;
+        float rms_eps, hc_eps;
+        int32_t sinkhorn_iters;
+      } sc5{D, rms_eps, hc_eps, sinkhorn_iters};
+      ctx.dispatch(mod_prefill_, kSymLoomMhcSk5PreMt,
+                   static_cast<uint32_t>(T), 1u, 1u, srefs, 11, &sc5, sizeof(sc5), 288u, 1u, 1u);
+      return true;
+    }
     {
       hrx_buffer_ref_t srefs[7] = {
           pre_out.ref(), post_out.ref(), comb_out.ref(),
@@ -543,7 +592,7 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
       ctx.dispatch(mod_prefill_, kSymLoomMhcSk5Mt,
                    static_cast<uint32_t>(T), 1u, 1u, srefs, 7, &sc5, sizeof(sc5), 32u, 1u, 1u);
     }
-    return;
+    return false;
   }
   // Empirical crossover (tests/test_dsv41_prefill_ops):
   //   T=256:  t64_loom=0.082 ms vs base_nt=0.104 ms vs unfused=0.196 ms
@@ -576,7 +625,7 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
     mhc_mixes_part(ctx, part_mix, part_ss, out_h, hc_fn, T, D);
     mhc_sinkhorn_finish(ctx, pre_out, post_out, comb_out, part_mix, part_ss,
                         hc_scale, hc_base, T, D, rms_eps, hc_eps, sinkhorn_iters);
-    return;
+    return false;
   }
 
   // Exact ABI match to build/dsv41_ops.hsaco & DeepStrix dsv41_kernels_iree.cpp:1075-1122:
@@ -636,6 +685,7 @@ void Dsv41OpsHrx::mhc_post_mixes_nt(const htr::HrxContext& ctx,
   ctx.dispatch(mod_, kSymMhcSinkhornFinish,
                static_cast<uint32_t>(T), 1u, 1u,
                srefs, 7, &sc, sizeof(sc), 32u, 1u, 1u);
+  return false;
 }
 
 void Dsv41OpsHrx::mhc_sinkhorn_finish(const htr::HrxContext& ctx,
@@ -671,6 +721,7 @@ static int mhc_chunk_size() {
     return c;
   }();
   return v;
+  return false;
 }
 
 bool Dsv41OpsHrx::can_mhc_post_mixes_pre_chunked(int T, int D, const htr::HrxBuffer& hc_fn) const {
@@ -1155,7 +1206,7 @@ void Dsv41OpsHrx::bmw_make_surv_mask(const htr::HrxContext& ctx,
                refs, 4, c, sizeof(c), 256u, 1u, 1u);
 }
 
-void Dsv41OpsHrx::sparse_attn_off(const htr::HrxContext& ctx,
+bool Dsv41OpsHrx::sparse_attn_off(const htr::HrxContext& ctx,
                                   const htr::HrxBuffer& out_bf16, size_t out_off,
                                   const htr::HrxBuffer& q_bf16, size_t q_off,
                                   const htr::HrxBuffer& win_kv_bf16, int win_size, bool win_is_ring, int win_base_pos,
@@ -1164,8 +1215,10 @@ void Dsv41OpsHrx::sparse_attn_off(const htr::HrxContext& ctx,
                                   int T, int H, int D, int start_pos, float scale,
                                   size_t win_kv_off,
                                   size_t comp_kv_off,
-                                  size_t cidx_off) const {
-  if (T <= 0) return;
+                                  size_t cidx_off,
+                                  const htr::HrxBuffer* rope_cos_f32,
+                                  const htr::HrxBuffer* rope_sin_f32) const {
+  if (T <= 0) return false;
   static const bool no_loom_dec = env_flag_enabled("DSV41_NO_LOOM_DEC_ATTN");
   const bool win_ok = !win_is_ring || ((win_size > 0) && ((win_size & (win_size - 1)) == 0) && win_base_pos == 0);
   if (!no_loom_dec && has_loom_decode_attn_ && decode_attn_part_buf_ &&
@@ -1198,6 +1251,17 @@ void Dsv41OpsHrx::sparse_attn_off(const htr::HrxContext& ctx,
                  static_cast<uint32_t>(T), static_cast<uint32_t>(SK),
                  drefs, 7, &dc, sizeof(dc), 128u, 1u, 1u);
     if (SK > 1) {
+      static const bool no_splitk_invrope = env_flag_enabled("DSV41_NO_SPLITK_INVROPE");
+      if (!no_splitk_invrope && has_loom_decode_attn_invrope_ && rope_cos_f32 && rope_sin_f32) {
+        hrx_buffer_ref_t rrefs[5] = {
+            out_bf16.ref(out_off), decode_attn_part_buf_.ref(), attn_sink_f32.ref(),
+            rope_cos_f32->ref(), rope_sin_f32->ref()};
+        struct __attribute__((packed)) RC { int32_t H, SK, out_stride, start_pos; } rc{H, SK, H * D, start_pos};
+        ctx.dispatch(mod_prefill_, kSymLoomDecodeAttnReduceInvRope,
+                     static_cast<uint32_t>(H), static_cast<uint32_t>(T), 1u,
+                     rrefs, 5, &rc, sizeof(rc), 32u, 1u, 1u);
+        return true;
+      }
       hrx_buffer_ref_t rrefs[3] = {
           out_bf16.ref(out_off), decode_attn_part_buf_.ref(), attn_sink_f32.ref()};
       struct __attribute__((packed)) RC { int32_t H, SK, out_stride; } rc{H, SK, H * D};
@@ -1205,7 +1269,7 @@ void Dsv41OpsHrx::sparse_attn_off(const htr::HrxContext& ctx,
                    static_cast<uint32_t>(H), static_cast<uint32_t>(T), 1u,
                    rrefs, 3, &rc, sizeof(rc), 32u, 1u, 1u);
     }
-    return;
+    return false;
   }
   hrx_buffer_ref_t refs[6] = {
       out_bf16.ref(out_off), q_bf16.ref(q_off), win_kv_bf16.ref(win_kv_off),
@@ -1222,6 +1286,7 @@ void Dsv41OpsHrx::sparse_attn_off(const htr::HrxContext& ctx,
   ctx.dispatch(mod_, kSymSparseAttn,
                static_cast<uint32_t>(H), static_cast<uint32_t>(T), 1,
                refs, 6, &c, sizeof(c), 128, 1, 1);
+  return false;
 }
 
 void Dsv41OpsHrx::sparse_attn(const htr::HrxContext& ctx,
@@ -1330,6 +1395,28 @@ void Dsv41OpsHrx::q_rope_inplace_loom(const htr::HrxContext& ctx,
   ctx.dispatch(mod_prefill_, kSymLoomQRopeInplace,
                static_cast<uint32_t>((H + 31) / 32), static_cast<uint32_t>(T), 1u,
                refs, 3, &c, sizeof(c), 256u, 1u, 1u);
+}
+
+void Dsv41OpsHrx::qkv_rope_win_loom(const htr::HrxContext& ctx,
+                                    const htr::HrxBuffer& q_bf16_inout,
+                                    const htr::HrxBuffer& kv_bf16_inout,
+                                    const htr::HrxBuffer& rope_cos_f32,
+                                    const htr::HrxBuffer& rope_sin_f32,
+                                    const htr::HrxBuffer& win_kv_ring, size_t win_kv_off,
+                                    int T, int H, int HD, int start_pos, int win_size,
+                                    bool write_ring) const {
+  if (T <= 0 || H <= 0) return;
+  hrx_buffer_ref_t refs[5] = {
+      q_bf16_inout.ref(), kv_bf16_inout.ref(),
+      rope_cos_f32.ref(), rope_sin_f32.ref(),
+      win_kv_ring.ref(win_kv_off)};
+  struct __attribute__((packed)) C {
+    int32_t H, HD, start_pos, win_size, write_ring;
+  } c{H, HD, start_pos, win_size, write_ring ? 1 : 0};
+  const uint32_t gx = static_cast<uint32_t>((H + 31) / 32 + 1);
+  ctx.dispatch(mod_prefill_, kSymLoomQkvRopeWin,
+               gx, static_cast<uint32_t>(T), 1u,
+               refs, 5, &c, sizeof(c), 256u, 1u, 1u);
 }
 
 void Dsv41OpsHrx::sparse_attn_mqa_wmma(const htr::HrxContext& ctx,

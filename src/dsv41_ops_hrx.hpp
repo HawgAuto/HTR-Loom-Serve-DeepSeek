@@ -58,7 +58,7 @@ class Dsv41OpsHrx {
   // Fused mHC post + next-layer mixes projection (BF16 hc_fn) + Sinkhorn finish.
   // Safe in-place for out_h == res, post_out == cur_post, comb_out == cur_comb.
   // Caller must size part_mix >= max(T*24*8, 16*24*40) F32 and part_ss >= max(T*8, 16*40) F32.
-  void mhc_post_mixes_nt(const htr::HrxContext& ctx,
+  bool mhc_post_mixes_nt(const htr::HrxContext& ctx,
                          const htr::HrxBuffer& out_h,
                          const htr::HrxBuffer& pre_out,
                          const htr::HrxBuffer& post_out,
@@ -73,7 +73,10 @@ class Dsv41OpsHrx {
                          const htr::HrxBuffer& hc_scale,
                          const htr::HrxBuffer& hc_base,
                          int T, int D, float rms_eps, float hc_eps, int sinkhorn_iters,
-                         bool sub_is_f32) const;
+                         bool sub_is_f32 = false,
+                         const htr::HrxBuffer* fused_pre_in = nullptr,
+                         const htr::HrxBuffer* fused_out_x = nullptr,
+                         const htr::HrxBuffer* fused_norm_w = nullptr) const;
 
   void mhc_sinkhorn_finish(const htr::HrxContext& ctx,
                            const htr::HrxBuffer& pre_out,
@@ -263,7 +266,7 @@ class Dsv41OpsHrx {
                           int start_pos, int cr, int target_k, int is_blk8) const;
 
   // Pure-BF16 Sparse Attention (no FP8 AQ; caller applies Q-RoPE before & inv O-RoPE after).
-  void sparse_attn_off(const htr::HrxContext& ctx,
+  bool sparse_attn_off(const htr::HrxContext& ctx,
                        const htr::HrxBuffer& out_bf16, size_t out_off,
                        const htr::HrxBuffer& q_bf16, size_t q_off,
                        const htr::HrxBuffer& win_kv_bf16, int win_size, bool win_is_ring, int win_base_pos,
@@ -272,7 +275,9 @@ class Dsv41OpsHrx {
                        int T, int H, int D, int start_pos, float scale,
                        size_t win_kv_off = 0,
                        size_t comp_kv_off = 0,
-                       size_t cidx_off = 0) const;
+                       size_t cidx_off = 0,
+                       const htr::HrxBuffer* rope_cos_f32 = nullptr,
+                       const htr::HrxBuffer* rope_sin_f32 = nullptr) const;
 
   void sparse_attn(const htr::HrxContext& ctx,
                    const htr::HrxBuffer& out_bf16,
@@ -289,6 +294,9 @@ class Dsv41OpsHrx {
   bool has_loom_mqa_v5_bk16() const { return has_loom_mqa_v5_bk16_; }
   bool has_loom_mqa_v6_bk32() const { return has_loom_mqa_v6_bk32_; }
   bool has_loom_qkv_fused() const { return has_loom_qkv_fused_; }
+  bool has_loom_qkv_rope_win() const { return has_loom_qkv_rope_win_; }
+  bool has_loom_decode_attn_invrope() const { return has_loom_decode_attn_invrope_; }
+  bool has_loom_mhc_sk5_pre_par() const { return has_loom_mhc_sk5_pre_par_; }
 
   // Loom Wave32 WMMA BF16 sparse attention (H%32==0, D==512, rope_dim==0).
   // Enforces DeepInfer §3.2.2 SWA clamp: w_begin = max(pos - win_size + 1, win_base_pos, 0).
@@ -321,6 +329,15 @@ class Dsv41OpsHrx {
                            const htr::HrxBuffer& rope_cos_f32,
                            const htr::HrxBuffer& rope_sin_f32,
                            int T, int H, int HD, int start_pos, bool inverse = false, size_t q_off = 0) const;
+
+  void qkv_rope_win_loom(const htr::HrxContext& ctx,
+                         const htr::HrxBuffer& q_bf16_inout,
+                         const htr::HrxBuffer& kv_bf16_inout,
+                         const htr::HrxBuffer& rope_cos_f32,
+                         const htr::HrxBuffer& rope_sin_f32,
+                         const htr::HrxBuffer& win_kv_ring, size_t win_kv_off,
+                         int T, int H, int HD, int start_pos, int win_size,
+                         bool write_ring) const;
 
   void sparse_attn_mqa_wmma(const htr::HrxContext& ctx,
                             const htr::HrxBuffer& out_bf16, size_t out_off,
@@ -509,6 +526,9 @@ class Dsv41OpsHrx {
   mutable htr::HrxBuffer argmax_part_idx_;
   bool has_loom_snapshot_carry_ring_ = false;
   bool has_loom_qkv_fused_ = false;
+  bool has_loom_qkv_rope_win_ = false;
+  bool has_loom_decode_attn_invrope_ = false;
+  bool has_loom_mhc_sk5_pre_par_ = false;
   bool has_idx_wmma_ = false;
   htr::HrxModule mod_idx_loom_;
   bool has_loom_idx_scores_v2_ = false;
