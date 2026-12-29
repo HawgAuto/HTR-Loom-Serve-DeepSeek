@@ -1456,8 +1456,10 @@ void Dsv41Engine::ensure_graphs_slot0() {
   constexpr int K = Config::TOP_K;
 
   const bool use_fused_mhc = fused_mhc_enabled(ops_);
-  const bool lanes = !moe_streaming_ && (T >= 9);  // makes these steps up to 6% faster, and shorter ones slightly slower
-  if (lanes && !aux.b_lane_sh_gate) {
+  static const bool no_stream_lanes = env_flag_enabled("DSV41_NO_STREAM_LANES");
+  const bool stream_lanes = moe_streaming_ && !no_stream_lanes && ((T >= 2 && T <= 3) || T >= 9);
+  const bool lanes = (!moe_streaming_ && (T >= 9)) || stream_lanes;
+  if (!moe_streaming_ && lanes && !aux.b_lane_sh_gate) {
     const size_t rows = static_cast<size_t>(kMaxVerifyGraphT);
     aux.b_lane_rlogits = ctx_->alloc_buffer(rows * E * sizeof(float), false, false);
     aux.b_lane_sh_gate = ctx_->alloc_buffer(rows * INTER * sizeof(float), false, false);
@@ -1595,8 +1597,19 @@ void Dsv41Engine::ensure_graphs_slot0() {
                                                 lw.sh_w1, lw.sh_w3, lw.sh_w2.su, Config::SWIGLU_LIMIT);
               htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, T, false);
             } else {
-              htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
-              htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+              if (stream_lanes) {
+                ctx_->graph_lanes_begin();
+                ctx_->graph_lane(0);
+                htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
+                ctx_->graph_lane(1);
+                htr_.swap_partial();
+                htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+                htr_.swap_partial();
+                ctx_->graph_lanes_end();
+              } else {
+                htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
+                htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+              }
               static const bool no_swiglu_rht = env_flag_enabled("DSV41_NO_SWIGLU_RHT");
               if (!no_swiglu_rht && htr_.has_swiglu_rht128_f16() && T < 128 &&
                   lw.sh_w2.is_soa && (lw.sh_w2.k4 == 20 || lw.sh_w2.k4 == 16)) {
