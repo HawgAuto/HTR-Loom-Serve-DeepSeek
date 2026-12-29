@@ -6958,6 +6958,14 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     auto lf_now = []() { return std::chrono::steady_clock::now(); };
     auto lf_ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
 
+    struct PairRef { int32_t tok; float w; };
+    std::array<std::vector<PairRef>, E> exp_pairs;
+    for (auto& v : exp_pairs) v.reserve(static_cast<size_t>((S * K) / E + 32));
+    std::vector<int32_t> tok_map(static_cast<size_t>(S), -1);
+    std::vector<int32_t> touched_toks; touched_toks.reserve(static_cast<size_t>(S));
+    std::vector<std::array<int32_t, 6>> tok_pidx; tok_pidx.reserve(static_cast<size_t>(S));
+    std::vector<std::array<float, 6>>   tok_pw;   tok_pw.reserve(static_cast<size_t>(S));
+    std::vector<int32_t>                tok_pcnt; tok_pcnt.reserve(static_cast<size_t>(S));
     int cached_cids_pos = -1, cached_cids_tc = -1;
     // 1. Layer-First loop: ONE layer l = 0..19 at a time across ALL S tokens!
     for (int l = 0; l < 20; ++l) {
@@ -7049,8 +7057,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
 
       if (lf_prof) p_sub1_ms += lf_ms(t_s1_0, lf_now());
       // Sub-pass 2: Layer-First Routed MoE across ALL S tokens (each expert read <= ONCE!)
-      struct PairRef { int32_t tok; float w; };
-      std::array<std::vector<PairRef>, E> exp_pairs;
+      for (auto& v : exp_pairs) v.clear();
       for (int t = 0; t < S; ++t) {
         for (int k = 0; k < K; ++k) {
           const int le = sb_topk_idx[static_cast<size_t>(t) * K + k];
@@ -7079,11 +7086,6 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
 
       // Execute a subset of resident experts in compact batches (sum(pairs) <= max_batch_pairs)
       // and deterministically scatter-add into ffn_acc_sb (`F32 [S, 5120]`).
-      std::vector<int32_t> tok_map(static_cast<size_t>(S), -1);
-      std::vector<int32_t> touched_toks;
-      std::vector<std::array<int32_t, 6>> tok_pidx;
-      std::vector<std::array<float, 6>>   tok_pw;
-      std::vector<int32_t>                tok_pcnt;
 
       auto run_sb_expert_batch = [&](const std::vector<int>& local_eids) {
         const int max_grps = static_cast<int>(b_k3p_grp_e_.size() / sizeof(int32_t));
@@ -7099,6 +7101,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
 
           int ng = 0;
           int cur_p = 0;
+          int min_c = 1000000;
           int max_c = 0;
           touched_toks.clear();
           tok_pidx.clear();
@@ -7122,6 +7125,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
             ge[ng] = le;
             goff[ng] = cur_p;
             gcnt[ng] = take;
+            if (take < min_c) min_c = take;
             if (take > max_c) max_c = take;
             for (int j = 0; j < take; ++j) {
               const int32_t t = pv[static_cast<size_t>(pair_off + j)].tok;
@@ -7157,7 +7161,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
             htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_xrot_sb, b_moe_h_, b_moe_out_,
                                         b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
                                         b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
-                                        static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT);
+                                        static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT, min_c);
             ctx_->flush(); // overlap GPU k3p_moe_f16 with CPU scatter-add table packing!
             auto* stids = static_cast<int32_t*>(b_k3p_sc_tok_ids_.host_ptr());
             auto* stoff = static_cast<int32_t*>(b_k3p_sc_tok_off_.host_ptr());
@@ -7203,6 +7207,9 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         std::vector<int> hit_locals;
         hit_locals.reserve(hit_reqs.size());
         for (const auto& r : hit_reqs) hit_locals.push_back(r.expert_id % E);
+        std::sort(hit_locals.begin(), hit_locals.end(), [&](int a, int b) {
+          return exp_pairs[static_cast<size_t>(a)].size() > exp_pairs[static_cast<size_t>(b)].size();
+        });
         run_sb_expert_batch(hit_locals);
         expert_cache_.unpin_slots(hit_reqs);
         if (lf_prof) p_hits_ms += lf_ms(th0, lf_now());
