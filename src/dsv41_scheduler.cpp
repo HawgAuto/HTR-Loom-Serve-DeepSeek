@@ -1,5 +1,6 @@
 #include "dsv41_scheduler.hpp"
 #include "dsv41_dspark.hpp"
+#include "dsv41_mode_b1_ext.hpp"
 #include "philox_gumbel.hpp"
 
 #include <algorithm>
@@ -341,6 +342,43 @@ std::atomic<float> g_dspark_conf_thresh{-1e9f};  // disabled by default; PAV han
 std::atomic<bool> g_pav_enabled{true};
 std::atomic<float> g_pav_min_prob{0.22f};
 std::atomic<int> g_dspark_max_batch{4};           // B=4, K=3 -> T=16 sweet spot
+CrystalDraftDsv41Runtime& global_crystal_drafter() {
+  static CrystalDraftDsv41Runtime rt;
+  static bool initialized = false;
+  if (!initialized) {
+    initialized = true;
+    if (const char* p = std::getenv("DSV41_CRYSTAL_DRAFT_BIN"); p && *p) {
+      if (rt.load(p)) {
+        std::fprintf(stderr, "[Dsv41Scheduler] Loaded Crystal-Draft-DSV41 binary: %s (v_short=%d, n_mask=%d)\n",
+                     p, rt.v_short(), rt.n_mask());
+      } else {
+        std::fprintf(stderr, "[Dsv41Scheduler] WARNING: Failed to load Crystal-Draft-DSV41: %s\n", p);
+      }
+    }
+  }
+  return rt;
+}
+
+bool engram_draft_prefetch_enabled() {
+  const char* e = std::getenv("DSV41_ENGRAM_DRAFT_PREFETCH");
+  return !(e && std::atoi(e) == 0);
+}
+
+bool crystal_mode_b1_b2_enabled() {
+  const char* e = std::getenv("DSV41_MODE_B1_EXT");
+  return e && std::atoi(e) != 0 && global_crystal_drafter().ready();
+}
+
+bool crystal_engram_prefetch_only_enabled() {
+  const char* e = std::getenv("DSV41_ENGRAM_CRYSTAL_PREFETCH");
+  return e && std::atoi(e) != 0 && global_crystal_drafter().ready();
+}
+
+float crystal_min_radius_cfg() {
+  const char* e = std::getenv("DSV41_CRYSTAL_MIN_RADIUS");
+  return (e && *e) ? static_cast<float>(std::atof(e)) : 0.0f;
+}
+
 std::atomic<int> g_admit_coalesce_ms{5};
 std::atomic<int> g_admit_coalesce_max_ms{30};
 
@@ -453,6 +491,19 @@ HealthSnapshot Dsv41Scheduler::health() const {
   h.dspark_ready = eng_.dspark_ready();
   h.graph_enabled = eng_.graph_enabled();
   h.engram_ready = eng_.engram_ready();
+  h.engram_lru_hits = eng_.engram_lru_hits();
+  h.engram_lru_misses = eng_.engram_lru_misses();
+  {
+    auto& tel = CrystalDraftTelemetry::get();
+    h.engram_draft_prefetches = tel.engram_draft_prefetches.load(std::memory_order_relaxed);
+    h.crystal_draft_calls = tel.crystal_draft_calls.load(std::memory_order_relaxed);
+    const uint64_t us_tot = tel.crystal_draft_us_total.load(std::memory_order_relaxed);
+    h.crystal_draft_mean_us = h.crystal_draft_calls ? (static_cast<double>(us_tot) / static_cast<double>(h.crystal_draft_calls)) : 0.0;
+    h.crystal_mode_b1_extensions = tel.mode_b1_extensions.load(std::memory_order_relaxed);
+    h.crystal_mode_b2_grafts = tel.mode_b2_grafts.load(std::memory_order_relaxed);
+    h.crystal_mode_b2_nodes_added = tel.mode_b2_nodes_added.load(std::memory_order_relaxed);
+    h.crystal_draft_ready = global_crystal_drafter().ready();
+  }
   h.vision_ready = eng_.vision_ready();
   h.vision_resident = eng_.vision_resident();
   h.prefix_cache_mib = prefix_cache_mib_;
@@ -885,6 +936,11 @@ GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const Tok
     return true;
   };
   job->stats.prompt_tokens = static_cast<int>(req.prompt_ids.size());
+  {
+    const size_t pn = req.prompt_ids.size();
+    const size_t st = (pn > 8) ? (pn - 8) : 0;
+    for (size_t i = st; i < pn; ++i) job->push_recent(req.prompt_ids[i]);
+  }
   job->sp.temperature = req.temperature;
   job->sp.top_p = req.top_p;
   job->sp.top_k = req.top_k;
@@ -1107,6 +1163,7 @@ void Dsv41Scheduler::apply_job_logit_modifiers(const std::shared_ptr<Job>& job, 
 }
 
 bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
+  job->push_recent(tok);
   if (is_cancelled(job)) {
     finish_job(job, "abort");
     return false;
@@ -1513,6 +1570,27 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   const int K = std::min(max_depth, 5);
   int eff_budget = std::clamp(budget, 2, 16);
 
+  CrystalDraftResult crys_res{};
+  const bool use_crys_tree = crystal_mode_b1_b2_enabled();
+  const bool use_crys_pf = use_crys_tree || crystal_engram_prefetch_only_enabled();
+  if (use_crys_pf) {
+    crys_res = global_crystal_drafter().draft(job->recent_toks.data(), job->recent_len);
+  }
+  if (engram_draft_prefetch_enabled() && eng_.engram_ready()) {
+    if (crys_res.n_mask > 0) {
+      eng_.prefetch_engram_drafts(job->slot, job->next_tok, crys_res.tokens.data(), crys_res.n_mask);
+      CrystalDraftTelemetry::get().engram_draft_prefetches.fetch_add(1, std::memory_order_relaxed);
+    } else if (job->sam) {
+      std::vector<int32_t> pf_toks;
+      int mlen = 0;
+      const int n_pf = job->sam->propose(6, 2, pf_toks, &mlen);
+      if (n_pf > 0) {
+        eng_.prefetch_engram_drafts(job->slot, job->next_tok, pf_toks.data(), n_pf);
+        CrystalDraftTelemetry::get().engram_draft_prefetches.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+
   const bool is_prob = job->is_prob();
   htr::SamplingParams sp_draft = job->sp;
   if (is_prob) {
@@ -1610,6 +1688,17 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
     }
   }
 
+  if (use_crys_tree && crys_res.n_mask > 0 && T < 16) {
+    const int tree_room_d = std::min(10, std::max(K, std::min(10, max_depth + 3)));
+    (void)ModeB1B2Graft::graft_into_tree(
+        t_tokens, t_parents, t_depths, T, crys_res,
+        /*max_T=*/16, /*max_depth=*/tree_room_d, /*min_radius=*/crystal_min_radius_cfg());
+  }
+  int max_tree_depth = K;
+  for (int u = 1; u < T; ++u) {
+    if (t_depths[u] > max_tree_depth) max_tree_depth = t_depths[u];
+  }
+
   logits_t.resize(static_cast<size_t>(T) * V);
   eng_.verify_tree_slot(job->slot, t_tokens, t_parents, t_depths, T, logits_t.data());
 
@@ -1620,7 +1709,7 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   int32_t final_tok = 0;
   bool alive = true;
 
-  for (int step = 0; step <= K; ++step) {
+  for (int step = 0; step <= max_tree_depth; ++step) {
     path_nodes[L++] = cur;
     float* row = logits_t.data() + static_cast<size_t>(cur) * V;
     if (job->has_penalties || !job->req.parallel_tool_calls) {
@@ -2377,6 +2466,15 @@ void Dsv41Scheduler::worker_loop() {
         if (got > 0) {
           w_drafts.resize(static_cast<size_t>(got));
           w_dconf.resize(static_cast<size_t>(got));
+          if (crystal_mode_b1_b2_enabled()) {
+            const auto crys_lin = global_crystal_drafter().draft(job->recent_toks.data(), job->recent_len);
+            (void)ModeB1B2Graft::extend_linear(
+                w_drafts, w_dconf, crys_lin, room, /*min_prefix_agree=*/1, crystal_min_radius_cfg());
+          }
+          if (engram_draft_prefetch_enabled() && eng_.engram_ready()) {
+            eng_.prefetch_engram_drafts(job->slot, job->next_tok, w_drafts.data(), static_cast<int>(w_drafts.size()));
+            CrystalDraftTelemetry::get().engram_draft_prefetches.fetch_add(1, std::memory_order_relaxed);
+          }
           did_spec = true;
         }
       }

@@ -225,6 +225,9 @@ class Dsv41Engine {
   int max_seqs() const { return max_seqs_; }
   int max_seq_len() const { return opts_.max_seq_len; }
   bool engram_ready() const { return engram_.ready(); }
+  uint64_t engram_lru_hits() const { return engram_.lru_hits(); }
+  uint64_t engram_lru_misses() const { return engram_.lru_misses(); }
+  void prefetch_engram_drafts(int slot, int32_t cur_tok, const int32_t* drafts, int n_drafts);
   bool vision_ready() const { return vision_ && vision_->ready(); }
   bool vision_resident() const { return vision_ && vision_->is_resident(); }
   bool dspark_ready() const;

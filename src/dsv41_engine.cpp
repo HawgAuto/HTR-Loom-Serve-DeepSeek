@@ -1378,6 +1378,30 @@ void Dsv41Engine::push_slot_engram_hist(int slot, const int32_t* tokens, int T) 
   }
 }
 
+void Dsv41Engine::prefetch_engram_drafts(int slot, int32_t cur_tok,
+                                         const int32_t* drafts, int n_drafts) {
+  if (!engram_.ready() || slot < 0 || slot >= max_seqs_) return;
+  const auto& hist = slots_[static_cast<size_t>(slot)].engram_hist;
+  const int n_d = std::clamp(n_drafts, 0, 12);
+  std::array<int64_t, 4> cur_tail{-1, -1, -1, -1};
+  const size_t hn = hist.size();
+  for (size_t k = 0; k < 3 && k < hn; ++k) {
+    cur_tail[k + 1] = hist[hn - 1 - k];
+  }
+  cur_tail[0] = engram_.compress_token(cur_tok);
+  std::array<std::array<int64_t, 4>, 16> tails{};
+  int cnt = 0;
+  tails[static_cast<size_t>(cnt++)] = cur_tail;
+  for (int i = 0; i < n_d && drafts != nullptr; ++i) {
+    std::array<int64_t, 4> nxt{
+        engram_.compress_token(drafts[i]),
+        cur_tail[0], cur_tail[1], cur_tail[2]};
+    tails[static_cast<size_t>(cnt++)] = nxt;
+    cur_tail = nxt;
+  }
+  engram_.prefetch_hint(tails.data(), cnt);
+}
+
 void Dsv41Engine::ensure_graphs_slot0() {
   auto& aux = get_aux(this);
   const int T = aux.pending_graph_t;
