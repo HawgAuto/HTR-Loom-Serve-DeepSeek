@@ -56,7 +56,7 @@ class HtrExpertCache {
   struct Options {
     double cache_gib = 0.0;       // 0 = auto-size from MemAvailable - headroom_gib
     double headroom_gib = 6.0;    // OS/transient safety margin when cache_gib == 0
-    float pool_a_frac = 0.54f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
+    float pool_a_frac = 0.55f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
     int num_slots_a = 0;          // Optional explicit Pool A slot override (tests)
     int num_slots_b = 0;          // Optional explicit Pool B slot override (tests)
     int io_qd = 64;
@@ -293,6 +293,7 @@ class HtrExpertCache {
   bool consume_a1out_locked(int eid);
   void s3_detach_locked(int sid);
   void s3_attach_locked(int sid, uint8_t q, uint8_t freq);
+  void hyp_touch_locked(int sid, int eid, bool bump_freq);
   void s3_record_ghost_locked(uint8_t pool_id, int eid);
   bool s3_consume_ghost_locked(int eid);
   void seed_hot_l20_l39_from_routing_stats(const std::string& model_dir);
@@ -348,8 +349,17 @@ class HtrExpertCache {
   std::array<uint8_t, kMaxExperts> a1out_present_;
   int a1out_pos_ = 0;
   float a1_target_frac_ = 0.20f;
-  bool use_s3fifo_ = true;
+  bool use_eb_hyp_ = true;
+  bool use_s3fifo_ = false;
   float s3_small_frac_ = 0.16f;
+  float hyp_prior_w_ = 1.5f;
+  float hyp_decay_ = 0.9998f;
+  double hyp_scale_ = 1.0;
+  int32_t hyp_step_ = 0;
+  std::array<float, kMaxExperts> hyp_prior_{};
+  std::array<float, kMaxExperts> hyp_global_freq_{};
+  std::vector<float> hyp_slot_f_;
+  std::vector<int32_t> hyp_slot_lt_;
   std::deque<S3Entry> s3_small_q_[2];
   std::deque<S3Entry> s3_main_q_[2];
   std::deque<S3Entry> s3_dem_q_[2];
