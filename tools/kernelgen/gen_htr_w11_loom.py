@@ -184,12 +184,15 @@ class Emitter:
         self.insn(f"{r2} = v_sub_f32 {a}, {c}")
         self.insn(f"{r3} = v_sub_f32 {b}, {d}")
         cur = [r0, r1, r2, r3]
+        dpp_ctrls = {1: 353, 2: 354, 4: 356, 8: 360}
         for sh_bit, stride in enumerate([1, 2, 4, 8, 16]):
-            cm = self.v_mov(stride, f"cm{stride}")
-            xl = self.tmp("xl")
-            xa = self.tmp("xa")
-            self.insn(f"{xl} = v_xor_b32 {lane}, {cm}")
-            self.insn(f"{xa} = v_lshlrev_b32_src0_inline {xl}, 2")
+            dpp = dpp_ctrls.get(stride)
+            if dpp is None:
+                cm = self.v_mov(stride, f"cm{stride}")
+                xl = self.tmp("xl")
+                xa = self.tmp("xa")
+                self.insn(f"{xl} = v_xor_b32 {lane}, {cm}")
+                self.insn(f"{xa} = v_lshlrev_b32_src0_inline {xl}, 2")
             if sh_bit == 0:
                 up = self.tmp("up")
                 self.insn(f"{up} = v_and_b32_src0_inline {lane}, 1")
@@ -205,7 +208,10 @@ class Emitter:
                 o = self.tmp("fo")
                 vs = self.tmp("fvs")
                 n = self.tmp("fn")
-                self.insn(f"{o} = ds_bpermute_b32 {xa}, {cur[j]}")
+                if dpp is not None:
+                    self.insn(f"{o} = v_mov_b32_dpp16 {cur[j]} {{dpp_ctrl = {dpp}}}")
+                else:
+                    self.insn(f"{o} = ds_bpermute_b32 {xa}, {cur[j]}")
                 self.insn(f"{vs} = v_xor_b32 {cur[j]}, {sg}")
                 self.insn(f"{n} = v_add_f32 {o}, {vs}")
                 nxt.append(n)
