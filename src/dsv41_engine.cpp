@@ -1,3 +1,4 @@
+#include <optional>
 #include <filesystem>
 #include "dsv41_engine.hpp"
 #include "dsv41_dspark.hpp"
@@ -180,7 +181,8 @@ inline void dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& 
                                  size_t win_kv_off = 0,
                                  size_t comp_kv_off = 0,
                                  size_t cidx_off = 0,
-                                 bool ced_clamp = false) {
+                                 bool ced_clamp = false,
+                                 int n_comp_slots = 0) {
   // DeepInfer #1 / §3.2.2 CED tail SWA clamp: when ced_clamp is set,
   // use Loom sparse attention which clamps w_begin = max(pos - W + 1, win_base_pos, 0).
   const bool use_loom_cr2 = loom_attn_cr2_enabled() && !ced_clamp &&
@@ -197,7 +199,7 @@ inline void dispatch_sparse_attn(const Dsv41OpsHrx& ops, const htr::HrxContext& 
   } else if (T >= 2 && ops.has_loom_mqa_v6_bk32() && !mqa_wmma_disabled() && H == 64 && D == 512) {
     ops.sparse_attn_mqa_wmma_v2(ctx, out_bf16, 0, q_bf16, 0, win_kv_bf16, win_size, win_is_ring, win_base_pos,
                                 comp_kv_nvfp4, comp_idxs_i32, cidx_off, n_comp_sel, attn_sink_f32, nullptr, nullptr,
-                                T, H, D, /*rope_dim=*/0, start_pos, scale, 0, 0, win_kv_off, comp_kv_off);
+                                T, H, D, /*rope_dim=*/0, start_pos, scale, 0, 0, win_kv_off, comp_kv_off, false, n_comp_slots);
   } else if (ops.has_mqa_wmma() && !mqa_wmma_disabled() && T >= mqa_wmma_min_t() &&
       (H % 64 == 0) && D == 512 && (!win_is_ring || ((win_size & (win_size - 1)) == 0))) {
     // rope_dim=0: pure BF16 attention (no fused Q/O RoPE or FP8 AQ); caller handles RoPE.
@@ -404,10 +406,19 @@ struct EngineAux {
   bool has_w6_fill_cids = false;
   htr::HrxBuffer b_rope_cos_f32[2];
   htr::HrxBuffer b_rope_sin_f32[2];
+  int rope_table_cap = 0;
+  int full_rope_need = 0;
   htr::HrxBuffer b_batch_pos;
   // Large contexts have no full RoPE tables, so decode_batch fills one row per sequence here (b_batch_pos is then 0, 1, ...).
   htr::HrxBuffer b_batch_cos_f32[2], b_batch_sin_f32[2];
-  bool has_rope_tables() const { return b_rope_cos_f32[0] && b_rope_sin_f32[0] && b_rope_cos_f32[1] && b_rope_sin_f32[1]; }
+  bool has_rope_tables() const {
+    return full_rope_need > 0 && rope_table_cap >= full_rope_need &&
+           b_rope_cos_f32[0] && b_rope_sin_f32[0] && b_rope_cos_f32[1] && b_rope_sin_f32[1];
+  }
+  bool has_rope_range(int end_pos) const {
+    return end_pos > 0 && end_pos <= rope_table_cap &&
+           b_rope_cos_f32[0] && b_rope_sin_f32[0] && b_rope_cos_f32[1] && b_rope_sin_f32[1];
+  }
   htr::HrxBuffer b_batch_attn_meta; // [NUM_LAYERS, max_seqs_, 4] I32 (host-mapped)
   htr::HrxBuffer b_ragged_seqs;     // [NUM_LAYERS, max_seqs_] RaggedSeq (host-mapped)
   htr::HrxBuffer b_batch_tok_meta;  // [max_seqs_] BatchTokMeta (64 B each, host-mapped)
@@ -852,14 +863,19 @@ void Dsv41Engine::init_rope_freqs() {
       }
       hf[i] = freq;
     }
-    // Table-free FP64-turns RoPE (512 B total vs 512 MiB @ 1M; 0/704 BF16 flips).
-    // Default ON when max_seq_len >= 128K (override via DSV41_ROPE_CW=0|1).
+    // Table-free FP64-turns RoPE for >64K multi-seq decode, while keeping a compact 64K-pos
+    // (32 MiB total) table so fused Q/O RoPE + MQA-BF16 + AO/OA padding stay active at 1M ctx!
+    // Explicit DSV41_ROPE_CW=1 disables all RoPE tables; DSV41_ROPE_CW=0 forces full max_seq_len.
     const char* rope_cw_env = std::getenv("DSV41_ROPE_CW");
-    const bool rope_cw = (rope_cw_env && *rope_cw_env)
-                             ? (rope_cw_env[0] != '0')
-                             : (opts_.max_seq_len >= 131072);
-    if (aux.has_batch_rope && !rope_cw) {
-      const int n_pos = std::max(1, opts_.max_seq_len);
+    const bool explicit_cw_on  = (rope_cw_env && *rope_cw_env && rope_cw_env[0] != '0');
+    const bool explicit_cw_off = (rope_cw_env && *rope_cw_env && rope_cw_env[0] == '0');
+    const char* cap_env = std::getenv("DSV41_ROPE_TABLE_CAP");
+    const int def_cap = (cap_env && *cap_env) ? std::max(0, std::atoi(cap_env)) : 65536;
+    const int full_n = std::max(1, opts_.max_seq_len);
+    const int n_pos = explicit_cw_on ? 0 : (explicit_cw_off || full_n < 131072 ? full_n : std::min(full_n, def_cap));
+    aux.full_rope_need = full_n;
+    aux.rope_table_cap = aux.has_batch_rope ? n_pos : 0;
+    if (aux.has_batch_rope && n_pos > 0) {
       const size_t tab_bytes =
           std::max<size_t>(64, static_cast<size_t>(n_pos) * kHalf * sizeof(float));
       aux.b_rope_cos_f32[idx] = ctx_->alloc_buffer(tab_bytes, true, true);
@@ -879,11 +895,11 @@ void Dsv41Engine::init_rope_freqs() {
     } else {
       aux.b_rope_cos_f32[idx].reset();
       aux.b_rope_sin_f32[idx].reset();
-      if (aux.has_batch_rope) {
-        const size_t bytes = static_cast<size_t>(kMaxBatchGraphB) * kHalf * sizeof(float);
-        aux.b_batch_cos_f32[idx] = ctx_->alloc_buffer(bytes, true, true);
-        aux.b_batch_sin_f32[idx] = ctx_->alloc_buffer(bytes, true, true);
-      }
+    }
+    if (aux.has_batch_rope && n_pos < full_n) {
+      const size_t bytes = static_cast<size_t>(kMaxBatchGraphB) * kHalf * sizeof(float);
+      aux.b_batch_cos_f32[idx] = ctx_->alloc_buffer(bytes, true, true);
+      aux.b_batch_sin_f32[idx] = ctx_->alloc_buffer(bytes, true, true);
     }
   };
   build(0, Config::ROPE_THETA, false);
@@ -968,7 +984,9 @@ void Dsv41Engine::alloc_runtime_buffers() {
   else if (strip_cap >= 32) strip_cap = 32;
   else strip_cap = std::max<size_t>(1, strip_cap);
   const size_t idx_t = std::min(T, strip_cap);
+  const size_t idx_q_t = std::min<size_t>(T, std::max<size_t>(idx_t, 512u));
   idx_strip_ = static_cast<int>(std::max<size_t>(1, idx_t));
+  idx_q_cap_ = static_cast<int>(std::max<size_t>(1, idx_q_t));
   const size_t cb_stride = static_cast<size_t>((max_comp_cap_ + 63) >> 6);
   const bool lean_moe = htr_.moe_one_pass(weights_.layer(0).moe);
   // MoE on the packed weights runs a whole prefill chunk in one pass (up to 16384 tokens), so its scratch must hold
@@ -1062,8 +1080,8 @@ void Dsv41Engine::alloc_runtime_buffers() {
   add_item(b_comp_kv_f32_, T * HD * sizeof(float), 7, 16);
   add_item(b_comp_sc_f32_, T * HD * sizeof(float), 7, 16);
   add_item(b_idx_k_tmp_,   T * Config::INDEX_HEAD_DIM * sizeof(uint16_t), 9, 16);
-  add_item(b_idx_q_,       idx_t * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * sizeof(uint16_t), 10, 16);
-  add_item(b_idx_w_,       idx_t * Config::INDEX_N_HEADS * sizeof(float), 10, 16);
+  add_item(b_idx_q_,       idx_q_t * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * sizeof(uint16_t), 10, 16);
+  add_item(b_idx_w_,       idx_q_t * Config::INDEX_N_HEADS * sizeof(float), 10, 16);
   // Keep b_idx_scores_ aliased in b_arena_ when <= 136 MiB (includes 1M strip=32 at 128.0 MiB).
   if (idx_scores_bytes <= (136u << 20)) {
     add_item(b_idx_scores_, idx_scores_bytes, 11, 16);
@@ -1940,7 +1958,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   const bool can_fused_rope =
       !no_fused_qkv_rope && !hook && !use_g && T > kMaxVerifyGraphT &&
       ops_.has_loom_qkv_fused() &&
-      aux.has_batch_rope && aux.b_rope_cos_f32[rope_idx] && aux.b_rope_sin_f32[rope_idx] &&
+      aux.has_batch_rope && aux.has_rope_range(start_pos + T) &&
       Config::ROPE_DIM == 64 && HD == 512 && (H % 2 == 0);
   const bool is_case_c = (T > 1 && !skip_l20_comp_write && start_pos > 0);
   bool kv_ring_written = false;
@@ -1952,7 +1970,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   const bool use_attn_opt_qrope =
       !no_attn_opt_fb && can_fused_rope &&
       T >= 16 && (allow_attn_opt_ced || !skip_l20_comp_write) && !may_use_ced_clamp && ops_.has_attn_opt() &&
-      aux.has_batch_rope && aux.b_rope_cos_f32[rope_idx] && aux.b_rope_sin_f32[rope_idx] &&
+      aux.has_batch_rope && aux.has_rope_range(start_pos + T) &&
       Config::ROPE_DIM == 64 && HD == 512 && (H % 64 == 0);
   if (can_fused_rope) {
     if (!use_attn_opt_qrope) {
@@ -2145,11 +2163,26 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
         comp_idx_ptr = &b_comp_idxs_;
         if (lw.has_indexer) {
           if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
-          const int kIdxStrip = std::max(1, idx_strip_);
           const bool cm_active =
               (comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
           const bool use_cm = cm_active && (l > Config::CANDIDATE_SOURCE_LAYER);
           const bool make_cm = cm_active && (l == Config::CANDIDATE_SOURCE_LAYER);
+          static const bool no_dyn_idx_strip = env_flag_enabled("DSV41_NO_DYN_IDX_STRIP");
+          static const bool no_bmw_chk = env_flag_enabled("DSV41_NO_BMW");
+          static const int bmw_min_chk = []() {
+            const char* e = std::getenv("DSV41_BMW_MIN_LEN");
+            return (e && *e) ? std::atoi(e) : 16384;
+          }();
+          const int min_bmw_chk = make_cm ? std::max(bmw_min_chk, 32768) : bmw_min_chk;
+          const bool may_bmw = !no_bmw_chk && !use_cm && ops_.has_idx_bmw() && comp_len >= min_bmw_chk;
+          int kIdxStrip = std::max(1, idx_strip_);
+          if (!no_dyn_idx_strip && !use_cm && !make_cm && !may_bmw && comp_len > 0 && idx_q_cap_ > kIdxStrip) {
+            const int max_ts_scores = static_cast<int>(
+                b_idx_scores_.size() / (static_cast<size_t>(comp_len) * sizeof(float)));
+            int dyn_ts = std::min({T, idx_q_cap_, max_ts_scores});
+            if (dyn_ts >= 64) dyn_ts = (dyn_ts / 64) * 64;
+            if (dyn_ts > kIdxStrip) kIdxStrip = dyn_ts;
+          }
           const bool need_full_cm = cm_active && (T > kIdxStrip);
           const size_t cb_stride = static_cast<size_t>((max_comp_cap_ + 63) >> 6);
           if (need_full_cm && !aux.b_cand_mask_full) {
@@ -2276,7 +2309,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                          *attn_win_buf, Config::SLIDING_WINDOW, attn_win_is_ring, attn_win_base_pos,
                          comp_kv_ptr, comp_idx_ptr, n_comp_sel,
                          lw.attn_sink, T, H, HD, start_pos, attn_scale,
-                         attn_win_off, comp_slot_off, 0, attn_ced_clamp);
+                         attn_win_off, comp_slot_off, 0, attn_ced_clamp, comp_len_for_attn);
   }
   if (!fuse_inv_rope_woa) {
     if (can_fused_rope) {
@@ -3314,7 +3347,7 @@ void Dsv41Engine::prefill_slot_from_prefix(int slot, const int32_t* tokens, int 
       l39_shortcut_ && !dspark_ready() && weights_.head().valid() &&
       n_layers == Config::NUM_LAYERS && tail_t > 1 &&
       fused_mhc_enabled(ops_) && ops_.has_loom_qkv_fused() &&
-      aux.has_batch_rope && aux.b_rope_cos_f32[1] && aux.b_rope_sin_f32[1] &&
+      aux.has_batch_rope && aux.has_rope_range(tail_start + tail_t) &&
       Config::engram_idx(Config::NUM_LAYERS - 1) < 0 &&
       !weights_.layer(Config::NUM_LAYERS - 1).has_indexer;
   if (LayerProf::get().enabled) LayerProf::get().reset(tail_t);
@@ -7269,26 +7302,46 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     } else {
       push_slot_engram_hist(slot, tokens + sb_pos, S);
     }
-    for (int mc = 0; mc < S; mc += ub) {
-      const int tc = std::min(ub, S - mc);
-      weights_.embed().gather_hc_bf16(tokens + sb_pos + mc, tc, Config::HC_MULT,
-                                      static_cast<uint16_t*>(b_h_.host_ptr()));
+    static const bool no_lf_zerocopy = env_flag_enabled("DSV41_NO_LF_ZEROCOPY");
+    if (!no_lf_zerocopy && arena.host_ptr() != nullptr) {
+      // Zero-copy embed directly into host-mapped UMA arena (saves 19.7 GB/20L + 12 syncs!)
+      ctx_->sync();
+      auto* h_base = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(arena.host_ptr()) + off_h);
+      weights_.embed().gather_hc_bf16(tokens + sb_pos, S, Config::HC_MULT, h_base);
       if (aux.vl_active && aux.vl_row_ptrs) {
-        auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
-        for (int t = 0; t < tc; ++t) {
-          const int p = sb_pos + mc + t;
+        for (int t = 0; t < S; ++t) {
+          const int p = sb_pos + t;
           if (p >= 0 && p < aux.vl_total_len && aux.vl_row_ptrs[p] != nullptr) {
             const uint16_t* row = aux.vl_row_ptrs[p];
             for (int m = 0; m < Config::HC_MULT; ++m) {
-              std::memcpy(h_dst + (static_cast<size_t>(t) * Config::HC_MULT + m) * D,
+              std::memcpy(h_base + (static_cast<size_t>(t) * Config::HC_MULT + m) * D,
                           row, static_cast<size_t>(D) * sizeof(uint16_t));
             }
           }
         }
       }
-      ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes,
-                     static_cast<size_t>(tc) * kRowBytes);
-      ctx_->sync(); // MUST complete D2D before next mc overwrites host-mapped b_h_!
+    } else {
+      for (int mc = 0; mc < S; mc += ub) {
+        const int tc = std::min(ub, S - mc);
+        weights_.embed().gather_hc_bf16(tokens + sb_pos + mc, tc, Config::HC_MULT,
+                                        static_cast<uint16_t*>(b_h_.host_ptr()));
+        if (aux.vl_active && aux.vl_row_ptrs) {
+          auto* h_dst = static_cast<uint16_t*>(b_h_.host_ptr());
+          for (int t = 0; t < tc; ++t) {
+            const int p = sb_pos + mc + t;
+            if (p >= 0 && p < aux.vl_total_len && aux.vl_row_ptrs[p] != nullptr) {
+              const uint16_t* row = aux.vl_row_ptrs[p];
+              for (int m = 0; m < Config::HC_MULT; ++m) {
+                std::memcpy(h_dst + (static_cast<size_t>(t) * Config::HC_MULT + m) * D,
+                            row, static_cast<size_t>(D) * sizeof(uint16_t));
+              }
+            }
+          }
+        }
+        ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes,
+                       static_cast<size_t>(tc) * kRowBytes);
+        ctx_->sync(); // MUST complete D2D before next mc overwrites host-mapped b_h_!
+      }
     }
 
     std::vector<int32_t> sb_topk_idx(static_cast<size_t>(S) * K);
@@ -7324,6 +7377,19 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
       mc_steps.push_back({mc, tc, hit_ckpt});
       mc += tc;
     }
+
+    // Submit queued GPU dispatches periodically so the GPU starts executing mc 0 immediately
+    // while the CPU queues mc 1..N (recovers ~2.3 s/24K of HRX queue-batching stall!).
+    static const int lf_flush_every = []() {
+      const char* e = std::getenv("DSV41_LF_FLUSH_EVERY");
+      return (e && *e) ? std::max(0, std::atoi(e)) : 8;
+    }();
+    struct LfSubmitGuard {
+      const htr::HrxContext& c;
+      int n;
+      LfSubmitGuard(const htr::HrxContext& ctx, int every) : c(ctx), n(every) { if (n > 0) c.set_flush_every(n); }
+      ~LfSubmitGuard() { if (n > 0) c.set_flush_every(0); }
+    } lf_submit(*ctx_, lf_flush_every);
 
     // 1. Layer-First loop: ONE layer l = 0..19 at a time across ALL S tokens!
     for (int l = 0; l < 20; ++l) {
@@ -7400,12 +7466,6 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
               static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
           engram_.start_read_batch_layer_async(ei, tails_mc.data(), tc);
         }
-        ctx_->copy_d2d(arena, off_h + static_cast<size_t>(mc) * kRowBytes,
-                       b_h_, 0, static_cast<size_t>(tc) * kRowBytes);
-        if (l > 0) {
-          ctx_->copy_d2d(arena, off_pre + static_cast<size_t>(mc) * kPreBytes,
-                         b_mhc_pre_, 0, static_cast<size_t>(tc) * kPreBytes);
-        }
         // Prepare causal cids for cr=2 only when this layer uses cr=2 (and skip redundant CPU refills!)
         const int cr_l = Config::compress_ratio(l);
         aux.prefill_cids_cr2_ready = false;
@@ -7435,35 +7495,70 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
           aux.prefill_cids_cr2_ready = true;
         }
         const bool need_cids_save = (cr_l > 0 && comp_len2 > Config::INDEX_TOPK);
-        if (need_cids_save && !Config::is_index_source(l)) {
-          ctx_->copy_d2d(arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
-                         b_comp_idxs_, 0, static_cast<size_t>(tc) * kCidsBytes);
-        }
-        forward_layer_slot(slot, l, tc, pos_mc, /*use_engram_stage=*/false, {},
-                           /*skip_l20_comp_write=*/false, /*stop_before_moe=*/true);
-        aux.prefill_eng_in_override = nullptr;
-        if (need_cids_save && Config::is_index_source(l)) {
-          ctx_->copy_d2d(b_comp_idxs_, 0, arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
-                         static_cast<size_t>(tc) * kCidsBytes);
-        }
+        const bool use_zc = !no_lf_zerocopy && ((mc & 1) == 0);
+        if (use_zc) {
+          // Zero-copy Sub-pass 1: run forward_layer_slot directly on arena super-block slices!
+          // Eliminates ~53 GB of copy_d2d + 1,920 SDMA blits across 20 layers at 24.7K!
+          struct BufSwapGuard {
+            htr::HrxBuffer* ptr;
+            htr::HrxBuffer saved;
+            BufSwapGuard(htr::HrxBuffer& target, htr::HrxBuffer slice)
+                : ptr(&target), saved(std::move(target)) { target = std::move(slice); }
+            ~BufSwapGuard() { if (ptr) *ptr = std::move(saved); }
+          };
+          BufSwapGuard g_h(b_h_, arena.alias_slice(off_h + static_cast<size_t>(mc) * kRowBytes, static_cast<size_t>(tc) * kRowBytes));
+          BufSwapGuard g_pre(b_mhc_pre_, arena.alias_slice(off_pre + static_cast<size_t>(mc) * kPreBytes, static_cast<size_t>(tc) * kPreBytes));
+          BufSwapGuard g_post(b_mhc_post_, arena.alias_slice(off_post + static_cast<size_t>(mc) * kPostBytes, static_cast<size_t>(tc) * kPostBytes));
+          BufSwapGuard g_comb(b_mhc_comb_, arena.alias_slice(off_comb + static_cast<size_t>(mc) * kCombBytes, static_cast<size_t>(tc) * kCombBytes));
+          BufSwapGuard g_acc(b_ffn_acc_, arena.alias_slice(off_acc + static_cast<size_t>(mc) * kAccBytes, static_cast<size_t>(tc) * kAccBytes));
+          BufSwapGuard g_tidx(b_topk_idx_, arena.alias_slice(off_tidx + static_cast<size_t>(mc) * kTopkIdxBytes, static_cast<size_t>(tc) * kTopkIdxBytes));
+          BufSwapGuard g_tw(b_topk_w_, arena.alias_slice(off_tw + static_cast<size_t>(mc) * kTopkWBytes, static_cast<size_t>(tc) * kTopkWBytes));
+          std::optional<BufSwapGuard> g_cids;
+          if (need_cids_save) {
+            g_cids.emplace(b_comp_idxs_, arena.alias_slice(off_cids + static_cast<size_t>(mc) * kCidsBytes, static_cast<size_t>(tc) * kCidsBytes));
+          }
+          forward_layer_slot(slot, l, tc, pos_mc, /*use_engram_stage=*/false, {},
+                             /*skip_l20_comp_write=*/false, /*stop_before_moe=*/true);
+          aux.prefill_eng_in_override = nullptr;
+          htr_.rht128_bf16(*ctx_, arena, off_x + static_cast<size_t>(mc) * kXBytes,
+                           b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
+        } else {
+          ctx_->copy_d2d(arena, off_h + static_cast<size_t>(mc) * kRowBytes,
+                         b_h_, 0, static_cast<size_t>(tc) * kRowBytes);
+          if (l > 0) {
+            ctx_->copy_d2d(arena, off_pre + static_cast<size_t>(mc) * kPreBytes,
+                           b_mhc_pre_, 0, static_cast<size_t>(tc) * kPreBytes);
+          }
+          if (need_cids_save && !Config::is_index_source(l)) {
+            ctx_->copy_d2d(arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
+                           b_comp_idxs_, 0, static_cast<size_t>(tc) * kCidsBytes);
+          }
+          forward_layer_slot(slot, l, tc, pos_mc, /*use_engram_stage=*/false, {},
+                             /*skip_l20_comp_write=*/false, /*stop_before_moe=*/true);
+          aux.prefill_eng_in_override = nullptr;
+          if (need_cids_save && Config::is_index_source(l)) {
+            ctx_->copy_d2d(b_comp_idxs_, 0, arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
+                           static_cast<size_t>(tc) * kCidsBytes);
+          }
 
-        // Save per-token state to super-block scratch + in-place RHT128(b_x_ -> F16) into x_sb!
-        ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes,
-                       static_cast<size_t>(tc) * kRowBytes);
-        ctx_->copy_d2d(b_mhc_pre_, 0, arena, off_pre + static_cast<size_t>(mc) * kPreBytes,
-                       static_cast<size_t>(tc) * kPreBytes);
-        ctx_->copy_d2d(b_mhc_post_, 0, arena, off_post + static_cast<size_t>(mc) * kPostBytes,
-                       static_cast<size_t>(tc) * kPostBytes);
-        ctx_->copy_d2d(b_mhc_comb_, 0, arena, off_comb + static_cast<size_t>(mc) * kCombBytes,
-                       static_cast<size_t>(tc) * kCombBytes);
-        ctx_->copy_d2d(b_ffn_acc_, 0, arena, off_acc + static_cast<size_t>(mc) * kAccBytes,
-                       static_cast<size_t>(tc) * kAccBytes);
-        htr_.rht128_bf16(*ctx_, arena, off_x + static_cast<size_t>(mc) * kXBytes,
-                         b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
-        ctx_->copy_d2d(b_topk_idx_, 0, arena, off_tidx + static_cast<size_t>(mc) * kTopkIdxBytes,
-                       static_cast<size_t>(tc) * kTopkIdxBytes);
-        ctx_->copy_d2d(b_topk_w_, 0, arena, off_tw + static_cast<size_t>(mc) * kTopkWBytes,
-                       static_cast<size_t>(tc) * kTopkWBytes);
+          // Save per-token state to super-block scratch + in-place RHT128(b_x_ -> F16) into x_sb!
+          ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes,
+                         static_cast<size_t>(tc) * kRowBytes);
+          ctx_->copy_d2d(b_mhc_pre_, 0, arena, off_pre + static_cast<size_t>(mc) * kPreBytes,
+                         static_cast<size_t>(tc) * kPreBytes);
+          ctx_->copy_d2d(b_mhc_post_, 0, arena, off_post + static_cast<size_t>(mc) * kPostBytes,
+                         static_cast<size_t>(tc) * kPostBytes);
+          ctx_->copy_d2d(b_mhc_comb_, 0, arena, off_comb + static_cast<size_t>(mc) * kCombBytes,
+                         static_cast<size_t>(tc) * kCombBytes);
+          ctx_->copy_d2d(b_ffn_acc_, 0, arena, off_acc + static_cast<size_t>(mc) * kAccBytes,
+                         static_cast<size_t>(tc) * kAccBytes);
+          htr_.rht128_bf16(*ctx_, arena, off_x + static_cast<size_t>(mc) * kXBytes,
+                           b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
+          ctx_->copy_d2d(b_topk_idx_, 0, arena, off_tidx + static_cast<size_t>(mc) * kTopkIdxBytes,
+                         static_cast<size_t>(tc) * kTopkIdxBytes);
+          ctx_->copy_d2d(b_topk_w_, 0, arena, off_tw + static_cast<size_t>(mc) * kTopkWBytes,
+                         static_cast<size_t>(tc) * kTopkWBytes);
+        }
         if (hit_enc_ckpt) {
           ctx_->sync();
           std::memcpy(out_enc_win20->data.data() + static_cast<size_t>(l) * ckpt_wbytes,
@@ -7726,9 +7821,9 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     for (int mc = 0; mc < S; mc += ub) {
       const int tc = std::min(ub, S - mc);
       const int pos_mc = sb_pos + mc;
-      ctx_->copy_d2d(arena, off_h   + static_cast<size_t>(mc) * kRowBytes, b_h_,       0, static_cast<size_t>(tc) * kRowBytes);
-      ctx_->copy_d2d(arena, off_pre + static_cast<size_t>(mc) * kPreBytes, b_mhc_pre_, 0, static_cast<size_t>(tc) * kPreBytes);
-      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_, lw20.attn_norm, tc, D, Config::RMS_EPS);
+      auto sl_h20   = arena.alias_slice(off_h   + static_cast<size_t>(mc) * kRowBytes, static_cast<size_t>(tc) * kRowBytes);
+      auto sl_pre20 = arena.alias_slice(off_pre + static_cast<size_t>(mc) * kPreBytes, static_cast<size_t>(tc) * kPreBytes);
+      ops_.mhc_pre_rmsnorm(*ctx_, b_x_, sl_h20, sl_pre20, lw20.attn_norm, tc, D, Config::RMS_EPS);
       if (lw20.has_compressor) {
         ops_.bf16_linear(*ctx_, b_comp_lat_, 0, b_x_, 0, lw20.comp_wkv, 0, tc, HD, D, true);
         ops_.rmsnorm(*ctx_, b_comp_lat_, 0, b_comp_lat_, 0, lw20.comp_norm, tc, HD, Config::RMS_EPS);

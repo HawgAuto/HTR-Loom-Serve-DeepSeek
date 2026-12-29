@@ -357,6 +357,7 @@ class Dsv41Engine {
   int max_t_ = 512;
   int max_comp_cap_ = 4100;
   int idx_strip_ = 512;
+  int idx_q_cap_ = 512;
   std::vector<SlotState> slots_;
   // Contiguous multi-slot KV pools (0 extra VRAM vs per-slot allocations).
   std::vector<htr::HrxBuffer> win_kv_pool_;    // [NUM_LAYERS] of [max_seqs_, WIN, HD] BF16
