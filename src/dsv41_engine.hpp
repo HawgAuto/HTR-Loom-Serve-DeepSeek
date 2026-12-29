@@ -52,7 +52,7 @@ struct Dsv41EngineOptions {
   std::string save_hot_experts;            // optional save hot-expert list on shutdown
   bool spec_shed = true;                   // dynamic DSpark shedding on cold MoE miss bursts
   int spec_miss_budget = 14;               // avg misses/tok threshold for DSpark shedding
-  int super_chunk_t = 16384;               // Layer-First super-block size (tokens)
+  int super_chunk_t = 32768;               // Layer-First super-block size (tokens)
   int vision_max_tokens = 1024;            // runtime --vision-max-tokens (default 1024)
   std::string crystal_moe_prefetch_bin;    // optional CMP2 Crystal C_moe_prefetch binary
 };

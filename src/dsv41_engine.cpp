@@ -319,11 +319,13 @@ struct GraphSetT {
   bool batch_moe_wmma = false;
   bool streaming = false;
   std::array<uint8_t, Config::NUM_LAYERS> stream_use_msu3_f16{};
+  std::array<uint8_t, Config::NUM_LAYERS> stream_fused_next_pre{};
   std::array<htr::HrxGraph, Config::NUM_LAYERS> pre_g;
   std::array<htr::HrxGraph, Config::NUM_LAYERS> post_g;
   std::array<htr::HrxGraph, Config::NUM_LAYERS> stream_route_g;
   std::array<htr::HrxGraph, Config::NUM_LAYERS> stream_sh_g;
   std::array<htr::HrxGraph, Config::NUM_LAYERS> stream_tail_g;
+  std::array<htr::HrxGraph, Config::NUM_LAYERS> stream_tail_pre_g;
   // 3 unbroken Super-Segment graphs with batched compressors (L00 | L01..L13 | L14..L39+head),
   // or 7-segment fallback when DSV41_NO_BATCH_COMP=1.
   std::array<htr::HrxGraph, 7> super_g;
@@ -1442,68 +1444,75 @@ void Dsv41Engine::ensure_graphs_slot0() {
     aux.b_lane_sh_up = ctx_->alloc_buffer(rows * INTER * sizeof(float), false, false);
     aux.b_lane_sh_mid = ctx_->alloc_buffer(rows * INTER * sizeof(uint16_t), false, false);
   }
+  auto emit_pre_layer = [&](int ll) {
+    const auto& llw = weights_.layer(ll);
+    const bool ll_attn_mhc_ready = use_fused_mhc && (ll > 0) && (Config::engram_idx(ll) < 0);
+    const int ti = dsp_on ? dspark_target_idx(ll) : -1;
+    if (ti >= 0) {
+      dspark_->capture_main_h(*ctx_, b_h_, T, ti);
+    }
+    const int ei = Config::engram_idx(ll);
+    if (ei >= 0 && llw.has_engram && eng_on) {
+      const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
+      htr_.dense_linear(*ctx_, b_eng_kv_, 0, ein, 0, llw.eng_wkv,
+                        b_htr_sx_, b_logits_, T, /*out_bf16=*/true);
+      ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, llw.eng_xk_w, T, D, Config::RMS_EPS);
+    }
+    if (!ll_attn_mhc_ready) {
+      ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, llw.hc_attn_fn, T, D);
+      ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                               b_mhc_pmix_, b_mhc_pss_, llw.hc_attn_scale, llw.hc_attn_base,
+                               T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+    }
+    const auto& prev_pre_g = (ll == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
+    ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_g, llw.attn_norm, T, D, Config::RMS_EPS);
+
+    static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
+    const size_t x_f16_stride = static_cast<size_t>(T) * static_cast<size_t>(D) * 2u;
+    static const bool no_b1_fus = env_flag_enabled("DSV41_NO_B1_FUSIONS");
+    if (!no_msu_f16 && htr_.has_multi_su_f16() && D == 5120 &&
+        b_htr_sx_.size() >= 2u * x_f16_stride) {
+      htr_.rht128_multi_su_2_f16(*ctx_, b_x_, 0, llw.wq_a.su, b_htr_sx_, 0, llw.wkv.su, b_htr_sx_, x_f16_stride, T, D);
+      if (!no_b1_fus && T == 1 && htr_.has_b1_fusions() &&
+          llw.wq_a.is_soa && llw.wkv.is_soa && llw.wq_a.k4 == 20 && llw.wkv.k4 == 20) {
+        auto sx_k = b_htr_sx_.alias_slice(x_f16_stride, x_f16_stride); htr_.b1_wqa_wkv_fused(*ctx_, b_qr_, b_kv_, b_htr_sx_, sx_k, llw.wq_a, llw.wkv);
+      } else {
+        if (lanes) {
+          ctx_->graph_lanes_begin();
+          ctx_->graph_lane(1);
+          htr_.swap_partial();
+          htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, llw.wkv, T, true);
+          htr_.swap_partial();
+          ctx_->graph_lane(0);
+          htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, llw.wq_a, T, true);
+        } else {
+          htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, llw.wq_a, T, true);
+          htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, llw.wkv, T, true);
+        }
+      }
+    } else {
+      htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, llw.wq_a, b_htr_sx_, b_logits_, T, true);
+      htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, llw.wkv, b_htr_sx_, b_logits_, T, true);
+    }
+    ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, llw.q_norm, T, QLR, Config::RMS_EPS);
+    htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, llw.wq_b, b_htr_sx_, b_logits_, T, true);
+    ctx_->graph_lane(1);
+    ops_.rmsnorm(*ctx_, b_kv_, 0, b_kv_, 0, llw.kv_norm, T, HD, Config::RMS_EPS);
+    ctx_->graph_lanes_end();
+  };
+
   for (int l = 0; l < n_layers; ++l) {
     const auto& lw = weights_.layer(l);
-    const bool attn_mhc_ready = use_fused_mhc && (l > 0) && (Config::engram_idx(l) < 0);
     const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
+    const bool stream_fuse_pre = moe_streaming_ && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
+    gs.stream_fused_next_pre[static_cast<size_t>(l)] = stream_fuse_pre ? 1u : 0u;
 
-    {
+    if (!moe_streaming_ || l == 0 || Config::engram_idx(l) >= 0) {
       auto& g = gs.pre_g[static_cast<size_t>(l)];
       g.begin(ctx_->gpu());
       {
         CaptureGuard cg(*ctx_, &g);
-        const int ti = dsp_on ? dspark_target_idx(l) : -1;
-        if (ti >= 0) {
-          dspark_->capture_main_h(*ctx_, b_h_, T, ti);
-        }
-        const int ei = Config::engram_idx(l);
-        if (ei >= 0 && lw.has_engram && eng_on) {
-          const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
-          htr_.dense_linear(*ctx_, b_eng_kv_, 0, ein, 0, lw.eng_wkv,
-                            b_htr_sx_, b_logits_, T, /*out_bf16=*/true);
-          ops_.engram_gate_fused(*ctx_, b_h_, b_eng_kv_, lw.eng_xk_w, T, D, Config::RMS_EPS);
-        }
-        if (!attn_mhc_ready) {
-          ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_attn_fn, T, D);
-          ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
-                                   b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
-                                   T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
-        }
-        const auto& prev_pre_g = (l == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
-        ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, prev_pre_g, lw.attn_norm, T, D, Config::RMS_EPS);
-
-        static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
-        const size_t x_f16_stride = static_cast<size_t>(T) * static_cast<size_t>(D) * 2u;
-        static const bool no_b1_fus = env_flag_enabled("DSV41_NO_B1_FUSIONS");
-        if (!no_msu_f16 && htr_.has_multi_su_f16() && D == 5120 &&
-            b_htr_sx_.size() >= 2u * x_f16_stride) {
-          htr_.rht128_multi_su_2_f16(*ctx_, b_x_, 0, lw.wq_a.su, b_htr_sx_, 0, lw.wkv.su, b_htr_sx_, x_f16_stride, T, D);
-          if (!no_b1_fus && T == 1 && htr_.has_b1_fusions() &&
-              lw.wq_a.is_soa && lw.wkv.is_soa && lw.wq_a.k4 == 20 && lw.wkv.k4 == 20) {
-            auto sx_k = b_htr_sx_.alias_slice(x_f16_stride, x_f16_stride); htr_.b1_wqa_wkv_fused(*ctx_, b_qr_, b_kv_, b_htr_sx_, sx_k, lw.wq_a, lw.wkv);
-          } else {
-            if (lanes) {  // the K/V projection runs beside the query's two
-              ctx_->graph_lanes_begin();
-              ctx_->graph_lane(1);
-              htr_.swap_partial();
-              htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, lw.wkv, T, true);
-              htr_.swap_partial();
-              ctx_->graph_lane(0);
-              htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, T, true);
-            } else {
-              htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, T, true);
-              htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_stride, lw.wkv, T, true);
-            }
-          }
-        } else {
-          htr_.dense_linear(*ctx_, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_logits_, T, true);
-          htr_.dense_linear(*ctx_, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_logits_, T, true);
-        }
-        ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, T, QLR, Config::RMS_EPS);
-        htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, T, true);
-        ctx_->graph_lane(1);
-        ops_.rmsnorm(*ctx_, b_kv_, 0, b_kv_, 0, lw.kv_norm, T, HD, Config::RMS_EPS);
-        ctx_->graph_lanes_end();
+        emit_pre_layer(l);
       }
       g.instantiate(ctx_->compute_queue());
     }
@@ -1581,9 +1590,9 @@ void Dsv41Engine::ensure_graphs_slot0() {
         g.instantiate(ctx_->compute_queue());
       }
 
-      // Sub-graph C: post-FFN mHC (+ final norm / lm_head / argmax on L39)
+      // Sub-graph C: post-FFN mHC (+ fused pre_g[l+1] across all 37 non-Engram transitions, or final head on L39!)
       {
-        auto& g = gs.stream_tail_g[static_cast<size_t>(l)];
+        auto& g = stream_fuse_pre ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)];
         g.begin(ctx_->gpu());
         {
           CaptureGuard cg(*ctx_, &g);
@@ -1601,7 +1610,9 @@ void Dsv41Engine::ensure_graphs_slot0() {
             ops_.f32_to_bf16(*ctx_, b_sub_, b_ffn_acc_, static_cast<size_t>(T) * D);
             ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
           }
-          if (l == n_layers - 1 && weights_.head().valid()) {
+          if (stream_fuse_pre) {
+            emit_pre_layer(l + 1);
+          } else if (l == n_layers - 1 && weights_.head().valid()) {
             ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(), T, D, Config::RMS_EPS);
             htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
                               b_htr_sx_, b_logits_, T, /*out_bf16=*/false);
@@ -1776,7 +1787,10 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     pt0 = std::chrono::steady_clock::now();
   }
   if (use_g) {
-    aux.verify_graphs[static_cast<size_t>(T)].pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    auto& gs = aux.verify_graphs[static_cast<size_t>(T)];
+    if (!moe_streaming_ || l == 0 || !gs.stream_fused_next_pre[static_cast<size_t>(l - 1)]) {
+      gs.pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    }
   } else {
     const int ei = Config::engram_idx(l);
     if (ei >= 0 && lw.has_engram && engram_.ready()) {
@@ -2233,7 +2247,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                              /*use_prefill_groups=*/false);
-      gs.stream_tail_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
     } else {
       gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
     }
@@ -5333,7 +5347,10 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
     }
 
     if (vg_ready) {
-      aux.verify_graphs[static_cast<size_t>(total_T)].pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      auto& gs = aux.verify_graphs[static_cast<size_t>(total_T)];
+      if (!moe_streaming_ || l == 0 || !gs.stream_fused_next_pre[static_cast<size_t>(l - 1)]) {
+        gs.pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      }
     } else {
       if (dsp_on) {
         const int ti = dspark_target_idx(l);
@@ -5597,7 +5614,7 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
         dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                                /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                                /*use_prefill_groups=*/false);
-        gs.stream_tail_g[static_cast<size_t>(l)].launch(ctx_->stream());
+        (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
       } else {
         gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
       }
@@ -6176,7 +6193,9 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
     const int cr = Config::compress_ratio(l);
     const int rope_idx = (cr == 0) ? 0 : 1;
 
-    gs.pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    if (!moe_streaming_ || l == 0 || !gs.stream_fused_next_pre[static_cast<size_t>(l - 1)]) {
+      gs.pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    }
 
     // Tree-depth forward RoPE on K [T, 1, 512] (Q RoPE fused in-register inside k_sparse_attn_mqa_wmma_tree)
     {
@@ -6336,7 +6355,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
       dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                              /*use_prefill_groups=*/false);
-      gs.stream_tail_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
     } else {
       gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
     }
