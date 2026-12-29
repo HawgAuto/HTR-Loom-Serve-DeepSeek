@@ -880,14 +880,30 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
     ops.router_topk(ctx, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
                     rows, E, TOPK, 0, /*route_scale=*/1.0f);
 
-    htr.dense_linear(ctx, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_htr_sy_, rows, false);
-    htr.dense_linear(ctx, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_htr_sy_, rows, false);
+    static const bool no_ds_dual_sh = env_flag("DSV41_NO_DSPARK_DUAL");
+    const size_t x_f16_str_sh = static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(uint16_t);
+    const bool use_dual_sh = !no_ds_dual_sh && rows <= 16 && htr.has_multi_su_f16() && htr.has_dual_soa_k16_t16() &&
+                             lw.sh_w1.is_soa && lw.sh_w3.is_soa && lw.sh_w1.k4 == 16 && lw.sh_w3.k4 == 16 &&
+                             lw.sh_w1.N == D && lw.sh_w3.N == D && lw.moe.w13.shared_layer_su &&
+                             b_htr_sx_.size() >= 2u * x_f16_str_sh && b_moe_xrot_.size() >= x_f16_str_sh;
+    if (use_dual_sh) {
+      htr.rht128_multi_su_3_f16(ctx, b_x_, 0,
+                                lw.sh_w1.su, b_htr_sx_, 0,
+                                lw.sh_w3.su, b_htr_sx_, x_f16_str_sh,
+                                lw.moe.w13.su, b_moe_xrot_, 0, rows, D);
+      htr.dual_dense_linear_prequant_f16(ctx, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1,
+                                         b_sh_up_, 0, b_htr_sx_, x_f16_str_sh, lw.sh_w3, rows, false);
+    } else {
+      htr.dense_linear(ctx, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_htr_sy_, rows, false);
+      htr.dense_linear(ctx, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_htr_sy_, rows, false);
+    }
     ops.swiglu_bf16(ctx, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, rows, INTER, Config::SWIGLU_LIMIT);
     htr.dense_linear(ctx, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_htr_sy_, rows, false);
 
     htr.moe_routed_decode(ctx, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
                           b_moe_xrot_, b_moe_mid_, b_moe_h_, b_moe_out_,
-                          rows, TOPK, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR);
+                          rows, TOPK, Config::SWIGLU_LIMIT, Config::ROUTED_SCALING_FACTOR,
+                          /*skip_rht_x=*/use_dual_sh);
 
     if (fuse_next_attn) {
       const auto& nlw = ds.layers[static_cast<size_t>(dl + 1)];
@@ -979,10 +995,24 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
           }
           const auto& prev_pre = (dl == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
           ops.mhc_pre_rmsnorm(ctx, b_x_, b_mtp_h_, prev_pre, lw.attn_norm, rows, D, Config::RMS_EPS);
-          htr.dense_linear(ctx, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_htr_sy_, rows, true);
-          ops.rmsnorm(ctx, b_qr_, 0, b_qr_, 0, lw.q_norm, rows, QLR, Config::RMS_EPS);
-          htr.dense_linear(ctx, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_htr_sy_, rows, true);
-          htr.dense_linear(ctx, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_htr_sy_, rows, true);
+          static const bool no_ds_dual = env_flag("DSV41_NO_DSPARK_DUAL");
+          const size_t x_f16_str = static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(uint16_t);
+          const bool use_dual_qkv = !no_ds_dual && rows <= 16 && htr.has_multi_su_f16() && htr.has_dual_soa_k16_t16() &&
+                                    lw.wq_a.is_soa && lw.wkv.is_soa && lw.wq_a.k4 == 16 && lw.wkv.k4 == 16 &&
+                                    lw.wq_a.N == D && lw.wkv.N == D && b_htr_sx_.size() >= 2u * x_f16_str;
+          if (use_dual_qkv) {
+            htr.rht128_multi_su_2_f16(ctx, b_x_, 0, lw.wq_a.su, b_htr_sx_, 0,
+                                      lw.wkv.su, b_htr_sx_, x_f16_str, rows, D);
+            htr.dual_dense_linear_prequant_f16(ctx, b_qr_, 0, b_htr_sx_, 0, lw.wq_a,
+                                               b_kv_, 0, b_htr_sx_, x_f16_str, lw.wkv, rows, true);
+            ops.rmsnorm(ctx, b_qr_, 0, b_qr_, 0, lw.q_norm, rows, QLR, Config::RMS_EPS);
+            htr.dense_linear(ctx, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_htr_sy_, rows, true);
+          } else {
+            htr.dense_linear(ctx, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_htr_sy_, rows, true);
+            ops.rmsnorm(ctx, b_qr_, 0, b_qr_, 0, lw.q_norm, rows, QLR, Config::RMS_EPS);
+            htr.dense_linear(ctx, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_htr_sy_, rows, true);
+            htr.dense_linear(ctx, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_htr_sy_, rows, true);
+          }
           {
             hrx_buffer_ref_t krefs[4] = {b_kv_.ref(), lw.kv_norm.ref(), cos0.ref(), meta_buf.ref()};
             struct __attribute__((packed)) KC { int32_t D, rope_dim; float eps; } kc{HD, Config::ROPE_DIM, Config::RMS_EPS};

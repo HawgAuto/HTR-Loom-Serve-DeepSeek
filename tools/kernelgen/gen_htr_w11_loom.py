@@ -188,11 +188,8 @@ class Emitter:
         for sh_bit, stride in enumerate([1, 2, 4, 8, 16]):
             dpp = dpp_ctrls.get(stride)
             if dpp is None:
-                cm = self.v_mov(stride, f"cm{stride}")
-                xl = self.tmp("xl")
-                xa = self.tmp("xa")
-                self.insn(f"{xl} = v_xor_b32 {lane}, {cm}")
-                self.insn(f"{xa} = v_lshlrev_b32_src0_inline {xl}, 2")
+                px_s0 = self.s_mov(0x76543210, "pxs0")
+                px_s1 = self.s_mov(0xFEDCBA98, "pxs1")
             if sh_bit == 0:
                 up = self.tmp("up")
                 self.insn(f"{up} = v_and_b32_src0_inline {lane}, 1")
@@ -211,7 +208,7 @@ class Emitter:
                 if dpp is not None:
                     self.insn(f"{o} = v_mov_b32_dpp16 {cur[j]} {{dpp_ctrl = {dpp}}}")
                 else:
-                    self.insn(f"{o} = ds_bpermute_b32 {xa}, {cur[j]}")
+                    self.insn(f"{o} = v_permlanex16_b32_src12_sgpr {cur[j]}, {px_s0}, {px_s1}")
                 self.insn(f"{vs} = v_xor_b32 {cur[j]}, {sg}")
                 self.insn(f"{n} = v_add_f32 {o}, {vs}")
                 nxt.append(n)
@@ -8087,6 +8084,7 @@ def emit_dense_module(out_path):
     emit_soa_gemv_k16_pair(e)
     emit_qraw_wmma_t16_soa_k12(e)
     emit_qraw_wmma_t16_soa_k16(e)
+    emit_dual_qraw_wmma_t16_soa_k16(e)
     emit_qraw_wmma_t16_soa_k20(e)
     emit_woa8_qraw_wmma_t16_soa_k12(e)
     emit_woa8_qraw_wmma_t16_soa_k16(e)
@@ -8699,7 +8697,7 @@ def emit_qraw_wmma_t16_k4(e, k4):
     e.emit()
 
 
-def emit_qraw_wmma_t16_soa_k16(e):
+def emit_qraw_wmma_t16_soa_k16(e, weight_dlc=True):
     k4 = 16
     W = 2 * k4
     name = "htr_w11_qraw_wmma_t16_soa_k16"
@@ -8820,7 +8818,7 @@ def emit_qraw_wmma_t16_soa_k16(e):
         e.insn(f"{nl_b_s} = s_lshl_b32 {nl_s}, {s4}")
         e.insn(f"{nl_b_v} = v_mov_b32_copy {nl_b_s}")
         e.insn(f"{ad} = v_add_u32 {lane_off_inv}, {nl_b_v}")
-        e.insn(f"{v64} = global_load_b64_saddr {ad}, {qwp_in}")
+        e.insn(f"{v64} = global_load_b64_saddr {ad}, {qwp_in}" + (" {dlc = 1}" if weight_dlc else ""))
         e.insn(f"{w0} = slice {v64}[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
         e.insn(f"{w1} = slice {v64}[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
         return [w0, w1]
@@ -9042,6 +9040,73 @@ def emit_qraw_wmma_t16_soa_k16(e):
     e.emit()
 
 
+
+
+def emit_dual_qraw_wmma_t16_soa_k16(e):
+    """Wave 20C: Single-launch dual-tensor Wave32-SoA k4=16 F16 WMMA (for DSpark sh_w1+sh_w3 & wq_a+wkv).
+    Zero extra VGPRs (64), uniform SGPR branch in prologue selects A vs B, plain cached for small DSpark tensors."""
+    name = "htr_w11_dual_qraw_wmma_t16_soa_k16"
+    sub = Emitter()
+    emit_qraw_wmma_t16_soa_k16(sub, weight_dlc=False)
+    src = "\n".join(sub.lines)
+    i0 = src.index(") asm {") + len(") asm {")
+    i1 = src.index("\n}\nkernel.def")
+    body = src[i0:i1]
+    for old, new in [
+        ("%by_m", "%sel_by"),
+        ("%qw_base", "%sel_qw"),
+        ("%x_f16", "%sel_x"),
+        ("%scales_base", "%sel_sc"),
+        ("%sv_base", "%sel_sv"),
+        ("%out_base", "%sel_out"),
+        ("%out_stride", "%sel_M"),
+        ("%M", "%sel_M"),
+    ]:
+        body = body.replace(old, new)
+
+    e.emit(f"low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_{name}(")
+    e.emit("    %tid: reg<amdgpu.vgpr>,")
+    e.emit("    %bx_t: reg<amdgpu.sgpr>,")
+    e.emit("    %by_raw: reg<amdgpu.sgpr>,")
+    e.emit("    %qwA: reg<amdgpu.sgpr x2>, %xA: reg<amdgpu.sgpr x2>, %scA: reg<amdgpu.sgpr x2>, %svA: reg<amdgpu.sgpr x2>, %outA: reg<amdgpu.sgpr x2>,")
+    e.emit("    %qwB: reg<amdgpu.sgpr x2>, %xB: reg<amdgpu.sgpr x2>, %scB: reg<amdgpu.sgpr x2>, %svB: reg<amdgpu.sgpr x2>, %outB: reg<amdgpu.sgpr x2>,")
+    e.emit("    %T: reg<amdgpu.sgpr>, %M_A: reg<amdgpu.sgpr>, %M_B: reg<amdgpu.sgpr>, %N: reg<amdgpu.sgpr>,")
+    e.emit("    %out_bf16: reg<amdgpu.sgpr>, %m_blks_A: reg<amdgpu.sgpr>) asm {")
+    e.insn("%lds = storage {byte_alignment = 16, byte_length = 8272} : low.storage<workgroup>")
+    e.insn("%lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>")
+    e.insn("%is_a_d16 = s_cmp_lt_u32 %by_raw, %m_blks_A")
+    e.insn("low.cond_br %is_a_d16, ^dual_a_16, ^dual_b_16 : reg<amdgpu.scc>")
+    e.label("^dual_a_16")
+    e.insn("low.br ^dual_go_16(%by_raw: reg<amdgpu.sgpr>, %qwA: reg<amdgpu.sgpr x2>, %xA: reg<amdgpu.sgpr x2>, %scA: reg<amdgpu.sgpr x2>, %svA: reg<amdgpu.sgpr x2>, %outA: reg<amdgpu.sgpr x2>, %M_A: reg<amdgpu.sgpr>)")
+    e.label("^dual_b_16")
+    e.insn("%by_b_d16 = s_sub_u32 %by_raw, %m_blks_A")
+    e.insn("low.br ^dual_go_16(%by_b_d16: reg<amdgpu.sgpr>, %qwB: reg<amdgpu.sgpr x2>, %xB: reg<amdgpu.sgpr x2>, %scB: reg<amdgpu.sgpr x2>, %svB: reg<amdgpu.sgpr x2>, %outB: reg<amdgpu.sgpr x2>, %M_B: reg<amdgpu.sgpr>)")
+    e.label("^dual_go_16(%sel_by: reg<amdgpu.sgpr>, %sel_qw: reg<amdgpu.sgpr x2>, %sel_x: reg<amdgpu.sgpr x2>, %sel_sc: reg<amdgpu.sgpr x2>, %sel_sv: reg<amdgpu.sgpr x2>, %sel_out: reg<amdgpu.sgpr x2>, %sel_M: reg<amdgpu.sgpr>)")
+    for line in body.splitlines():
+        if "storage {" in line or "storage_address" in line:
+            continue
+        e.emit(line)
+    e.emit("}")
+    e.emit(f'kernel.def export("{name}") @{name}(%gx: index, %gy: index) {{')
+    e.emit("  %one = index.constant 1 : index")
+    e.emit("  %tpw = index.constant 256 : index")
+    e.emit("  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%tpw, %one, %one) : index")
+    e.emit("} launch(%qwA: buffer, %xA: buffer, %scA: buffer, %svA: buffer, %outA: buffer,")
+    e.emit("         %qwB: buffer, %xB: buffer, %scB: buffer, %svB: buffer, %outB: buffer,")
+    e.emit("         %T: i32, %M_A: i32, %M_B: i32, %N: i32, %out_bf16: i32, %m_blks_A: i32) {")
+    e.emit("  %tid = kernel.workitem.id<x> : index")
+    e.emit("  %bx = kernel.workgroup.id<x> : index")
+    e.emit("  %by = kernel.workgroup.id<y> : index")
+    e.emit("  %t32 = index.cast %tid : index to i32")
+    e.emit("  %bx32 = index.cast %bx : index to i32")
+    e.emit("  %by32 = index.cast %by : index to i32")
+    e.emit("  %tv = vector.splat %t32 : vector<1xi32>")
+    e.emit(f"  low.invoke @w_{name}(%tv, %bx32, %by32, %qwA, %xA, %scA, %svA, %outA, %qwB, %xB, %scB, %svB, %outB, %T, %M_A, %M_B, %N, %out_bf16, %m_blks_A)")
+    e.emit("      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32)")
+    e.emit("  kernel.return")
+    e.emit("}")
+    e.emit()
+
 def emit_woa8_qraw_wmma_t16_soa_k16(e):
     k4 = 16
     W = 2 * k4
@@ -9184,7 +9249,7 @@ def emit_woa8_qraw_wmma_t16_soa_k16(e):
         e.insn(f"{nl_b_s} = s_lshl_b32 {nl_s}, {s4}")
         e.insn(f"{nl_b_v} = v_mov_b32_copy {nl_b_s}")
         e.insn(f"{ad} = v_add_u32 {lane_off_inv}, {nl_b_v}")
-        e.insn(f"{v64} = global_load_b64_saddr {ad}, {qwp_in}")
+        e.insn(f"{v64} = global_load_b64_saddr {ad}, {qwp_in} {{dlc = 1}}")
         e.insn(f"{w0} = slice {v64}[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
         e.insn(f"{w1} = slice {v64}[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
         return [w0, w1]
@@ -9546,7 +9611,7 @@ def emit_qraw_wmma_t16_soa_k20(e):
         for j in range(3):
             ad = e.tmp(f"t20ssad_{tag_l}_{j}"); lv = e.tmp(f"t20sslv_{tag_l}_{j}")
             e.insn(f"{ad} = v_add_u32 {lane_offs_20[j]}, {nl_b_v}")
-            e.insn(f"{lv} = global_load_b32_saddr {ad}, {qwp_in}")
+            e.insn(f"{lv} = global_load_b32_saddr {ad}, {qwp_in} {{dlc = 1}}")
             rw.append(lv)
         return rw
 

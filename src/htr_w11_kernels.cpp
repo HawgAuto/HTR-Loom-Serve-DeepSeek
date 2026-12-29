@@ -607,6 +607,7 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t128_iu8_soa_k16"); (void)mod_dense_.get_export("htr_w11_qraw_wmma_t256_iu8_soa_k16"); has_soa_k16_pf_ = true; } catch (...) { has_soa_k16_pf_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k12"); has_soa_k12_t16_ = true; } catch (...) { has_soa_k12_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k16"); has_soa_k16_t16_ = true; } catch (...) { has_soa_k16_t16_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_dual_qraw_wmma_t16_soa_k16"); has_dual_soa_k16_t16_ = true; } catch (...) { has_dual_soa_k16_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k12"); has_woa8_soa_k12_t16_ = true; } catch (...) { has_woa8_soa_k12_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k16"); has_woa8_soa_t16_ = true; } catch (...) { has_woa8_soa_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t128_iu8_soa_k16"); (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t256_iu8_soa_k16"); has_woa8_soa_pf_ = true; } catch (...) { has_woa8_soa_pf_ = false; }
@@ -2466,6 +2467,33 @@ void HtrW11Kernels::rht128_multi_su_3_f16(const htr::HrxContext& ctx,
   };
   ctx.dispatch(mod_rht_, "htr_w11_rht128_multi_su_3_bf16_to_f16",
                static_cast<uint32_t>(((N / 128) + 7) / 8), static_cast<uint32_t>(T), 1u, refs, 7, &N_i32, sizeof(N_i32), 256u, 1u, 1u);
+}
+
+void HtrW11Kernels::dual_dense_linear_prequant_f16(const htr::HrxContext& ctx,
+                                                   const htr::HrxBuffer& yA, size_t yA_off,
+                                                   const htr::HrxBuffer& xA_f16, size_t xA_off,
+                                                   const HtrW11Linear& wA,
+                                                   const htr::HrxBuffer& yB, size_t yB_off,
+                                                   const htr::HrxBuffer& xB_f16, size_t xB_off,
+                                                   const HtrW11Linear& wB,
+                                                   int T, bool out_bf16) const {
+  const size_t elem_bytes = out_bf16 ? 2u : 4u;
+  struct __attribute__((packed)) DualT16C { int32_t T, M_A, M_B, N, out_bf16, m_blks_A; };
+  for (int t0 = 0; t0 < T; t0 += 16) {
+    const int tc = std::min(16, T - t0);
+    const size_t txA = xA_off + size_t(t0) * size_t(wA.N) * 2u;
+    const size_t txB = xB_off + size_t(t0) * size_t(wB.N) * 2u;
+    const size_t tyA = yA_off + size_t(t0) * size_t(wA.M) * elem_bytes;
+    const size_t tyB = yB_off + size_t(t0) * size_t(wB.M) * elem_bytes;
+    hrx_buffer_ref_t rf[10] = {
+        wA.qweight.ref(), xA_f16.ref(txA), wA.scales.ref(), wA.sv.ref(), yA.ref(tyA),
+        wB.qweight.ref(), xB_f16.ref(txB), wB.scales.ref(), wB.sv.ref(), yB.ref(tyB),
+    };
+    DualT16C dc{tc, wA.M, wB.M, wA.N, out_bf16 ? 1 : 0, wA.M / 128};
+    ctx.dispatch(mod_dense_, "htr_w11_dual_qraw_wmma_t16_soa_k16",
+                 1u, static_cast<uint32_t>((wA.M + wB.M) / 128), 1u,
+                 rf, 10, &dc, sizeof(dc), 256u, 1u, 1u);
+  }
 }
 
 void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
