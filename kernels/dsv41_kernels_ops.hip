@@ -1261,28 +1261,33 @@ void k_router_topk(
     const float* __restrict__ logits, const float* __restrict__ bias,
     int E, int K, int n_rank, float route_scale) {
   __shared__ float s_score[512];
+  __shared__ float s_sel[512];
   const int t = blockIdx.x;
   const int lane = threadIdx.x; // 0..31
   const float* lt = logits + (size_t)t * E;
+
+  // #pragma unroll 1 keeps libm log1pf(expf) single-instance (~300 insns vs 3,580) with 0 ULP diff!
+#pragma unroll 1
+  for (int i = lane; i < E; i += 32) {
+    float x = lt[i];
+    float sp = (x > 20.0f) ? x : (x < -20.0f ? expf(x) : log1pf(expf(x)));
+    float sc = sqrtf(fmaxf(sp, 0.0f));
+    s_score[i] = sc;
+    s_sel[i] = sc + (bias ? bias[i] : 0.0f);
+  }
 
   float r_sel[16];
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
     int i = j * 32 + lane;
-    if (i < E) {
-      float x = lt[i];
-      float sp = (x > 20.0f) ? x : (x < -20.0f ? expf(x) : log1pf(expf(x)));
-      float sc = sqrtf(fmaxf(sp, 0.0f));
-      s_score[i] = sc;
-      r_sel[j] = sc + (bias ? bias[i] : 0.0f);
-    } else {
-      r_sel[j] = -1e30f;
-    }
+    r_sel[j] = (i < E) ? s_sel[i] : -1e30f;
   }
 
   const int total_pick = max(K, n_rank);
   float wsum = 0.0f;
-  float w_tmp[8];
+  int my_top_i = 0;
+  float my_top_w = 0.0f;
+#pragma unroll 1
   for (int k = 0; k < total_pick; ++k) {
     float my_v = -1e30f;
     int my_i = 999999;
@@ -1307,26 +1312,25 @@ void k_router_topk(
     for (int j = 0; j < 16; ++j) {
       if (j * 32 + lane == my_i) r_sel[j] = -1e30f;
     }
-    if (lane == 0) {
-      if (k < K) {
-        topk_idx[(size_t)t * K + k] = my_i;
-        float w = s_score[my_i];
-        w_tmp[k] = w;
-        wsum += w;
-      }
-      if (rank_idx && k < n_rank) {
-        rank_idx[(size_t)t * n_rank + k] = my_i;
+    if (k < K) {
+      float w = s_score[my_i];
+      wsum += w;
+      if (lane == k) {
+        my_top_i = my_i;
+        my_top_w = w;
       }
     }
-  }
-  if (lane == 0) {
-    float inv = (K > 1) ? (route_scale * fast_rcp(wsum + 1e-20f)) : route_scale;
-    for (int k = 0; k < K; ++k) {
-      topk_w[(size_t)t * K + k] = w_tmp[k] * inv;
+    if (rank_idx && k < n_rank && lane == 0) {
+      rank_idx[(size_t)t * n_rank + k] = my_i;
     }
-    // Drain vector stores to MTYPE_UC mailbox BEFORE wave exits
-    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
+  float inv = (K > 1) ? (route_scale * fast_rcp(wsum + 1e-20f)) : route_scale;
+  if (lane < K) {
+    topk_idx[(size_t)t * K + lane] = my_top_i;
+    topk_w[(size_t)t * K + lane] = my_top_w * inv;
+  }
+  // Drain vector stores to MTYPE_UC mailbox BEFORE wave exits
+  asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
 }
 
 // ---------------------------------------------------------------------------
@@ -11821,6 +11825,104 @@ void dsv41_k3p_scatter_add_bf16_to_f32(
       yrow[d] = acc;
     }
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave 21D: Active-Slot-Only K3P SwiGLU + RHT128 -> FP16 (Zero-bperm DPP+permlanex16)
+// Eliminates double SwiGLU+RHT128 execution across all T*K slots in Pass A / Pass B.
+// Grid: ((N2/128 + 5) / 6, n_slots, 1), Block: (192, 1, 1) -> 3 WGs/slot exact for N2=2304.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void fwht128_step_dpp_xor(float& v, int lane, int m) {
+  float o;
+  if (m == 1) {
+    asm volatile("v_mov_b32_dpp %0, %1 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1" : "=v"(o) : "v"(v));
+  } else if (m == 2) {
+    asm volatile("v_mov_b32_dpp %0, %1 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "=v"(o) : "v"(v));
+  } else if (m == 4) {
+    asm volatile("v_mov_b32_dpp %0, %1 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "=v"(o) : "v"(v));
+  } else if (m == 8) {
+    asm volatile("v_mov_b32_dpp %0, %1 row_xmask:8 row_mask:0xf bank_mask:0xf fi:1" : "=v"(o) : "v"(v));
+  } else {
+    uint32_t ui = __float_as_uint(v);
+    uint32_t uo = __builtin_amdgcn_permlanex16(ui, ui, 0x76543210u, 0xfedcba98u, false, false);
+    o = __uint_as_float(uo);
+  }
+  uint32_t sg = ((lane & m) != 0) ? 0x80000000u : 0u;
+  float vs = __uint_as_float(__float_as_uint(v) ^ sg);
+  v = o + vs;
+}
+
+extern "C" __global__ __launch_bounds__(192, 4)
+void k_k3p_swiglu_rht128_ssl_f16(
+    const float* __restrict__ mid_f32,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ sorted_sl,
+    const uint32_t* __restrict__ w2_su,
+    uint32_t* __restrict__ h_f16_u32,
+    int N2, uint32_t limit_bits) {
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int blk = blockIdx.x * 6 + wave;
+  if (blk >= (N2 >> 7)) return;
+
+  const int slot = __builtin_amdgcn_readfirstlane(sorted_sl[blockIdx.y]);
+  const int eid  = __builtin_amdgcn_readfirstlane(topk_ids[slot]);
+
+  const size_t base_f = (size_t)slot * (size_t)(N2 << 1) + (size_t)(blk << 7) + (size_t)(lane << 2);
+  const float4 gv = *reinterpret_cast<const float4*>(mid_f32 + base_f);
+  const float4 uv = *reinterpret_cast<const float4*>(mid_f32 + base_f + (size_t)N2);
+
+  const float lim = __uint_as_float(limit_bits);
+  const float nlim = __uint_as_float(limit_bits ^ 0x80000000u);
+  const float nl2e = __uint_as_float(3216550459u); // -log2(e) exact match to Loom
+
+  auto sw = [&](float g, float u) -> float {
+    float gc = fminf(g, lim);
+    float uc = fminf(fmaxf(u, nlim), lim);
+    float ex; asm("v_exp_f32 %0, %1" : "=v"(ex) : "v"(gc * nl2e));
+    float sig = __builtin_amdgcn_rcpf(ex + 1.0f);
+    return (gc * sig) * uc;
+  };
+  float h0 = sw(gv.x, uv.x);
+  float h1 = sw(gv.y, uv.y);
+  float h2 = sw(gv.z, uv.z);
+  float h3 = sw(gv.w, uv.w);
+
+  const uint32_t su32 = w2_su[(size_t)eid * (size_t)(N2 >> 5) + (size_t)(blk << 2) + (size_t)(lane >> 3)];
+  const uint32_t su4 = su32 >> ((lane & 7) << 2);
+  float vf0 = __uint_as_float(__float_as_uint(h0) ^ ((su4 & 1u) << 31));
+  float vf1 = __uint_as_float(__float_as_uint(h1) ^ (((su4 >> 1) & 1u) << 31));
+  float vf2 = __uint_as_float(__float_as_uint(h2) ^ (((su4 >> 2) & 1u) << 31));
+  float vf3 = __uint_as_float(__float_as_uint(h3) ^ (((su4 >> 3) & 1u) << 31));
+
+  // Local 4-pt FWHT
+  float fa = vf0 + vf1, fb = vf0 - vf1, fc = vf2 + vf3, fd = vf2 - vf3;
+  float r0 = fa + fc, r1 = fb + fd, r2 = fa - fc, r3 = fb - fd;
+
+  // Cross-lane 32-pt FWHT (zero LDS, zero ds_bpermute)
+  fwht128_step_dpp_xor(r0, lane, 1); fwht128_step_dpp_xor(r1, lane, 1);
+  fwht128_step_dpp_xor(r2, lane, 1); fwht128_step_dpp_xor(r3, lane, 1);
+  fwht128_step_dpp_xor(r0, lane, 2); fwht128_step_dpp_xor(r1, lane, 2);
+  fwht128_step_dpp_xor(r2, lane, 2); fwht128_step_dpp_xor(r3, lane, 2);
+  fwht128_step_dpp_xor(r0, lane, 4); fwht128_step_dpp_xor(r1, lane, 4);
+  fwht128_step_dpp_xor(r2, lane, 4); fwht128_step_dpp_xor(r3, lane, 4);
+  fwht128_step_dpp_xor(r0, lane, 8); fwht128_step_dpp_xor(r1, lane, 8);
+  fwht128_step_dpp_xor(r2, lane, 8); fwht128_step_dpp_xor(r3, lane, 8);
+  fwht128_step_dpp_xor(r0, lane, 16); fwht128_step_dpp_xor(r1, lane, 16);
+  fwht128_step_dpp_xor(r2, lane, 16); fwht128_step_dpp_xor(r3, lane, 16);
+
+  const float cinv = __uint_as_float(1035273459u); // 1/sqrt(128) exact
+  uint16_t a0 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(r0 * cinv));
+  uint16_t a1 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(r1 * cinv));
+  uint16_t a2 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(r2 * cinv));
+  uint16_t a3 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(r3 * cinv));
+  uint2 pk;
+  pk.x = static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16);
+  pk.y = static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16);
+
+  const size_t h_off_u64 = ((size_t)slot * (size_t)(N2 >> 1) + (size_t)(blk << 6) + (size_t)(lane << 1)) >> 1;
+  reinterpret_cast<uint2*>(h_f16_u32)[h_off_u64] = pk;
 }
 
 }  // namespace dsv41

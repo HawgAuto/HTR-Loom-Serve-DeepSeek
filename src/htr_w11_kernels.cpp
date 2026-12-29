@@ -607,6 +607,10 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t128_iu8_soa_k16"); (void)mod_dense_.get_export("htr_w11_qraw_wmma_t256_iu8_soa_k16"); has_soa_k16_pf_ = true; } catch (...) { has_soa_k16_pf_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k12"); has_soa_k12_t16_ = true; } catch (...) { has_soa_k12_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k16"); has_soa_k16_t16_ = true; } catch (...) { has_soa_k16_t16_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k12_ks4"); has_soa_k12_t16_ks4_ = true; } catch (...) { has_soa_k12_t16_ks4_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k16_ks2"); has_soa_k16_t16_ks2_ = true; } catch (...) { has_soa_k16_t16_ks2_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k16_ks4"); has_soa_k16_t16_ks4_ = true; } catch (...) { has_soa_k16_t16_ks4_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k20_ks4"); has_soa_k20_t16_ks4_ = true; } catch (...) { has_soa_k20_t16_ks4_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_dual_qraw_wmma_t16_soa_k16"); has_dual_soa_k16_t16_ = true; } catch (...) { has_dual_soa_k16_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k12"); has_woa8_soa_k12_t16_ = true; } catch (...) { has_woa8_soa_k12_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k16"); has_woa8_soa_t16_ = true; } catch (...) { has_woa8_soa_t16_ = false; }
@@ -989,8 +993,14 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
       rht128_bf16(ctx, scratch_x, 0, x_bf16, tx_off, w.su, 0, tc, w.N, /*out_f16=*/true);
       hrx_buffer_ref_t rf[5] = {w.qweight.ref(), scratch_x.ref(), w.scales.ref(), w.sv.ref(), y.ref(ty_off)};
       QrawWmmaConsts qc{tc, w.M, w.N, w.M, out_bf16 ? 1 : 0};
-      ctx.dispatch(mod_dense_, "htr_w11_qraw_wmma_t16_soa_k12", 1u, static_cast<uint32_t>(w.M / 128), 1u,
-                   rf, 5, &qc, sizeof(qc), 256u, 1u, 1u);
+      static const bool no_ks4_k12 = []() {
+        const char* e = std::getenv("DSV41_NO_T16_KS4");
+        return e && *e && std::atoi(e) != 0;
+      }();
+      const bool use_ks4 = !no_ks4_k12 && has_soa_k12_t16_ks4_ && (w.N >= 256);
+      ctx.dispatch(mod_dense_, use_ks4 ? "htr_w11_qraw_wmma_t16_soa_k12_ks4" : "htr_w11_qraw_wmma_t16_soa_k12",
+                   1u, static_cast<uint32_t>(w.M / 128), 1u,
+                   rf, 5, &qc, sizeof(qc), use_ks4 ? 1024u : 256u, 1u, 1u);
     }
     return;
   }
@@ -1004,11 +1014,24 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
       const char* e = std::getenv("DSV41_NO_WOB_T16");
       return e && *e && std::atoi(e) != 0;
     }();
-    const bool wob_t16_ok = !no_wob_t16 && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= 4 && T < 128);
+    static const int t16_min_t = []() { const char* e = std::getenv("DSV41_T16_MIN_T"); return (e && *e) ? std::max(1, std::atoi(e)) : 2; }();
+    const bool wob_t16_ok = !no_wob_t16 && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= t16_min_t && T < 128);
     const bool use_soa_t16 = soa_t16_ok && (w.M % 128) == 0 &&
-                             (wob_t16_ok || (T >= 4 && (T < 128 || force_f16_dense_) && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
+                             (wob_t16_ok || (T >= t16_min_t && (T < 128 || force_f16_dense_) && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
     if (use_soa_t16) {
-      const char* t16_k = (w.k4 == 16) ? "htr_w11_qraw_wmma_t16_soa_k16" : "htr_w11_qraw_wmma_t16_soa_k20";
+      static const bool no_ks4 = []() {
+        const char* e = std::getenv("DSV41_NO_T16_KS4");
+        return e && *e && std::atoi(e) != 0;
+      }();
+      const bool use_ks4 = !no_ks4 && (w.N >= 256) &&
+                           ((w.k4 == 20 && has_soa_k20_t16_ks4_) ||
+                            (w.k4 == 16 && has_soa_k16_t16_ks4_ && T >= 4));
+      const bool use_ks2 = !no_ks4 && !use_ks4 && (w.k4 == 16 && has_soa_k16_t16_ks2_ && w.N >= 128);
+      const char* t16_k = (w.k4 == 16)
+          ? (use_ks4 ? "htr_w11_qraw_wmma_t16_soa_k16_ks4"
+                     : (use_ks2 ? "htr_w11_qraw_wmma_t16_soa_k16_ks2" : "htr_w11_qraw_wmma_t16_soa_k16"))
+          : (use_ks4 ? "htr_w11_qraw_wmma_t16_soa_k20_ks4" : "htr_w11_qraw_wmma_t16_soa_k20");
+      const uint32_t tpw = use_ks4 ? 1024u : (use_ks2 ? 512u : 256u);
       for (int t0 = 0; t0 < T; t0 += 16) {
         const int tc = std::min(16, T - t0);
         const size_t need_xc = size_t(tc) * size_t(w.N) * 2u;
@@ -1021,7 +1044,7 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
         hrx_buffer_ref_t rf[5] = {w.qweight.ref(), scratch_x.ref(), w.scales.ref(), w.sv.ref(), y.ref(ty_off)};
         QrawWmmaConsts qc{tc, w.M, w.N, w.M, out_bf16 ? 1 : 0};
         ctx.dispatch(mod_dense_, t16_k, 1u, static_cast<uint32_t>(w.M / 128), 1u,
-                     rf, 5, &qc, sizeof(qc), 256u, 1u, 1u);
+                     rf, 5, &qc, sizeof(qc), tpw, 1u, 1u);
       }
       return;
     }
@@ -2516,11 +2539,24 @@ void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
       const char* e = std::getenv("DSV41_NO_WOB_T16");
       return e && *e && std::atoi(e) != 0;
     }();
-    const bool wob_t16_pq = !no_wob_t16_pq && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= 4 && T < 128);
+    static const int t16_min_t_pq = []() { const char* e = std::getenv("DSV41_T16_MIN_T"); return (e && *e) ? std::max(1, std::atoi(e)) : 2; }();
+    const bool wob_t16_pq = !no_wob_t16_pq && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= t16_min_t_pq && T < 128);
     const bool use_pq_t16 = pq_t16_ok && (w.M % 128) == 0 &&
-                            (wob_t16_pq || (T >= 4 && T < 128 && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
+                            (wob_t16_pq || (T >= t16_min_t_pq && T < 128 && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
     if (use_pq_t16) {
-      const char* t16_k = (w.k4 == 16) ? "htr_w11_qraw_wmma_t16_soa_k16" : "htr_w11_qraw_wmma_t16_soa_k20";
+      static const bool no_ks4_pq = []() {
+        const char* e = std::getenv("DSV41_NO_T16_KS4");
+        return e && *e && std::atoi(e) != 0;
+      }();
+      const bool use_ks4 = !no_ks4_pq && (w.N >= 256) &&
+                           ((w.k4 == 20 && has_soa_k20_t16_ks4_) ||
+                            (w.k4 == 16 && has_soa_k16_t16_ks4_ && T >= 4));
+      const bool use_ks2 = !no_ks4_pq && !use_ks4 && (w.k4 == 16 && has_soa_k16_t16_ks2_ && w.N >= 128);
+      const char* t16_k = (w.k4 == 16)
+          ? (use_ks4 ? "htr_w11_qraw_wmma_t16_soa_k16_ks4"
+                     : (use_ks2 ? "htr_w11_qraw_wmma_t16_soa_k16_ks2" : "htr_w11_qraw_wmma_t16_soa_k16"))
+          : (use_ks4 ? "htr_w11_qraw_wmma_t16_soa_k20_ks4" : "htr_w11_qraw_wmma_t16_soa_k20");
+      const uint32_t tpw = use_ks4 ? 1024u : (use_ks2 ? 512u : 256u);
       for (int t0 = 0; t0 < T; t0 += 16) {
         const int tc = std::min(16, T - t0);
         const size_t tx_off = x_off + size_t(t0) * size_t(w.N) * 2u;
@@ -2528,7 +2564,7 @@ void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
         hrx_buffer_ref_t rf[5] = {w.qweight.ref(), x_f16.ref(tx_off), w.scales.ref(), w.sv.ref(), y.ref(ty_off)};
         QrawWmmaConsts qc{tc, w.M, w.N, w.M, out_bf16 ? 1 : 0};
         ctx.dispatch(mod_dense_, t16_k, 1u, static_cast<uint32_t>(w.M / 128), 1u,
-                     rf, 5, &qc, sizeof(qc), 256u, 1u, 1u);
+                     rf, 5, &qc, sizeof(qc), tpw, 1u, 1u);
       }
       return;
     }
@@ -3765,7 +3801,8 @@ void HtrW11Kernels::moe_routed_decode_k3p_plan_w13(const htr::HrxContext& ctx,
                                                    const htr::HrxBuffer& plan_num_grp,
                                                    uint32_t ng_host, int max_cnt,
                                                    int T, int top_k,
-                                                   float swiglu_limit) const {
+                                                   float swiglu_limit,
+                                                   bool run_swiglu) const {
   if (!has_moe_k3p_) throw std::runtime_error("moe_routed_decode_k3p_plan_w13: k3p module not loaded");
   if (ng_host == 0 || T <= 0 || top_k <= 0) return;
   const HtrW11MoePool& w13 = layer.w13;
@@ -3797,6 +3834,7 @@ void HtrW11Kernels::moe_routed_decode_k3p_plan_w13(const htr::HrxContext& ctx,
                  static_cast<uint32_t>(w13.M / 128), ng_host, 1u,
                  refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
   }
+  if (!run_swiglu) return;
   const uint32_t limit_bits = std::bit_cast<uint32_t>(swiglu_limit);
   hrx_buffer_ref_t srefs[4] = {
       scratch_mid.ref(), topk_ids_i32.ref(), w2.su.ref(), scratch_h.ref(),

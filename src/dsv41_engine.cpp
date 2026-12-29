@@ -6912,7 +6912,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       constexpr size_t kArrBytes = 1280u; // 320 * int32 (> 288), 256-byte aligned
       constexpr size_t kHalfOff  = 8192u;
       auto* base = static_cast<uint8_t*>(b_dec_hbm_plan_.host_ptr()) + layer_plan_off;
-      auto fill_plan = [&](size_t base_off, uint8_t want_ready, uint32_t& out_ng, int& out_max_c) {
+      auto fill_plan = [&](size_t base_off, uint8_t want_ready, uint32_t& out_ng, int& out_max_c, int& out_nsl) {
         auto* ge   = reinterpret_cast<int32_t*>(base + base_off + 0u * kArrBytes);
         auto* goff = reinterpret_cast<int32_t*>(base + base_off + 1u * kArrBytes);
         auto* gcnt = reinterpret_cast<int32_t*>(base + base_off + 2u * kArrBytes);
@@ -6943,12 +6943,14 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
         *ngrp = ng;
         out_ng = static_cast<uint32_t>(ng);
         out_max_c = max_c;
+        out_nsl = cur;
       };
 
       uint32_t ng_hit = 0, ng_miss = 0;
       int max_c_hit = 0, max_c_miss = 0;
-      fill_plan(0u,       1u, ng_hit,  max_c_hit);
-      fill_plan(kHalfOff, 0u, ng_miss, max_c_miss);
+      int nsl_hit = 0, nsl_miss = 0;
+      fill_plan(0u,       1u, ng_hit,  max_c_hit,  nsl_hit);
+      fill_plan(kHalfOff, 0u, ng_miss, max_c_miss, nsl_miss);
 
       auto h_ge   = b_dec_hbm_plan_.alias_slice(layer_plan_off + 0u * kArrBytes, kArrBytes);
       auto h_goff = b_dec_hbm_plan_.alias_slice(layer_plan_off + 1u * kArrBytes, kArrBytes);
@@ -6964,11 +6966,18 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       auto m_stk  = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 4u * kArrBytes, kArrBytes);
       auto m_ng   = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 5u * kArrBytes, 64u);
 
+      static const bool no_ssl_sw_ab = env_flag_enabled("DSV41_NO_SSL_SWIGLU");
+      const bool use_ssl_sw_ab = !no_ssl_sw_ab && ops_.has_k3p_ssl_swiglu();
       // PASS A (Hits — ZERO NVMe wait! Overlaps ~1.5 ms GPU compute with missed experts' NVMe DMA!)
       htr_.moe_routed_decode_k3p_rht_x(*ctx_, b_x_, lw.moe, b_topk_idx_, b_moe_xrot_, T, K, skip_rht_x);
       htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_topk_idx_, b_moe_xrot_, b_moe_mid_, b_moe_h_,
                                           h_ge, h_goff, h_gcnt, h_ssl, h_stk, h_ng,
-                                          ng_hit, max_c_hit, T, K, Config::SWIGLU_LIMIT);
+                                          ng_hit, max_c_hit, T, K, Config::SWIGLU_LIMIT,
+                                          /*run_swiglu=*/!use_ssl_sw_ab);
+      if (use_ssl_sw_ab) {
+        ops_.k3p_swiglu_rht128_ssl_f16(*ctx_, b_moe_mid_, b_topk_idx_, h_ssl, lw.moe.w2.su, b_moe_h_,
+                                       nsl_hit, lw.moe.w2.N, Config::SWIGLU_LIMIT);
+      }
       htr_.moe_routed_decode_k3p_plan_w2(*ctx_, lw.moe, b_moe_h_, b_moe_out_,
                                          h_ge, h_goff, h_gcnt, h_ssl, h_ng,
                                          ng_hit, max_c_hit);
@@ -6980,7 +6989,12 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       }
       htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_topk_idx_, b_moe_xrot_, b_dec_hbm_mid_, b_moe_h_,
                                           m_ge, m_goff, m_gcnt, m_ssl, m_stk, m_ng,
-                                          ng_miss, max_c_miss, T, K, Config::SWIGLU_LIMIT);
+                                          ng_miss, max_c_miss, T, K, Config::SWIGLU_LIMIT,
+                                          /*run_swiglu=*/!use_ssl_sw_ab);
+      if (use_ssl_sw_ab) {
+        ops_.k3p_swiglu_rht128_ssl_f16(*ctx_, b_dec_hbm_mid_, b_topk_idx_, m_ssl, lw.moe.w2.su, b_moe_h_,
+                                       nsl_miss, lw.moe.w2.N, Config::SWIGLU_LIMIT);
+      }
       ctx_->flush();
       for (const auto& r : streaming_pinned_cur_) {
         if (!exp_ready[r.expert_id % E]) expert_cache_.wait_all_ready(r.slot_id);

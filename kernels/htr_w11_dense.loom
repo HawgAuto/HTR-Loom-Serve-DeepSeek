@@ -144826,3 +144826,2253 @@ kernel.def export("htr_w11_woa8_qraw_wmma_t16_soa_k16") @htr_w11_woa8_qraw_wmma_
   kernel.return
 }
 
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_w11_qraw_wmma_t16_soa_k12_ks4(
+    %tid: reg<amdgpu.vgpr>,
+    %bx_t: reg<amdgpu.sgpr>,
+    %by_m: reg<amdgpu.sgpr>,
+    %qw_base: reg<amdgpu.sgpr x2>,
+    %x_f16: reg<amdgpu.sgpr x2>,
+    %scales_base: reg<amdgpu.sgpr x2>,
+    %sv_base: reg<amdgpu.sgpr x2>,
+    %out_base: reg<amdgpu.sgpr x2>,
+    %T: reg<amdgpu.sgpr>,
+    %M: reg<amdgpu.sgpr>,
+    %N: reg<amdgpu.sgpr>,
+    %out_stride: reg<amdgpu.sgpr>,
+    %out_bf16: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 33024} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  %r = v_and_b32_src0_inline %lane, 15
+  %half = v_lshrrev_b32_src0_inline %lane, 4
+  %t12k4s0_133008 = s_mov_b32 0
+  %t12k4s1_133009 = s_mov_b32 1
+  %t12k4s2_133010 = s_mov_b32 2
+  %t12k4s3_133011 = s_mov_b32 3
+  %t12k4s4_133012 = s_mov_b32 4
+  %t12k4s5_133013 = s_mov_b32 5
+  %t12k4s7_133014 = s_mov_b32 7
+  %t12k4s8_133015 = s_mov_b32 8
+  %t12k4s9_133016 = s_mov_b32 9
+  %t12k4s10_133017 = s_mov_b32 10
+  %t12k4s12_133018 = s_mov_b32 12
+  %t12k4sstb_133019 = s_mov_b32 3072
+  %t12k4nt_133020 = s_lshr_b32 %N, %t12k4s4_133012
+  %t12k4mt_133021 = s_lshl_b32 %by_m, %t12k4s3_133011
+  %t12k4wms_133023 = s_and_b32 %w_s, %t12k4s7_133014
+  %t12k4ksid_133024 = s_lshr_b32 %w_s, %t12k4s3_133011
+  %t12k4mtw_133022 = s_add_u32 %t12k4mt_133021, %t12k4wms_133023
+  %t12k4mgw_133025 = s_lshr_b32 %t12k4mtw_133022, %t12k4s2_133010
+  %t12k4mlw_133026 = s_and_b32 %t12k4mtw_133022, %t12k4s3_133011
+  %t12k4ngc_133027 = s_lshr_b32 %t12k4nt_133020, %t12k4s3_133011
+  %t12k4mgb_133028 = s_mul_i32 %t12k4ngc_133027, %t12k4sstb_133019
+  %t12k4olo_133029 = s_mul_i32 %t12k4mgw_133025, %t12k4mgb_133028
+  %t12k4ohi_133030 = s_mul_hi_u32 %t12k4mgw_133025, %t12k4mgb_133028
+  %plo_133031 = slice %qw_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_133032 = slice %qw_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %nlo_133033, %cy0_133034 = s_add_co_u32 %plo_133031, %t12k4olo_133029
+  %nhi_133035, %cy1_133036 = s_addc_u32 %phi_133032, %t12k4ohi_133030, %cy0_133034
+  %ptr_133037 = concat(%nlo_133033, %nhi_133035) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t12k4ml128s_133038 = s_lshl_b32 %t12k4mlw_133026, %t12k4s7_133014
+  %t12k4ml128v_133039 = v_mov_b32_copy %t12k4ml128s_133038
+  %t12k4h16_133040 = v_lshlrev_b32_src0_inline %half, 4
+  %t12k4mhb_133041 = v_add_u32 %t12k4ml128v_133039, %t12k4h16_133040
+  %t12k4pr_133042 = v_lshrrev_b32_src0_inline %r, 1
+  %t12k4od_133043 = v_and_b32_src0_inline %r, 1
+  %t12k4p2_133044 = v_lshlrev_b32_src0_inline %t12k4pr_133042, 1
+  %t12k4p3_133045 = v_add_u32 %t12k4p2_133044, %t12k4pr_133042
+  %t12k4w0i_133046 = v_add_u32 %t12k4p3_133045, %t12k4od_133043
+  %t12k4gb0_133047 = v_lshrrev_b32_src0_inline %t12k4w0i_133046, 2
+  %t12k4gc0_133048 = v_and_b32_src0_inline %t12k4w0i_133046, 3
+  %t12k4gbs0_133049 = v_lshlrev_b32_src0_inline %t12k4gb0_133047, 9
+  %t12k4gcs0_133050 = v_lshlrev_b32_src0_inline %t12k4gc0_133048, 2
+  %t12k4go0_133051 = v_add_u32 %t12k4gbs0_133049, %t12k4gcs0_133050
+  %t12k4loj0_133052 = v_add_u32 %t12k4mhb_133041, %t12k4go0_133051
+  %t12k4j1_133054 = v_mov_b32 1
+  %t12k4gv1_133053 = v_add_u32 %t12k4w0i_133046, %t12k4j1_133054
+  %t12k4gb1_133055 = v_lshrrev_b32_src0_inline %t12k4gv1_133053, 2
+  %t12k4gc1_133056 = v_and_b32_src0_inline %t12k4gv1_133053, 3
+  %t12k4gbs1_133057 = v_lshlrev_b32_src0_inline %t12k4gb1_133055, 9
+  %t12k4gcs1_133058 = v_lshlrev_b32_src0_inline %t12k4gc1_133056, 2
+  %t12k4go1_133059 = v_add_u32 %t12k4gbs1_133057, %t12k4gcs1_133058
+  %t12k4loj1_133060 = v_add_u32 %t12k4mhb_133041, %t12k4go1_133059
+  %t12k4boff_133061 = v_lshlrev_b32_src0_inline %t12k4od_133043, 4
+  %t12k4nlinvs_133062 = s_lshl_b32 %t12k4ksid_133024, %t12k4s5_133013
+  %t12k4nlinvv_133063 = v_mov_b32_copy %t12k4nlinvs_133062
+  %t12k4hlo0_133064 = v_add_u32 %t12k4loj0_133052, %t12k4nlinvv_133063
+  %t12k4hlo1_133065 = v_add_u32 %t12k4loj1_133060, %t12k4nlinvv_133063
+  %t12k4c16_133066 = v_mov_b32 16
+  %t12k4rsh2_133067 = v_lshrrev_b32_src0_inline %r, 2
+  %t12k4rsw0_133068 = v_and_b32_src0_inline %t12k4rsh2_133067, 1
+  %t12k4swb_133069 = v_lshlrev_b32_src0_inline %t12k4rsw0_133068, 4
+  %t12k4swb1_133070 = v_xor_b32 %t12k4swb_133069, %t12k4c16_133066
+  %t12k4wx1024s_133071 = s_lshl_b32 %w_s, %t12k4s10_133017
+  %t12k4wx1024v_133072 = v_mov_b32_copy %t12k4wx1024s_133071
+  %t12k4rx32_133073 = v_lshlrev_b32_src0_inline %r, 5
+  %t12k4hx512_133074 = v_lshlrev_b32_src0_inline %half, 9
+  %t12k4rdr0_133075 = v_add_u32 %lds_base, %t12k4wx1024v_133072
+  %t12k4rdr1_133076 = v_add_u32 %t12k4rdr0_133075, %t12k4rx32_133073
+  %t12k4rdc0_133077 = v_add_u32 %t12k4rdr1_133076, %t12k4swb_133069
+  %t12k4rdc1_133078 = v_add_u32 %t12k4rdr1_133076, %t12k4swb1_133070
+  %t12k4wrc0_133079 = v_add_u32 %t12k4rdc0_133077, %t12k4hx512_133074
+  %t12k4wrc1_133080 = v_add_u32 %t12k4rdc1_133078, %t12k4hx512_133074
+  %t12k4xrb_133081 = s_lshl_b32 %N, %t12k4s1_133009
+  %t12k4xrbv_133082 = v_mov_b32_copy %t12k4xrb_133081
+  %t12k4tm1s_133083 = s_sub_u32 %T, %t12k4s1_133009
+  %t12k4tm1v_133084 = v_mov_b32_copy %t12k4tm1s_133083
+  %t12k4t0s_133085 = s_lshl_b32 %bx_t, %t12k4s4_133012
+  %t12k4t0v_133086 = v_mov_b32_copy %t12k4t0s_133085
+  %t12k4ti0_133087 = v_add_u32 %t12k4t0v_133086, %r
+  %t12k4tic_133088 = v_min_u32 %t12k4ti0_133087, %t12k4tm1v_133084
+  %t12k4xrv0_133089 = v_mul_lo_u32 %t12k4tic_133088, %t12k4xrbv_133082
+  %t12k4ga_133090 = v_mov_b32 14641887
+  %t12k4gb_133091 = v_mov_b32 215427
+  %t12k4z_133092 = v_mov_b32 0
+  %t12k4bias_133093 = v_mov_b32 1677747200
+  %t12k4m1534_133094 = s_mov_b32 3858687486
+  %t12k4m16_133095 = v_mov_b32 65535
+  %t12k4c32_133096 = v_mov_b32 32
+  %t12k4z8_133097 = concat(%t12k4z_133092, %t12k4z_133092, %t12k4z_133092, %t12k4z_133092, %t12k4z_133092, %t12k4z_133092, %t12k4z_133092, %t12k4z_133092) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  %t12k4kgi_133098 = s_lshl_b32 %t12k4ksid_133024, %t12k4s1_133009
+  %t12k4lkg0_133099 = s_sub_u32 %t12k4nt_133020, %t12k4s8_133015
+  %t12k4lkg_133100 = s_add_u32 %t12k4lkg0_133099, %t12k4kgi_133098
+  %t12k4lv_i0_0_133101 = global_load_b32_saddr %t12k4hlo0_133064, %ptr_133037 {dlc = 1}
+  %t12k4lv_i0_1_133102 = global_load_b32_saddr %t12k4hlo1_133065, %ptr_133037 {dlc = 1}
+  low.br ^lp_t12k4(%t12k4kgi_133098: reg<amdgpu.sgpr>, %ptr_133037: reg<amdgpu.sgpr x2>, %t12k4z8_133097: reg<amdgpu.vgpr x8>, %t12k4lv_i0_0_133101: reg<amdgpu.vgpr>, %t12k4lv_i0_1_133102: reg<amdgpu.vgpr>)
+^lp_t12k4(%kg: reg<amdgpu.sgpr>, %qwp: reg<amdgpu.sgpr x2>, %a0: reg<amdgpu.vgpr x8>, %t12k4rw_0: reg<amdgpu.vgpr>, %t12k4rw_1: reg<amdgpu.vgpr>):
+  %t12k4km_133103 = s_cmp_lt_u32 %kg, %t12k4lkg_133100
+  low.cond_br %t12k4km_133103, ^bd_t12k4, ^dr_t12k4 : reg<amdgpu.scc>
+^bd_t12k4:
+  %t12k4kgn_133104 = s_add_u32 %kg, %t12k4s8_133015
+  %t12k4xks_m_133105 = s_lshl_b32 %kg, %t12k4s5_133013
+  %t12k4xkv_m_133106 = v_mov_b32_copy %t12k4xks_m_133105
+  %t12k4xad_m_133107 = v_add_u32 %t12k4xrv0_133089, %t12k4xkv_m_133106
+  %xb128_0_133108 = global_load_b128_saddr %t12k4xad_m_133107, %x_f16
+  %xb128_1_133109 = global_load_b128_saddr %t12k4xad_m_133107, %x_f16 {offset = 16}
+  %xb128_0_133110 = global_load_b128_saddr %t12k4xad_m_133107, %x_f16 {offset = 32}
+  %xb128_1_133111 = global_load_b128_saddr %t12k4xad_m_133107, %x_f16 {offset = 48}
+  %plo_133112 = slice %qwp[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_133113 = slice %qwp[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %z_133114 = s_mov_b32 0
+  %nlo_133115, %cy0_133116 = s_add_co_u32 %plo_133112, %t12k4sstb_133019
+  %nhi_133117, %cy1_133118 = s_addc_u32 %phi_133113, %z_133114, %cy0_133116
+  %ptr_133119 = concat(%nlo_133115, %nhi_133117) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t12k4lv_m_0_133120 = global_load_b32_saddr %t12k4hlo0_133064, %ptr_133119 {dlc = 1}
+  %t12k4lv_m_1_133121 = global_load_b32_saddr %t12k4hlo1_133065, %ptr_133119 {dlc = 1}
+  %k12s0_133122 = v_mov_b32 117835012
+  %k12s1_133123 = v_mov_b32 84148994
+  %k12c16_133127 = v_mov_b32 16
+  %k12odd_133124 = v_cmp_ne_i32 %t12k4boff_133061, %t12k4z_133092
+  %k12sel_133125 = v_cndmask_b32 %k12s0_133122, %k12s1_133123, %k12odd_133124
+  %k12u0_133126 = v_perm_b32 %t12k4rw_0, %t12k4rw_1, %k12sel_133125
+  %k12tsh_133128 = v_xor_b32 %t12k4boff_133061, %k12c16_133127
+  %k12ts_133129 = v_lshrrev_b32 %k12tsh_133128, %t12k4rw_1
+  %k12st15_133130 = v_bfe_u32_offset_0_width_inline_low16 %k12ts_133129
+  %k12prev_133131 = v_mov_b32_dpp16 %k12st15_133130 {dpp_ctrl = 289}
+  %k12p0h_133132 = v_lshlrev_b32_src0_inline %k12prev_133131, 16
+  %k12u0h_133133 = v_lshrrev_b32_src0_inline %k12u0_133126, 16
+  %k12p0_133134 = v_or_b32 %k12p0h_133132, %k12u0h_133133
+  %k12u0l_133135 = v_lshlrev_b32_src0_inline %k12u0_133126, 16
+  %k12p1_133136 = v_or_b32 %k12u0l_133135, %k12st15_133130
+  %k12st0_133137 = v_bfe_u32_offset_width_inline %k12p0_133134 {offset = 13, width = 16}
+  %k12st1_133138 = v_bfe_u32_offset_width_inline %k12p0_133134 {offset = 10, width = 16}
+  %k12st2_133139 = v_bfe_u32_offset_width_inline %k12p0_133134 {offset = 7, width = 16}
+  %k12st3_133140 = v_bfe_u32_offset_width_inline %k12p0_133134 {offset = 4, width = 16}
+  %k12st4_133141 = v_bfe_u32_offset_width_inline %k12p0_133134 {offset = 1, width = 16}
+  %k12st5_133142 = v_bfe_u32_offset_width_inline %k12u0_133126 {offset = 14, width = 16}
+  %k12st6_133143 = v_bfe_u32_offset_width_inline %k12u0_133126 {offset = 11, width = 16}
+  %k12st7_133144 = v_bfe_u32_offset_width_inline %k12u0_133126 {offset = 8, width = 16}
+  %k12st8_133145 = v_bfe_u32_offset_width_inline %k12u0_133126 {offset = 5, width = 16}
+  %k12st9_133146 = v_bfe_u32_offset_width_inline %k12u0_133126 {offset = 2, width = 16}
+  %k12st10_133147 = v_bfe_u32_offset_width_inline %k12p1_133136 {offset = 15, width = 16}
+  %k12st11_133148 = v_bfe_u32_offset_width_inline %k12p1_133136 {offset = 12, width = 16}
+  %k12st12_133149 = v_bfe_u32_offset_width_inline %k12p1_133136 {offset = 9, width = 16}
+  %k12st13_133150 = v_bfe_u32_offset_width_inline %k12p1_133136 {offset = 6, width = 16}
+  %k12st14_133151 = v_bfe_u32_offset_width_inline %k12p1_133136 {offset = 3, width = 16}
+  %wfa0_133152 = v_mad_u32_u24 %k12st0_133137, %t12k4ga_133090, %t12k4gb_133091
+  %wfb0_133153 = v_mad_u32_u24 %k12st1_133138, %t12k4ga_133090, %t12k4gb_133091
+  %wfl0_133154 = v_sad_u8 %wfa0_133152, %t12k4z_133092, %t12k4bias_133093
+  %wfw0_133155 = v_sad_hi_u8 %wfb0_133153, %t12k4z_133092, %wfl0_133154
+  %wfp0_133156 = v_pk_add_f16 %wfw0_133155, %t12k4m1534_133094
+  %wfa1_133157 = v_mad_u32_u24 %k12st2_133139, %t12k4ga_133090, %t12k4gb_133091
+  %wfb1_133158 = v_mad_u32_u24 %k12st3_133140, %t12k4ga_133090, %t12k4gb_133091
+  %wfl1_133159 = v_sad_u8 %wfa1_133157, %t12k4z_133092, %t12k4bias_133093
+  %wfw1_133160 = v_sad_hi_u8 %wfb1_133158, %t12k4z_133092, %wfl1_133159
+  %wfp1_133161 = v_pk_add_f16 %wfw1_133160, %t12k4m1534_133094
+  %wfa2_133162 = v_mad_u32_u24 %k12st4_133141, %t12k4ga_133090, %t12k4gb_133091
+  %wfb2_133163 = v_mad_u32_u24 %k12st5_133142, %t12k4ga_133090, %t12k4gb_133091
+  %wfl2_133164 = v_sad_u8 %wfa2_133162, %t12k4z_133092, %t12k4bias_133093
+  %wfw2_133165 = v_sad_hi_u8 %wfb2_133163, %t12k4z_133092, %wfl2_133164
+  %wfp2_133166 = v_pk_add_f16 %wfw2_133165, %t12k4m1534_133094
+  %wfa3_133167 = v_mad_u32_u24 %k12st6_133143, %t12k4ga_133090, %t12k4gb_133091
+  %wfb3_133168 = v_mad_u32_u24 %k12st7_133144, %t12k4ga_133090, %t12k4gb_133091
+  %wfl3_133169 = v_sad_u8 %wfa3_133167, %t12k4z_133092, %t12k4bias_133093
+  %wfw3_133170 = v_sad_hi_u8 %wfb3_133168, %t12k4z_133092, %wfl3_133169
+  %wfp3_133171 = v_pk_add_f16 %wfw3_133170, %t12k4m1534_133094
+  %wfa4_133172 = v_mad_u32_u24 %k12st8_133145, %t12k4ga_133090, %t12k4gb_133091
+  %wfb4_133173 = v_mad_u32_u24 %k12st9_133146, %t12k4ga_133090, %t12k4gb_133091
+  %wfl4_133174 = v_sad_u8 %wfa4_133172, %t12k4z_133092, %t12k4bias_133093
+  %wfw4_133175 = v_sad_hi_u8 %wfb4_133173, %t12k4z_133092, %wfl4_133174
+  %wfp4_133176 = v_pk_add_f16 %wfw4_133175, %t12k4m1534_133094
+  %wfa5_133177 = v_mad_u32_u24 %k12st10_133147, %t12k4ga_133090, %t12k4gb_133091
+  %wfb5_133178 = v_mad_u32_u24 %k12st11_133148, %t12k4ga_133090, %t12k4gb_133091
+  %wfl5_133179 = v_sad_u8 %wfa5_133177, %t12k4z_133092, %t12k4bias_133093
+  %wfw5_133180 = v_sad_hi_u8 %wfb5_133178, %t12k4z_133092, %wfl5_133179
+  %wfp5_133181 = v_pk_add_f16 %wfw5_133180, %t12k4m1534_133094
+  %wfa6_133182 = v_mad_u32_u24 %k12st12_133149, %t12k4ga_133090, %t12k4gb_133091
+  %wfb6_133183 = v_mad_u32_u24 %k12st13_133150, %t12k4ga_133090, %t12k4gb_133091
+  %wfl6_133184 = v_sad_u8 %wfa6_133182, %t12k4z_133092, %t12k4bias_133093
+  %wfw6_133185 = v_sad_hi_u8 %wfb6_133183, %t12k4z_133092, %wfl6_133184
+  %wfp6_133186 = v_pk_add_f16 %wfw6_133185, %t12k4m1534_133094
+  %wfa7_133187 = v_mad_u32_u24 %k12st14_133151, %t12k4ga_133090, %t12k4gb_133091
+  %wfb7_133188 = v_mad_u32_u24 %k12st15_133130, %t12k4ga_133090, %t12k4gb_133091
+  %wfl7_133189 = v_sad_u8 %wfa7_133187, %t12k4z_133092, %t12k4bias_133093
+  %wfw7_133190 = v_sad_hi_u8 %wfb7_133188, %t12k4z_133092, %wfl7_133189
+  %wfp7_133191 = v_pk_add_f16 %wfw7_133190, %t12k4m1534_133094
+  %t12k4wfl4_m_133192 = concat(%wfp0_133156, %wfp1_133161, %wfp2_133166, %wfp3_133171) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t12k4wfh4_m_133193 = concat(%wfp4_133176, %wfp5_133181, %wfp6_133186, %wfp7_133191) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t12k4wrc0_133079, %t12k4wfl4_m_133192
+  ds_write_b128 %t12k4wrc1_133080, %t12k4wfh4_m_133193
+  %t12k4a0l_m_133194 = ds_read_b128 %t12k4rdc0_133077
+  %t12k4a0h_m_133195 = ds_read_b128 %t12k4rdc1_133078
+  %t12k4a0f_m_133196 = concat(%t12k4a0l_m_133194, %t12k4a0h_m_133195) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4a1l_m_133197 = ds_read_b128 %t12k4rdc0_133077 {offset = 512}
+  %t12k4a1h_m_133198 = ds_read_b128 %t12k4rdc1_133078 {offset = 512}
+  %t12k4a1f_m_133199 = concat(%t12k4a1l_m_133197, %t12k4a1h_m_133198) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4bf0_m_133200 = concat(%xb128_0_133108, %xb128_1_133109) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4ao0_m_133201 = v_wmma_f32_16x16x16_f16 %t12k4a0f_m_133196, %t12k4bf0_m_133200, %a0
+  %t12k4bf1_m_133202 = concat(%xb128_0_133110, %xb128_1_133111) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4ao1_m_133203 = v_wmma_f32_16x16x16_f16 %t12k4a1f_m_133199, %t12k4bf1_m_133202, %t12k4ao0_m_133201
+  low.br ^lp_t12k4(%t12k4kgn_133104: reg<amdgpu.sgpr>, %ptr_133119: reg<amdgpu.sgpr x2>, %t12k4ao1_m_133203: reg<amdgpu.vgpr x8>, %t12k4lv_m_0_133120: reg<amdgpu.vgpr>, %t12k4lv_m_1_133121: reg<amdgpu.vgpr>)
+^dr_t12k4:
+  %t12k4xks_t_133204 = s_lshl_b32 %kg, %t12k4s5_133013
+  %t12k4xkv_t_133205 = v_mov_b32_copy %t12k4xks_t_133204
+  %t12k4xad_t_133206 = v_add_u32 %t12k4xrv0_133089, %t12k4xkv_t_133205
+  %xb128_0_133207 = global_load_b128_saddr %t12k4xad_t_133206, %x_f16
+  %xb128_1_133208 = global_load_b128_saddr %t12k4xad_t_133206, %x_f16 {offset = 16}
+  %xb128_0_133209 = global_load_b128_saddr %t12k4xad_t_133206, %x_f16 {offset = 32}
+  %xb128_1_133210 = global_load_b128_saddr %t12k4xad_t_133206, %x_f16 {offset = 48}
+  %k12s0_133211 = v_mov_b32 117835012
+  %k12s1_133212 = v_mov_b32 84148994
+  %k12c16_133216 = v_mov_b32 16
+  %k12odd_133213 = v_cmp_ne_i32 %t12k4boff_133061, %t12k4z_133092
+  %k12sel_133214 = v_cndmask_b32 %k12s0_133211, %k12s1_133212, %k12odd_133213
+  %k12u0_133215 = v_perm_b32 %t12k4rw_0, %t12k4rw_1, %k12sel_133214
+  %k12tsh_133217 = v_xor_b32 %t12k4boff_133061, %k12c16_133216
+  %k12ts_133218 = v_lshrrev_b32 %k12tsh_133217, %t12k4rw_1
+  %k12st15_133219 = v_bfe_u32_offset_0_width_inline_low16 %k12ts_133218
+  %k12prev_133220 = v_mov_b32_dpp16 %k12st15_133219 {dpp_ctrl = 289}
+  %k12p0h_133221 = v_lshlrev_b32_src0_inline %k12prev_133220, 16
+  %k12u0h_133222 = v_lshrrev_b32_src0_inline %k12u0_133215, 16
+  %k12p0_133223 = v_or_b32 %k12p0h_133221, %k12u0h_133222
+  %k12u0l_133224 = v_lshlrev_b32_src0_inline %k12u0_133215, 16
+  %k12p1_133225 = v_or_b32 %k12u0l_133224, %k12st15_133219
+  %k12st0_133226 = v_bfe_u32_offset_width_inline %k12p0_133223 {offset = 13, width = 16}
+  %k12st1_133227 = v_bfe_u32_offset_width_inline %k12p0_133223 {offset = 10, width = 16}
+  %k12st2_133228 = v_bfe_u32_offset_width_inline %k12p0_133223 {offset = 7, width = 16}
+  %k12st3_133229 = v_bfe_u32_offset_width_inline %k12p0_133223 {offset = 4, width = 16}
+  %k12st4_133230 = v_bfe_u32_offset_width_inline %k12p0_133223 {offset = 1, width = 16}
+  %k12st5_133231 = v_bfe_u32_offset_width_inline %k12u0_133215 {offset = 14, width = 16}
+  %k12st6_133232 = v_bfe_u32_offset_width_inline %k12u0_133215 {offset = 11, width = 16}
+  %k12st7_133233 = v_bfe_u32_offset_width_inline %k12u0_133215 {offset = 8, width = 16}
+  %k12st8_133234 = v_bfe_u32_offset_width_inline %k12u0_133215 {offset = 5, width = 16}
+  %k12st9_133235 = v_bfe_u32_offset_width_inline %k12u0_133215 {offset = 2, width = 16}
+  %k12st10_133236 = v_bfe_u32_offset_width_inline %k12p1_133225 {offset = 15, width = 16}
+  %k12st11_133237 = v_bfe_u32_offset_width_inline %k12p1_133225 {offset = 12, width = 16}
+  %k12st12_133238 = v_bfe_u32_offset_width_inline %k12p1_133225 {offset = 9, width = 16}
+  %k12st13_133239 = v_bfe_u32_offset_width_inline %k12p1_133225 {offset = 6, width = 16}
+  %k12st14_133240 = v_bfe_u32_offset_width_inline %k12p1_133225 {offset = 3, width = 16}
+  %wfa0_133241 = v_mad_u32_u24 %k12st0_133226, %t12k4ga_133090, %t12k4gb_133091
+  %wfb0_133242 = v_mad_u32_u24 %k12st1_133227, %t12k4ga_133090, %t12k4gb_133091
+  %wfl0_133243 = v_sad_u8 %wfa0_133241, %t12k4z_133092, %t12k4bias_133093
+  %wfw0_133244 = v_sad_hi_u8 %wfb0_133242, %t12k4z_133092, %wfl0_133243
+  %wfp0_133245 = v_pk_add_f16 %wfw0_133244, %t12k4m1534_133094
+  %wfa1_133246 = v_mad_u32_u24 %k12st2_133228, %t12k4ga_133090, %t12k4gb_133091
+  %wfb1_133247 = v_mad_u32_u24 %k12st3_133229, %t12k4ga_133090, %t12k4gb_133091
+  %wfl1_133248 = v_sad_u8 %wfa1_133246, %t12k4z_133092, %t12k4bias_133093
+  %wfw1_133249 = v_sad_hi_u8 %wfb1_133247, %t12k4z_133092, %wfl1_133248
+  %wfp1_133250 = v_pk_add_f16 %wfw1_133249, %t12k4m1534_133094
+  %wfa2_133251 = v_mad_u32_u24 %k12st4_133230, %t12k4ga_133090, %t12k4gb_133091
+  %wfb2_133252 = v_mad_u32_u24 %k12st5_133231, %t12k4ga_133090, %t12k4gb_133091
+  %wfl2_133253 = v_sad_u8 %wfa2_133251, %t12k4z_133092, %t12k4bias_133093
+  %wfw2_133254 = v_sad_hi_u8 %wfb2_133252, %t12k4z_133092, %wfl2_133253
+  %wfp2_133255 = v_pk_add_f16 %wfw2_133254, %t12k4m1534_133094
+  %wfa3_133256 = v_mad_u32_u24 %k12st6_133232, %t12k4ga_133090, %t12k4gb_133091
+  %wfb3_133257 = v_mad_u32_u24 %k12st7_133233, %t12k4ga_133090, %t12k4gb_133091
+  %wfl3_133258 = v_sad_u8 %wfa3_133256, %t12k4z_133092, %t12k4bias_133093
+  %wfw3_133259 = v_sad_hi_u8 %wfb3_133257, %t12k4z_133092, %wfl3_133258
+  %wfp3_133260 = v_pk_add_f16 %wfw3_133259, %t12k4m1534_133094
+  %wfa4_133261 = v_mad_u32_u24 %k12st8_133234, %t12k4ga_133090, %t12k4gb_133091
+  %wfb4_133262 = v_mad_u32_u24 %k12st9_133235, %t12k4ga_133090, %t12k4gb_133091
+  %wfl4_133263 = v_sad_u8 %wfa4_133261, %t12k4z_133092, %t12k4bias_133093
+  %wfw4_133264 = v_sad_hi_u8 %wfb4_133262, %t12k4z_133092, %wfl4_133263
+  %wfp4_133265 = v_pk_add_f16 %wfw4_133264, %t12k4m1534_133094
+  %wfa5_133266 = v_mad_u32_u24 %k12st10_133236, %t12k4ga_133090, %t12k4gb_133091
+  %wfb5_133267 = v_mad_u32_u24 %k12st11_133237, %t12k4ga_133090, %t12k4gb_133091
+  %wfl5_133268 = v_sad_u8 %wfa5_133266, %t12k4z_133092, %t12k4bias_133093
+  %wfw5_133269 = v_sad_hi_u8 %wfb5_133267, %t12k4z_133092, %wfl5_133268
+  %wfp5_133270 = v_pk_add_f16 %wfw5_133269, %t12k4m1534_133094
+  %wfa6_133271 = v_mad_u32_u24 %k12st12_133238, %t12k4ga_133090, %t12k4gb_133091
+  %wfb6_133272 = v_mad_u32_u24 %k12st13_133239, %t12k4ga_133090, %t12k4gb_133091
+  %wfl6_133273 = v_sad_u8 %wfa6_133271, %t12k4z_133092, %t12k4bias_133093
+  %wfw6_133274 = v_sad_hi_u8 %wfb6_133272, %t12k4z_133092, %wfl6_133273
+  %wfp6_133275 = v_pk_add_f16 %wfw6_133274, %t12k4m1534_133094
+  %wfa7_133276 = v_mad_u32_u24 %k12st14_133240, %t12k4ga_133090, %t12k4gb_133091
+  %wfb7_133277 = v_mad_u32_u24 %k12st15_133219, %t12k4ga_133090, %t12k4gb_133091
+  %wfl7_133278 = v_sad_u8 %wfa7_133276, %t12k4z_133092, %t12k4bias_133093
+  %wfw7_133279 = v_sad_hi_u8 %wfb7_133277, %t12k4z_133092, %wfl7_133278
+  %wfp7_133280 = v_pk_add_f16 %wfw7_133279, %t12k4m1534_133094
+  %t12k4wfl4_t_133281 = concat(%wfp0_133245, %wfp1_133250, %wfp2_133255, %wfp3_133260) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t12k4wfh4_t_133282 = concat(%wfp4_133265, %wfp5_133270, %wfp6_133275, %wfp7_133280) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t12k4wrc0_133079, %t12k4wfl4_t_133281
+  ds_write_b128 %t12k4wrc1_133080, %t12k4wfh4_t_133282
+  %t12k4a0l_t_133283 = ds_read_b128 %t12k4rdc0_133077
+  %t12k4a0h_t_133284 = ds_read_b128 %t12k4rdc1_133078
+  %t12k4a0f_t_133285 = concat(%t12k4a0l_t_133283, %t12k4a0h_t_133284) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4a1l_t_133286 = ds_read_b128 %t12k4rdc0_133077 {offset = 512}
+  %t12k4a1h_t_133287 = ds_read_b128 %t12k4rdc1_133078 {offset = 512}
+  %t12k4a1f_t_133288 = concat(%t12k4a1l_t_133286, %t12k4a1h_t_133287) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4bf0_t_133289 = concat(%xb128_0_133207, %xb128_1_133208) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4ao0_t_133290 = v_wmma_f32_16x16x16_f16 %t12k4a0f_t_133285, %t12k4bf0_t_133289, %a0
+  %t12k4bf1_t_133291 = concat(%xb128_0_133209, %xb128_1_133210) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t12k4ao1_t_133292 = v_wmma_f32_16x16x16_f16 %t12k4a1f_t_133288, %t12k4bf1_t_133291, %t12k4ao0_t_133290
+  low.br ^ep_t12k4(%t12k4ao1_t_133292: reg<amdgpu.vgpr x8>)
+^ep_t12k4(%af: reg<amdgpu.vgpr x8>):
+  s_barrier
+  %t12k4lx8_133293 = v_lshlrev_b32_src0_inline %lane, 3
+  %t12k4lx16_133294 = v_lshlrev_b32_src0_inline %lane, 4
+  %t12k4bx256_133295 = s_lshl_b32 %by_m, %t12k4s8_133015
+  %t12k4scv_133296 = v_mov_b32_copy %t12k4bx256_133295
+  %t12k4scad_133297 = v_add_u32 %t12k4scv_133296, %t12k4lx8_133293
+  %t12k4sc0_133298 = global_load_b32_saddr %t12k4scad_133297, %scales_base
+  %t12k4sc1_133299 = global_load_b32_saddr %t12k4scad_133297, %scales_base {offset = 4}
+  %t12k4sf0_133300 = v_cvt_f32_f16 %t12k4sc0_133298
+  %t12k4sf1_133301 = v_cvt_f32_f16_input_high %t12k4sc0_133298
+  %t12k4sf2_133302 = v_cvt_f32_f16 %t12k4sc1_133299
+  %t12k4sf3_133303 = v_cvt_f32_f16_input_high %t12k4sc1_133299
+  %t12k4bx16_133304 = s_lshl_b32 %by_m, %t12k4s4_133012
+  %t12k4svv_133305 = v_mov_b32_copy %t12k4bx16_133304
+  %t12k4lwsv_133306 = v_lshrrev_b32_src0_inline %lane, 3
+  %t12k4lwx4sv_133307 = v_lshlrev_b32_src0_inline %t12k4lwsv_133306, 2
+  %t12k4svad_133308 = v_add_u32 %t12k4svv_133305, %t12k4lwx4sv_133307
+  %t12k4svu32_133309 = global_load_b32_saddr %t12k4svad_133308, %sv_base
+  %t12k4lnsv_133310 = v_and_b32_src0_inline %lane, 7
+  %t12k4svsh_133311 = v_lshlrev_b32_src0_inline %t12k4lnsv_133310, 2
+  %t12k4sv4_133312 = v_lshrrev_b32 %t12k4svsh_133311, %t12k4svu32_133309
+  %t12k4svb0_133313 = v_and_b32_src0_inline %t12k4sv4_133312, 1
+  %t12k4svm0_133314 = v_lshlrev_b32_src0_inline %t12k4svb0_133313, 31
+  %t12k4svs1_133315 = v_lshrrev_b32_src0_inline %t12k4sv4_133312, 1
+  %t12k4svb1_133316 = v_and_b32_src0_inline %t12k4svs1_133315, 1
+  %t12k4svm1_133317 = v_lshlrev_b32_src0_inline %t12k4svb1_133316, 31
+  %t12k4svs2_133318 = v_lshrrev_b32_src0_inline %t12k4sv4_133312, 2
+  %t12k4svb2_133319 = v_and_b32_src0_inline %t12k4svs2_133318, 1
+  %t12k4svm2_133320 = v_lshlrev_b32_src0_inline %t12k4svb2_133319, 31
+  %t12k4svs3_133321 = v_lshrrev_b32_src0_inline %t12k4sv4_133312, 3
+  %t12k4svb3_133322 = v_and_b32_src0_inline %t12k4svs3_133321, 1
+  %t12k4svm3_133323 = v_lshlrev_b32_src0_inline %t12k4svb3_133322, 31
+  %t12k4c516_133324 = v_mov_b32 516
+  %t12k4cinv_133325 = v_mov_b32 974958851
+  %t12k4c7f_133326 = v_mov_b32 32767
+  %t12k4sbf_133327 = v_mov_b32 117834498
+  %t12k4s8256_133335 = s_mov_b32 8256
+  %t12k4wx16s_133328 = s_lshl_b32 %t12k4wms_133023, %t12k4s4_133012
+  %t12k4wx16v_133329 = v_mov_b32_copy %t12k4wx16s_133328
+  %t12k4mh_133330 = v_add_u32 %t12k4wx16v_133329, %half
+  %t12k4mhb_133331 = v_lshlrev_b32_src0_inline %t12k4mh_133330, 2
+  %t12k4rx516_133332 = v_mul_lo_u32 %r, %t12k4c516_133324
+  %t12k4ksoffs_133336 = s_mul_i32 %t12k4ksid_133024, %t12k4s8256_133335
+  %t12k4ksoffv_133337 = v_mov_b32_copy %t12k4ksoffs_133336
+  %t12k4lwrb_133338 = v_add_u32 %lds_base, %t12k4ksoffv_133337
+  %t12k4lwr0_133333 = v_add_u32 %t12k4lwrb_133338, %t12k4rx516_133332
+  %t12k4lwr_133334 = v_add_u32 %t12k4lwr0_133333, %t12k4mhb_133331
+  %t12k4ev_0_133339 = slice %af[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_0_133339
+  %t12k4ev_1_133340 = slice %af[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_1_133340 {offset = 8}
+  %t12k4ev_2_133341 = slice %af[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_2_133341 {offset = 16}
+  %t12k4ev_3_133342 = slice %af[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_3_133342 {offset = 24}
+  %t12k4ev_4_133343 = slice %af[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_4_133343 {offset = 32}
+  %t12k4ev_5_133344 = slice %af[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_5_133344 {offset = 40}
+  %t12k4ev_6_133345 = slice %af[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_6_133345 {offset = 48}
+  %t12k4ev_7_133346 = slice %af[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t12k4lwr_133334, %t12k4ev_7_133346 {offset = 56}
+  s_barrier
+  %t12k4s516_133347 = s_mov_b32 516
+  %t12k4wtrds_133348 = s_mul_i32 %w_s, %t12k4s516_133347
+  %t12k4wtrdv_133349 = v_mov_b32_copy %t12k4wtrds_133348
+  %t12k4lrd0_133350 = v_add_u32 %lds_base, %t12k4wtrdv_133349
+  %t12k4lrd_133351 = v_add_u32 %t12k4lrd0_133350, %t12k4lx16_133294
+  %t12k4orbf_133352 = s_lshl_b32 %out_stride, %t12k4s2_133010
+  %t12k4orbb_133353 = s_lshl_b32 %out_stride, %t12k4s1_133009
+  %t12k4obbf_133354 = s_lshl_b32 %by_m, %t12k4s9_133016
+  %t12k4isf32_133355 = s_cmp_eq_i32 %out_bf16, %t12k4s0_133008
+  %t12k4s16_133356 = s_mov_b32 16
+  %t12k4tg_133357 = s_add_u32 %t12k4t0s_133085, %w_s
+  %t12k4wlt16_133359 = s_cmp_lt_u32 %w_s, %t12k4s16_133356
+  low.cond_br %t12k4wlt16_133359, ^w16ok_t12k4, ^eps_t12k4 : reg<amdgpu.scc>
+^w16ok_t12k4:
+  %t12k4tok_133358 = s_cmp_lt_u32 %t12k4tg_133357, %T
+  low.cond_br %t12k4tok_133358, ^epd_t12k4, ^eps_t12k4 : reg<amdgpu.scc>
+^epd_t12k4:
+  %t12k4yr0_0_133360 = ds_read_b32 %t12k4lrd_133351 {offset = 0}
+  %t12k4yr1_0_133361 = ds_read_b32 %t12k4lrd_133351 {offset = 8256}
+  %t12k4ys1_0_133362 = v_add_f32 %t12k4yr0_0_133360, %t12k4yr1_0_133361
+  %t12k4yr2_0_133363 = ds_read_b32 %t12k4lrd_133351 {offset = 16512}
+  %t12k4ys2_0_133364 = v_add_f32 %t12k4ys1_0_133362, %t12k4yr2_0_133363
+  %t12k4yr3_0_133365 = ds_read_b32 %t12k4lrd_133351 {offset = 24768}
+  %t12k4ys3_0_133366 = v_add_f32 %t12k4ys2_0_133364, %t12k4yr3_0_133365
+  %t12k4yr0_1_133367 = ds_read_b32 %t12k4lrd_133351 {offset = 4}
+  %t12k4yr1_1_133368 = ds_read_b32 %t12k4lrd_133351 {offset = 8260}
+  %t12k4ys1_1_133369 = v_add_f32 %t12k4yr0_1_133367, %t12k4yr1_1_133368
+  %t12k4yr2_1_133370 = ds_read_b32 %t12k4lrd_133351 {offset = 16516}
+  %t12k4ys2_1_133371 = v_add_f32 %t12k4ys1_1_133369, %t12k4yr2_1_133370
+  %t12k4yr3_1_133372 = ds_read_b32 %t12k4lrd_133351 {offset = 24772}
+  %t12k4ys3_1_133373 = v_add_f32 %t12k4ys2_1_133371, %t12k4yr3_1_133372
+  %t12k4yr0_2_133374 = ds_read_b32 %t12k4lrd_133351 {offset = 8}
+  %t12k4yr1_2_133375 = ds_read_b32 %t12k4lrd_133351 {offset = 8264}
+  %t12k4ys1_2_133376 = v_add_f32 %t12k4yr0_2_133374, %t12k4yr1_2_133375
+  %t12k4yr2_2_133377 = ds_read_b32 %t12k4lrd_133351 {offset = 16520}
+  %t12k4ys2_2_133378 = v_add_f32 %t12k4ys1_2_133376, %t12k4yr2_2_133377
+  %t12k4yr3_2_133379 = ds_read_b32 %t12k4lrd_133351 {offset = 24776}
+  %t12k4ys3_2_133380 = v_add_f32 %t12k4ys2_2_133378, %t12k4yr3_2_133379
+  %t12k4yr0_3_133381 = ds_read_b32 %t12k4lrd_133351 {offset = 12}
+  %t12k4yr1_3_133382 = ds_read_b32 %t12k4lrd_133351 {offset = 8268}
+  %t12k4ys1_3_133383 = v_add_f32 %t12k4yr0_3_133381, %t12k4yr1_3_133382
+  %t12k4yr2_3_133384 = ds_read_b32 %t12k4lrd_133351 {offset = 16524}
+  %t12k4ys2_3_133385 = v_add_f32 %t12k4ys1_3_133383, %t12k4yr2_3_133384
+  %t12k4yr3_3_133386 = ds_read_b32 %t12k4lrd_133351 {offset = 24780}
+  %t12k4ys3_3_133387 = v_add_f32 %t12k4ys2_3_133385, %t12k4yr3_3_133386
+  %t12k4ysc_0_133388 = v_mul_f32 %t12k4ys3_0_133366, %t12k4sf0_133300
+  %t12k4ysc_1_133389 = v_mul_f32 %t12k4ys3_1_133373, %t12k4sf1_133301
+  %t12k4ysc_2_133390 = v_mul_f32 %t12k4ys3_2_133380, %t12k4sf2_133302
+  %t12k4ysc_3_133391 = v_mul_f32 %t12k4ys3_3_133387, %t12k4sf3_133303
+  %fa_133392 = v_add_f32 %t12k4ysc_0_133388, %t12k4ysc_1_133389
+  %fb_133393 = v_sub_f32 %t12k4ysc_0_133388, %t12k4ysc_1_133389
+  %fc_133394 = v_add_f32 %t12k4ysc_2_133390, %t12k4ysc_3_133391
+  %fd_133395 = v_sub_f32 %t12k4ysc_2_133390, %t12k4ysc_3_133391
+  %r0_133396 = v_add_f32 %fa_133392, %fc_133394
+  %r1_133397 = v_add_f32 %fb_133393, %fd_133395
+  %r2_133398 = v_sub_f32 %fa_133392, %fc_133394
+  %r3_133399 = v_sub_f32 %fb_133393, %fd_133395
+  %up_133400 = v_and_b32_src0_inline %lane, 1
+  %sg_133401 = v_lshlrev_b32_src0_inline %up_133400, 31
+  %fo_133402 = v_mov_b32_dpp16 %r0_133396 {dpp_ctrl = 353}
+  %fvs_133403 = v_xor_b32 %r0_133396, %sg_133401
+  %fn_133404 = v_add_f32 %fo_133402, %fvs_133403
+  %fo_133405 = v_mov_b32_dpp16 %r1_133397 {dpp_ctrl = 353}
+  %fvs_133406 = v_xor_b32 %r1_133397, %sg_133401
+  %fn_133407 = v_add_f32 %fo_133405, %fvs_133406
+  %fo_133408 = v_mov_b32_dpp16 %r2_133398 {dpp_ctrl = 353}
+  %fvs_133409 = v_xor_b32 %r2_133398, %sg_133401
+  %fn_133410 = v_add_f32 %fo_133408, %fvs_133409
+  %fo_133411 = v_mov_b32_dpp16 %r3_133399 {dpp_ctrl = 353}
+  %fvs_133412 = v_xor_b32 %r3_133399, %sg_133401
+  %fn_133413 = v_add_f32 %fo_133411, %fvs_133412
+  %us_133414 = v_lshrrev_b32_src0_inline %lane, 1
+  %up_133415 = v_and_b32_src0_inline %us_133414, 1
+  %sg_133416 = v_lshlrev_b32_src0_inline %up_133415, 31
+  %fo_133417 = v_mov_b32_dpp16 %fn_133404 {dpp_ctrl = 354}
+  %fvs_133418 = v_xor_b32 %fn_133404, %sg_133416
+  %fn_133419 = v_add_f32 %fo_133417, %fvs_133418
+  %fo_133420 = v_mov_b32_dpp16 %fn_133407 {dpp_ctrl = 354}
+  %fvs_133421 = v_xor_b32 %fn_133407, %sg_133416
+  %fn_133422 = v_add_f32 %fo_133420, %fvs_133421
+  %fo_133423 = v_mov_b32_dpp16 %fn_133410 {dpp_ctrl = 354}
+  %fvs_133424 = v_xor_b32 %fn_133410, %sg_133416
+  %fn_133425 = v_add_f32 %fo_133423, %fvs_133424
+  %fo_133426 = v_mov_b32_dpp16 %fn_133413 {dpp_ctrl = 354}
+  %fvs_133427 = v_xor_b32 %fn_133413, %sg_133416
+  %fn_133428 = v_add_f32 %fo_133426, %fvs_133427
+  %us_133429 = v_lshrrev_b32_src0_inline %lane, 2
+  %up_133430 = v_and_b32_src0_inline %us_133429, 1
+  %sg_133431 = v_lshlrev_b32_src0_inline %up_133430, 31
+  %fo_133432 = v_mov_b32_dpp16 %fn_133419 {dpp_ctrl = 356}
+  %fvs_133433 = v_xor_b32 %fn_133419, %sg_133431
+  %fn_133434 = v_add_f32 %fo_133432, %fvs_133433
+  %fo_133435 = v_mov_b32_dpp16 %fn_133422 {dpp_ctrl = 356}
+  %fvs_133436 = v_xor_b32 %fn_133422, %sg_133431
+  %fn_133437 = v_add_f32 %fo_133435, %fvs_133436
+  %fo_133438 = v_mov_b32_dpp16 %fn_133425 {dpp_ctrl = 356}
+  %fvs_133439 = v_xor_b32 %fn_133425, %sg_133431
+  %fn_133440 = v_add_f32 %fo_133438, %fvs_133439
+  %fo_133441 = v_mov_b32_dpp16 %fn_133428 {dpp_ctrl = 356}
+  %fvs_133442 = v_xor_b32 %fn_133428, %sg_133431
+  %fn_133443 = v_add_f32 %fo_133441, %fvs_133442
+  %us_133444 = v_lshrrev_b32_src0_inline %lane, 3
+  %up_133445 = v_and_b32_src0_inline %us_133444, 1
+  %sg_133446 = v_lshlrev_b32_src0_inline %up_133445, 31
+  %fo_133447 = v_mov_b32_dpp16 %fn_133434 {dpp_ctrl = 360}
+  %fvs_133448 = v_xor_b32 %fn_133434, %sg_133446
+  %fn_133449 = v_add_f32 %fo_133447, %fvs_133448
+  %fo_133450 = v_mov_b32_dpp16 %fn_133437 {dpp_ctrl = 360}
+  %fvs_133451 = v_xor_b32 %fn_133437, %sg_133446
+  %fn_133452 = v_add_f32 %fo_133450, %fvs_133451
+  %fo_133453 = v_mov_b32_dpp16 %fn_133440 {dpp_ctrl = 360}
+  %fvs_133454 = v_xor_b32 %fn_133440, %sg_133446
+  %fn_133455 = v_add_f32 %fo_133453, %fvs_133454
+  %fo_133456 = v_mov_b32_dpp16 %fn_133443 {dpp_ctrl = 360}
+  %fvs_133457 = v_xor_b32 %fn_133443, %sg_133446
+  %fn_133458 = v_add_f32 %fo_133456, %fvs_133457
+  %pxs0_133459 = s_mov_b32 1985229328
+  %pxs1_133460 = s_mov_b32 4275878552
+  %us_133461 = v_lshrrev_b32_src0_inline %lane, 4
+  %up_133462 = v_and_b32_src0_inline %us_133461, 1
+  %sg_133463 = v_lshlrev_b32_src0_inline %up_133462, 31
+  %fo_133464 = v_permlanex16_b32_src12_sgpr %fn_133449, %pxs0_133459, %pxs1_133460
+  %fvs_133465 = v_xor_b32 %fn_133449, %sg_133463
+  %fn_133466 = v_add_f32 %fo_133464, %fvs_133465
+  %fo_133467 = v_permlanex16_b32_src12_sgpr %fn_133452, %pxs0_133459, %pxs1_133460
+  %fvs_133468 = v_xor_b32 %fn_133452, %sg_133463
+  %fn_133469 = v_add_f32 %fo_133467, %fvs_133468
+  %fo_133470 = v_permlanex16_b32_src12_sgpr %fn_133455, %pxs0_133459, %pxs1_133460
+  %fvs_133471 = v_xor_b32 %fn_133455, %sg_133463
+  %fn_133472 = v_add_f32 %fo_133470, %fvs_133471
+  %fo_133473 = v_permlanex16_b32_src12_sgpr %fn_133458, %pxs0_133459, %pxs1_133460
+  %fvs_133474 = v_xor_b32 %fn_133458, %sg_133463
+  %fn_133475 = v_add_f32 %fo_133473, %fvs_133474
+  %t12k4ym_0_133476 = v_mul_f32 %fn_133466, %t12k4cinv_133325
+  %t12k4yv_0_133477 = v_xor_b32 %t12k4ym_0_133476, %t12k4svm0_133314
+  %t12k4ym_1_133478 = v_mul_f32 %fn_133469, %t12k4cinv_133325
+  %t12k4yv_1_133479 = v_xor_b32 %t12k4ym_1_133478, %t12k4svm1_133317
+  %t12k4ym_2_133480 = v_mul_f32 %fn_133472, %t12k4cinv_133325
+  %t12k4yv_2_133481 = v_xor_b32 %t12k4ym_2_133480, %t12k4svm2_133320
+  %t12k4ym_3_133482 = v_mul_f32 %fn_133475, %t12k4cinv_133325
+  %t12k4yv_3_133483 = v_xor_b32 %t12k4ym_3_133482, %t12k4svm3_133323
+  low.cond_br %t12k4isf32_133355, ^epf_t12k4, ^epb_t12k4 : reg<amdgpu.scc>
+^epf_t12k4:
+  %t12k4otbf_133484 = s_mul_i32 %t12k4tg_133357, %t12k4orbf_133352
+  %t12k4obsf_133485 = s_add_u32 %t12k4otbf_133484, %t12k4obbf_133354
+  %t12k4obvf_133486 = v_mov_b32_copy %t12k4obsf_133485
+  %t12k4oadf_133487 = v_add_u32 %t12k4obvf_133486, %t12k4lx16_133294
+  %t12k4ypk4_133488 = concat(%t12k4yv_0_133477, %t12k4yv_1_133479, %t12k4yv_2_133481, %t12k4yv_3_133483) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  global_store_b128_saddr %t12k4oadf_133487, %t12k4ypk4_133488, %out_base
+  low.br ^eps_t12k4
+^epb_t12k4:
+  %t12k4otbb_133489 = s_mul_i32 %t12k4tg_133357, %t12k4orbb_133353
+  %t12k4obsb_133490 = s_add_u32 %t12k4otbb_133489, %t12k4bx256_133295
+  %t12k4obvb_133491 = v_mov_b32_copy %t12k4obsb_133490
+  %t12k4oadb_133492 = v_add_u32 %t12k4obvb_133491, %t12k4lx8_133293
+  %bal_133494 = v_lshrrev_b32_src0_inline %t12k4yv_0_133477, 16
+  %bab_133495 = v_and_b32_src0_inline %bal_133494, 1
+  %ba0_133496 = v_add_u32 %t12k4yv_0_133477, %t12k4c7f_133326
+  %bar_133497 = v_add_u32 %ba0_133496, %bab_133495
+  %bbl_133498 = v_lshrrev_b32_src0_inline %t12k4yv_1_133479, 16
+  %bbb_133499 = v_and_b32_src0_inline %bbl_133498, 1
+  %bb0_133500 = v_add_u32 %t12k4yv_1_133479, %t12k4c7f_133326
+  %bbr_133501 = v_add_u32 %bb0_133500, %bbb_133499
+  %bpk_133502 = v_perm_b32 %bbr_133501, %bar_133497, %t12k4sbf_133327
+  %bal_133503 = v_lshrrev_b32_src0_inline %t12k4yv_2_133481, 16
+  %bab_133504 = v_and_b32_src0_inline %bal_133503, 1
+  %ba0_133505 = v_add_u32 %t12k4yv_2_133481, %t12k4c7f_133326
+  %bar_133506 = v_add_u32 %ba0_133505, %bab_133504
+  %bbl_133507 = v_lshrrev_b32_src0_inline %t12k4yv_3_133483, 16
+  %bbb_133508 = v_and_b32_src0_inline %bbl_133507, 1
+  %bb0_133509 = v_add_u32 %t12k4yv_3_133483, %t12k4c7f_133326
+  %bbr_133510 = v_add_u32 %bb0_133509, %bbb_133508
+  %bpk_133511 = v_perm_b32 %bbr_133510, %bar_133506, %t12k4sbf_133327
+  %t12k4bpk2_133493 = concat(%bpk_133502, %bpk_133511) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>
+  global_store_b64_saddr %t12k4oadb_133492, %t12k4bpk2_133493, %out_base
+  low.br ^eps_t12k4
+^eps_t12k4:
+  return
+}
+kernel.def export("htr_w11_qraw_wmma_t16_soa_k12_ks4") @htr_w11_qraw_wmma_t16_soa_k12_ks4(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %tpw = index.constant 1024 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%tpw, %one, %one) : index
+} launch(%qw: buffer, %x_f16: buffer, %scales: buffer, %sv: buffer, %out: buffer, %T: i32, %M: i32, %N: i32, %out_stride: i32, %out_bf16: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_w11_qraw_wmma_t16_soa_k12_ks4(%tv, %bx32, %by32, %qw, %x_f16, %scales, %sv, %out, %T, %M, %N, %out_stride, %out_bf16)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_w11_qraw_wmma_t16_soa_k16_ks2(
+    %tid: reg<amdgpu.vgpr>,
+    %bx_t: reg<amdgpu.sgpr>,
+    %by_m: reg<amdgpu.sgpr>,
+    %qw_base: reg<amdgpu.sgpr x2>,
+    %x_f16: reg<amdgpu.sgpr x2>,
+    %scales_base: reg<amdgpu.sgpr x2>,
+    %sv_base: reg<amdgpu.sgpr x2>,
+    %out_base: reg<amdgpu.sgpr x2>,
+    %T: reg<amdgpu.sgpr>,
+    %M: reg<amdgpu.sgpr>,
+    %N: reg<amdgpu.sgpr>,
+    %out_stride: reg<amdgpu.sgpr>,
+    %out_bf16: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 16512} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  %r = v_and_b32_src0_inline %lane, 15
+  %half = v_lshrrev_b32_src0_inline %lane, 4
+  %t16k2s0_133512 = s_mov_b32 0
+  %t16k2s1_133513 = s_mov_b32 1
+  %t16k2s2_133514 = s_mov_b32 2
+  %t16k2s3_133515 = s_mov_b32 3
+  %t16k2s4_133516 = s_mov_b32 4
+  %t16k2s5_133517 = s_mov_b32 5
+  %t16k2s7_133518 = s_mov_b32 7
+  %t16k2s8_133519 = s_mov_b32 8
+  %t16k2s9_133520 = s_mov_b32 9
+  %t16k2s10_133521 = s_mov_b32 10
+  %t16k2s12_133522 = s_mov_b32 12
+  %t16k2sstb_133523 = s_mov_b32 4096
+  %t16k2nt_133524 = s_lshr_b32 %N, %t16k2s4_133516
+  %t16k2mt_133525 = s_lshl_b32 %by_m, %t16k2s3_133515
+  %t16k2wms_133527 = s_and_b32 %w_s, %t16k2s7_133518
+  %t16k2ksid_133528 = s_lshr_b32 %w_s, %t16k2s3_133515
+  %t16k2mtw_133526 = s_add_u32 %t16k2mt_133525, %t16k2wms_133527
+  %t16k2mgw_133529 = s_lshr_b32 %t16k2mtw_133526, %t16k2s2_133514
+  %t16k2mlw_133530 = s_and_b32 %t16k2mtw_133526, %t16k2s3_133515
+  %t16k2ngc_133531 = s_lshr_b32 %t16k2nt_133524, %t16k2s3_133515
+  %t16k2mgb_133532 = s_mul_i32 %t16k2ngc_133531, %t16k2sstb_133523
+  %t16k2olo_133533 = s_mul_i32 %t16k2mgw_133529, %t16k2mgb_133532
+  %t16k2ohi_133534 = s_mul_hi_u32 %t16k2mgw_133529, %t16k2mgb_133532
+  %plo_133535 = slice %qw_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_133536 = slice %qw_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %nlo_133537, %cy0_133538 = s_add_co_u32 %plo_133535, %t16k2olo_133533
+  %nhi_133539, %cy1_133540 = s_addc_u32 %phi_133536, %t16k2ohi_133534, %cy0_133538
+  %ptr_133541 = concat(%nlo_133537, %nhi_133539) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t16k2ml128s_133542 = s_lshl_b32 %t16k2mlw_133530, %t16k2s7_133518
+  %t16k2ml128v_133543 = v_mov_b32_copy %t16k2ml128s_133542
+  %t16k2h16_133544 = v_lshlrev_b32_src0_inline %half, 4
+  %t16k2rhi_133545 = v_lshrrev_b32_src0_inline %r, 1
+  %t16k2rlo_133546 = v_and_b32_src0_inline %r, 1
+  %t16k2rhib_133547 = v_lshlrev_b32_src0_inline %t16k2rhi_133545, 9
+  %t16k2rlob_133548 = v_lshlrev_b32_src0_inline %t16k2rlo_133546, 3
+  %t16k2lo0_133549 = v_add_u32 %t16k2ml128v_133543, %t16k2rhib_133547
+  %t16k2lo1_133550 = v_add_u32 %t16k2rlob_133548, %t16k2h16_133544
+  %t16k2loff16_133551 = v_add_u32 %t16k2lo0_133549, %t16k2lo1_133550
+  %t16k2boff0_133552 = v_mov_b32 0
+  %t16k2c16_133553 = v_mov_b32 16
+  %t16k2rsh2_133554 = v_lshrrev_b32_src0_inline %r, 2
+  %t16k2rsw0_133555 = v_and_b32_src0_inline %t16k2rsh2_133554, 1
+  %t16k2swb_133556 = v_lshlrev_b32_src0_inline %t16k2rsw0_133555, 4
+  %t16k2swb1_133557 = v_xor_b32 %t16k2swb_133556, %t16k2c16_133553
+  %t16k2wx1024s_133558 = s_lshl_b32 %w_s, %t16k2s10_133521
+  %t16k2wx1024v_133559 = v_mov_b32_copy %t16k2wx1024s_133558
+  %t16k2rx32_133560 = v_lshlrev_b32_src0_inline %r, 5
+  %t16k2hx512_133561 = v_lshlrev_b32_src0_inline %half, 9
+  %t16k2rdr0_133562 = v_add_u32 %lds_base, %t16k2wx1024v_133559
+  %t16k2rdr1_133563 = v_add_u32 %t16k2rdr0_133562, %t16k2rx32_133560
+  %t16k2rdc0_133564 = v_add_u32 %t16k2rdr1_133563, %t16k2swb_133556
+  %t16k2rdc1_133565 = v_add_u32 %t16k2rdr1_133563, %t16k2swb1_133557
+  %t16k2wrc0_133566 = v_add_u32 %t16k2rdc0_133564, %t16k2hx512_133561
+  %t16k2wrc1_133567 = v_add_u32 %t16k2rdc1_133565, %t16k2hx512_133561
+  %t16k2xrb_133568 = s_lshl_b32 %N, %t16k2s1_133513
+  %t16k2xrbv_133569 = v_mov_b32_copy %t16k2xrb_133568
+  %t16k2tm1s_133570 = s_sub_u32 %T, %t16k2s1_133513
+  %t16k2tm1v_133571 = v_mov_b32_copy %t16k2tm1s_133570
+  %t16k2t0s_133572 = s_lshl_b32 %bx_t, %t16k2s4_133516
+  %t16k2t0v_133573 = v_mov_b32_copy %t16k2t0s_133572
+  %t16k2ti0_133574 = v_add_u32 %t16k2t0v_133573, %r
+  %t16k2tic_133575 = v_min_u32 %t16k2ti0_133574, %t16k2tm1v_133571
+  %t16k2xrv0_133576 = v_mul_lo_u32 %t16k2tic_133575, %t16k2xrbv_133569
+  %t16k2ga_133577 = v_mov_b32 14641887
+  %t16k2gb_133578 = v_mov_b32 215427
+  %t16k2z_133579 = v_mov_b32 0
+  %t16k2bias_133580 = v_mov_b32 1677747200
+  %t16k2m1534_133581 = s_mov_b32 3858687486
+  %t16k2m16_133582 = v_mov_b32 65535
+  %t16k2c32_133583 = v_mov_b32 32
+  %t16k2z8_133584 = concat(%t16k2z_133579, %t16k2z_133579, %t16k2z_133579, %t16k2z_133579, %t16k2z_133579, %t16k2z_133579, %t16k2z_133579, %t16k2z_133579) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  %t16k2kgi_133585 = s_lshl_b32 %t16k2ksid_133528, %t16k2s1_133513
+  %t16k2lkg0_133586 = s_sub_u32 %t16k2nt_133524, %t16k2s4_133516
+  %t16k2lkg_133587 = s_add_u32 %t16k2lkg0_133586, %t16k2kgi_133585
+  %t16k2nls_i0_133588 = s_and_b32 %t16k2kgi_133585, %t16k2s7_133518
+  %t16k2nlbs_i0_133589 = s_lshl_b32 %t16k2nls_i0_133588, %t16k2s4_133516
+  %t16k2nlbv_i0_133590 = v_mov_b32_copy %t16k2nlbs_i0_133589
+  %t16k2ad16_i0_133591 = v_add_u32 %t16k2loff16_133551, %t16k2nlbv_i0_133590
+  %t16k2q64_i0_133592 = global_load_b64_saddr %t16k2ad16_i0_133591, %ptr_133541 {dlc = 1}
+  %t16k2w0_i0_133593 = slice %t16k2q64_i0_133592[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %t16k2w1_i0_133594 = slice %t16k2q64_i0_133592[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  low.br ^lp_t16k2(%t16k2kgi_133585: reg<amdgpu.sgpr>, %ptr_133541: reg<amdgpu.sgpr x2>, %t16k2z8_133584: reg<amdgpu.vgpr x8>, %t16k2w0_i0_133593: reg<amdgpu.vgpr>, %t16k2w1_i0_133594: reg<amdgpu.vgpr>)
+^lp_t16k2(%kg: reg<amdgpu.sgpr>, %qwp: reg<amdgpu.sgpr x2>, %a0: reg<amdgpu.vgpr x8>, %t16k2rw_0: reg<amdgpu.vgpr>, %t16k2rw_1: reg<amdgpu.vgpr>):
+  %t16k2km_133595 = s_cmp_lt_u32 %kg, %t16k2lkg_133587
+  low.cond_br %t16k2km_133595, ^bd_t16k2, ^dr_t16k2 : reg<amdgpu.scc>
+^bd_t16k2:
+  %t16k2kgn_133596 = s_add_u32 %kg, %t16k2s4_133516
+  %t16k2xks_m_133597 = s_lshl_b32 %kg, %t16k2s5_133517
+  %t16k2xkv_m_133598 = v_mov_b32_copy %t16k2xks_m_133597
+  %t16k2xad_m_133599 = v_add_u32 %t16k2xrv0_133576, %t16k2xkv_m_133598
+  %xb128_0_133600 = global_load_b128_saddr %t16k2xad_m_133599, %x_f16
+  %xb128_1_133601 = global_load_b128_saddr %t16k2xad_m_133599, %x_f16 {offset = 16}
+  %xb128_0_133602 = global_load_b128_saddr %t16k2xad_m_133599, %x_f16 {offset = 32}
+  %xb128_1_133603 = global_load_b128_saddr %t16k2xad_m_133599, %x_f16 {offset = 48}
+  %t16k2ngo_m_133604 = s_lshr_b32 %kg, %t16k2s3_133515
+  %t16k2ngn_m_133605 = s_lshr_b32 %t16k2kgn_133596, %t16k2s3_133515
+  %t16k2nga_m_133606 = s_sub_u32 %t16k2ngn_m_133605, %t16k2ngo_m_133604
+  %t16k2ngbo_m_133607 = s_lshl_b32 %t16k2nga_m_133606, %t16k2s12_133522
+  %plo_133608 = slice %qwp[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_133609 = slice %qwp[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %z_133610 = s_mov_b32 0
+  %nlo_133611, %cy0_133612 = s_add_co_u32 %plo_133608, %t16k2ngbo_m_133607
+  %nhi_133613, %cy1_133614 = s_addc_u32 %phi_133609, %z_133610, %cy0_133612
+  %ptr_133615 = concat(%nlo_133611, %nhi_133613) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t16k2nls_m_133616 = s_and_b32 %t16k2kgn_133596, %t16k2s7_133518
+  %t16k2nlbs_m_133617 = s_lshl_b32 %t16k2nls_m_133616, %t16k2s4_133516
+  %t16k2nlbv_m_133618 = v_mov_b32_copy %t16k2nlbs_m_133617
+  %t16k2ad16_m_133619 = v_add_u32 %t16k2loff16_133551, %t16k2nlbv_m_133618
+  %t16k2q64_m_133620 = global_load_b64_saddr %t16k2ad16_m_133619, %ptr_133615 {dlc = 1}
+  %t16k2w0_m_133621 = slice %t16k2q64_m_133620[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %t16k2w1_m_133622 = slice %t16k2q64_m_133620[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %k16st15_133623 = v_bfe_u32_offset_0_width_inline_low16 %t16k2rw_1
+  %k16prev_133624 = v_mov_b32_dpp16 %k16st15_133623 {dpp_ctrl = 289}
+  %k16p0h_133625 = v_lshlrev_b32_src0_inline %k16prev_133624, 16
+  %k16w0h_133626 = v_lshrrev_b32_src0_inline %t16k2rw_0, 16
+  %k16p0_133627 = v_or_b32 %k16p0h_133625, %k16w0h_133626
+  %k16st0_133628 = v_bfe_u32_offset_width_inline %k16p0_133627 {offset = 12, width = 16}
+  %k16st1_133629 = v_bfe_u32_offset_width_inline %k16p0_133627 {offset = 8, width = 16}
+  %k16st2_133630 = v_bfe_u32_offset_width_inline %k16p0_133627 {offset = 4, width = 16}
+  %k16st4_133631 = v_bfe_u32_offset_width_inline %t16k2rw_0 {offset = 12, width = 16}
+  %k16st5_133632 = v_bfe_u32_offset_width_inline %t16k2rw_0 {offset = 8, width = 16}
+  %k16st6_133633 = v_bfe_u32_offset_width_inline %t16k2rw_0 {offset = 4, width = 16}
+  %k16st7_133634 = v_bfe_u32_offset_0_width_inline_low16 %t16k2rw_0
+  %k16p1h_133635 = v_lshlrev_b32_src0_inline %t16k2rw_0, 16
+  %k16w1h_133636 = v_lshrrev_b32_src0_inline %t16k2rw_1, 16
+  %k16p1_133637 = v_or_b32 %k16p1h_133635, %k16w1h_133636
+  %k16st8_133638 = v_bfe_u32_offset_width_inline %k16p1_133637 {offset = 12, width = 16}
+  %k16st9_133639 = v_bfe_u32_offset_width_inline %k16p1_133637 {offset = 8, width = 16}
+  %k16st10_133640 = v_bfe_u32_offset_width_inline %k16p1_133637 {offset = 4, width = 16}
+  %k16st12_133641 = v_bfe_u32_offset_width_inline %t16k2rw_1 {offset = 12, width = 16}
+  %k16st13_133642 = v_bfe_u32_offset_width_inline %t16k2rw_1 {offset = 8, width = 16}
+  %k16st14_133643 = v_bfe_u32_offset_width_inline %t16k2rw_1 {offset = 4, width = 16}
+  %k16st15_133644 = v_bfe_u32_offset_0_width_inline_low16 %t16k2rw_1
+  %wfa0_133645 = v_mad_u32_u24 %k16st0_133628, %t16k2ga_133577, %t16k2gb_133578
+  %wfb0_133646 = v_mad_u32_u24 %k16st1_133629, %t16k2ga_133577, %t16k2gb_133578
+  %wfl0_133647 = v_sad_u8 %wfa0_133645, %t16k2z_133579, %t16k2bias_133580
+  %wfw0_133648 = v_sad_hi_u8 %wfb0_133646, %t16k2z_133579, %wfl0_133647
+  %wfp0_133649 = v_pk_add_f16 %wfw0_133648, %t16k2m1534_133581
+  %wfa1_133650 = v_mad_u32_u24 %k16st2_133630, %t16k2ga_133577, %t16k2gb_133578
+  %wfb1_133651 = v_mad_u32_u24 %k16w0h_133626, %t16k2ga_133577, %t16k2gb_133578
+  %wfl1_133652 = v_sad_u8 %wfa1_133650, %t16k2z_133579, %t16k2bias_133580
+  %wfw1_133653 = v_sad_hi_u8 %wfb1_133651, %t16k2z_133579, %wfl1_133652
+  %wfp1_133654 = v_pk_add_f16 %wfw1_133653, %t16k2m1534_133581
+  %wfa2_133655 = v_mad_u32_u24 %k16st4_133631, %t16k2ga_133577, %t16k2gb_133578
+  %wfb2_133656 = v_mad_u32_u24 %k16st5_133632, %t16k2ga_133577, %t16k2gb_133578
+  %wfl2_133657 = v_sad_u8 %wfa2_133655, %t16k2z_133579, %t16k2bias_133580
+  %wfw2_133658 = v_sad_hi_u8 %wfb2_133656, %t16k2z_133579, %wfl2_133657
+  %wfp2_133659 = v_pk_add_f16 %wfw2_133658, %t16k2m1534_133581
+  %wfa3_133660 = v_mad_u32_u24 %k16st6_133633, %t16k2ga_133577, %t16k2gb_133578
+  %wfb3_133661 = v_mad_u32_u24 %k16st7_133634, %t16k2ga_133577, %t16k2gb_133578
+  %wfl3_133662 = v_sad_u8 %wfa3_133660, %t16k2z_133579, %t16k2bias_133580
+  %wfw3_133663 = v_sad_hi_u8 %wfb3_133661, %t16k2z_133579, %wfl3_133662
+  %wfp3_133664 = v_pk_add_f16 %wfw3_133663, %t16k2m1534_133581
+  %wfa4_133665 = v_mad_u32_u24 %k16st8_133638, %t16k2ga_133577, %t16k2gb_133578
+  %wfb4_133666 = v_mad_u32_u24 %k16st9_133639, %t16k2ga_133577, %t16k2gb_133578
+  %wfl4_133667 = v_sad_u8 %wfa4_133665, %t16k2z_133579, %t16k2bias_133580
+  %wfw4_133668 = v_sad_hi_u8 %wfb4_133666, %t16k2z_133579, %wfl4_133667
+  %wfp4_133669 = v_pk_add_f16 %wfw4_133668, %t16k2m1534_133581
+  %wfa5_133670 = v_mad_u32_u24 %k16st10_133640, %t16k2ga_133577, %t16k2gb_133578
+  %wfb5_133671 = v_mad_u32_u24 %k16w1h_133636, %t16k2ga_133577, %t16k2gb_133578
+  %wfl5_133672 = v_sad_u8 %wfa5_133670, %t16k2z_133579, %t16k2bias_133580
+  %wfw5_133673 = v_sad_hi_u8 %wfb5_133671, %t16k2z_133579, %wfl5_133672
+  %wfp5_133674 = v_pk_add_f16 %wfw5_133673, %t16k2m1534_133581
+  %wfa6_133675 = v_mad_u32_u24 %k16st12_133641, %t16k2ga_133577, %t16k2gb_133578
+  %wfb6_133676 = v_mad_u32_u24 %k16st13_133642, %t16k2ga_133577, %t16k2gb_133578
+  %wfl6_133677 = v_sad_u8 %wfa6_133675, %t16k2z_133579, %t16k2bias_133580
+  %wfw6_133678 = v_sad_hi_u8 %wfb6_133676, %t16k2z_133579, %wfl6_133677
+  %wfp6_133679 = v_pk_add_f16 %wfw6_133678, %t16k2m1534_133581
+  %wfa7_133680 = v_mad_u32_u24 %k16st14_133643, %t16k2ga_133577, %t16k2gb_133578
+  %wfb7_133681 = v_mad_u32_u24 %k16st15_133644, %t16k2ga_133577, %t16k2gb_133578
+  %wfl7_133682 = v_sad_u8 %wfa7_133680, %t16k2z_133579, %t16k2bias_133580
+  %wfw7_133683 = v_sad_hi_u8 %wfb7_133681, %t16k2z_133579, %wfl7_133682
+  %wfp7_133684 = v_pk_add_f16 %wfw7_133683, %t16k2m1534_133581
+  %t16k2wfl4_m_133685 = concat(%wfp0_133649, %wfp1_133654, %wfp2_133659, %wfp3_133664) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t16k2wfh4_m_133686 = concat(%wfp4_133669, %wfp5_133674, %wfp6_133679, %wfp7_133684) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t16k2wrc0_133566, %t16k2wfl4_m_133685
+  ds_write_b128 %t16k2wrc1_133567, %t16k2wfh4_m_133686
+  %t16k2a0l_m_133687 = ds_read_b128 %t16k2rdc0_133564
+  %t16k2a0h_m_133688 = ds_read_b128 %t16k2rdc1_133565
+  %t16k2a0f_m_133689 = concat(%t16k2a0l_m_133687, %t16k2a0h_m_133688) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2a1l_m_133690 = ds_read_b128 %t16k2rdc0_133564 {offset = 512}
+  %t16k2a1h_m_133691 = ds_read_b128 %t16k2rdc1_133565 {offset = 512}
+  %t16k2a1f_m_133692 = concat(%t16k2a1l_m_133690, %t16k2a1h_m_133691) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2bf0_m_133693 = concat(%xb128_0_133600, %xb128_1_133601) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2ao0_m_133694 = v_wmma_f32_16x16x16_f16 %t16k2a0f_m_133689, %t16k2bf0_m_133693, %a0
+  %t16k2bf1_m_133695 = concat(%xb128_0_133602, %xb128_1_133603) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2ao1_m_133696 = v_wmma_f32_16x16x16_f16 %t16k2a1f_m_133692, %t16k2bf1_m_133695, %t16k2ao0_m_133694
+  low.br ^lp_t16k2(%t16k2kgn_133596: reg<amdgpu.sgpr>, %ptr_133615: reg<amdgpu.sgpr x2>, %t16k2ao1_m_133696: reg<amdgpu.vgpr x8>, %t16k2w0_m_133621: reg<amdgpu.vgpr>, %t16k2w1_m_133622: reg<amdgpu.vgpr>)
+^dr_t16k2:
+  %t16k2xks_t_133697 = s_lshl_b32 %kg, %t16k2s5_133517
+  %t16k2xkv_t_133698 = v_mov_b32_copy %t16k2xks_t_133697
+  %t16k2xad_t_133699 = v_add_u32 %t16k2xrv0_133576, %t16k2xkv_t_133698
+  %xb128_0_133700 = global_load_b128_saddr %t16k2xad_t_133699, %x_f16
+  %xb128_1_133701 = global_load_b128_saddr %t16k2xad_t_133699, %x_f16 {offset = 16}
+  %xb128_0_133702 = global_load_b128_saddr %t16k2xad_t_133699, %x_f16 {offset = 32}
+  %xb128_1_133703 = global_load_b128_saddr %t16k2xad_t_133699, %x_f16 {offset = 48}
+  %k16st15_133704 = v_bfe_u32_offset_0_width_inline_low16 %t16k2rw_1
+  %k16prev_133705 = v_mov_b32_dpp16 %k16st15_133704 {dpp_ctrl = 289}
+  %k16p0h_133706 = v_lshlrev_b32_src0_inline %k16prev_133705, 16
+  %k16w0h_133707 = v_lshrrev_b32_src0_inline %t16k2rw_0, 16
+  %k16p0_133708 = v_or_b32 %k16p0h_133706, %k16w0h_133707
+  %k16st0_133709 = v_bfe_u32_offset_width_inline %k16p0_133708 {offset = 12, width = 16}
+  %k16st1_133710 = v_bfe_u32_offset_width_inline %k16p0_133708 {offset = 8, width = 16}
+  %k16st2_133711 = v_bfe_u32_offset_width_inline %k16p0_133708 {offset = 4, width = 16}
+  %k16st4_133712 = v_bfe_u32_offset_width_inline %t16k2rw_0 {offset = 12, width = 16}
+  %k16st5_133713 = v_bfe_u32_offset_width_inline %t16k2rw_0 {offset = 8, width = 16}
+  %k16st6_133714 = v_bfe_u32_offset_width_inline %t16k2rw_0 {offset = 4, width = 16}
+  %k16st7_133715 = v_bfe_u32_offset_0_width_inline_low16 %t16k2rw_0
+  %k16p1h_133716 = v_lshlrev_b32_src0_inline %t16k2rw_0, 16
+  %k16w1h_133717 = v_lshrrev_b32_src0_inline %t16k2rw_1, 16
+  %k16p1_133718 = v_or_b32 %k16p1h_133716, %k16w1h_133717
+  %k16st8_133719 = v_bfe_u32_offset_width_inline %k16p1_133718 {offset = 12, width = 16}
+  %k16st9_133720 = v_bfe_u32_offset_width_inline %k16p1_133718 {offset = 8, width = 16}
+  %k16st10_133721 = v_bfe_u32_offset_width_inline %k16p1_133718 {offset = 4, width = 16}
+  %k16st12_133722 = v_bfe_u32_offset_width_inline %t16k2rw_1 {offset = 12, width = 16}
+  %k16st13_133723 = v_bfe_u32_offset_width_inline %t16k2rw_1 {offset = 8, width = 16}
+  %k16st14_133724 = v_bfe_u32_offset_width_inline %t16k2rw_1 {offset = 4, width = 16}
+  %k16st15_133725 = v_bfe_u32_offset_0_width_inline_low16 %t16k2rw_1
+  %wfa0_133726 = v_mad_u32_u24 %k16st0_133709, %t16k2ga_133577, %t16k2gb_133578
+  %wfb0_133727 = v_mad_u32_u24 %k16st1_133710, %t16k2ga_133577, %t16k2gb_133578
+  %wfl0_133728 = v_sad_u8 %wfa0_133726, %t16k2z_133579, %t16k2bias_133580
+  %wfw0_133729 = v_sad_hi_u8 %wfb0_133727, %t16k2z_133579, %wfl0_133728
+  %wfp0_133730 = v_pk_add_f16 %wfw0_133729, %t16k2m1534_133581
+  %wfa1_133731 = v_mad_u32_u24 %k16st2_133711, %t16k2ga_133577, %t16k2gb_133578
+  %wfb1_133732 = v_mad_u32_u24 %k16w0h_133707, %t16k2ga_133577, %t16k2gb_133578
+  %wfl1_133733 = v_sad_u8 %wfa1_133731, %t16k2z_133579, %t16k2bias_133580
+  %wfw1_133734 = v_sad_hi_u8 %wfb1_133732, %t16k2z_133579, %wfl1_133733
+  %wfp1_133735 = v_pk_add_f16 %wfw1_133734, %t16k2m1534_133581
+  %wfa2_133736 = v_mad_u32_u24 %k16st4_133712, %t16k2ga_133577, %t16k2gb_133578
+  %wfb2_133737 = v_mad_u32_u24 %k16st5_133713, %t16k2ga_133577, %t16k2gb_133578
+  %wfl2_133738 = v_sad_u8 %wfa2_133736, %t16k2z_133579, %t16k2bias_133580
+  %wfw2_133739 = v_sad_hi_u8 %wfb2_133737, %t16k2z_133579, %wfl2_133738
+  %wfp2_133740 = v_pk_add_f16 %wfw2_133739, %t16k2m1534_133581
+  %wfa3_133741 = v_mad_u32_u24 %k16st6_133714, %t16k2ga_133577, %t16k2gb_133578
+  %wfb3_133742 = v_mad_u32_u24 %k16st7_133715, %t16k2ga_133577, %t16k2gb_133578
+  %wfl3_133743 = v_sad_u8 %wfa3_133741, %t16k2z_133579, %t16k2bias_133580
+  %wfw3_133744 = v_sad_hi_u8 %wfb3_133742, %t16k2z_133579, %wfl3_133743
+  %wfp3_133745 = v_pk_add_f16 %wfw3_133744, %t16k2m1534_133581
+  %wfa4_133746 = v_mad_u32_u24 %k16st8_133719, %t16k2ga_133577, %t16k2gb_133578
+  %wfb4_133747 = v_mad_u32_u24 %k16st9_133720, %t16k2ga_133577, %t16k2gb_133578
+  %wfl4_133748 = v_sad_u8 %wfa4_133746, %t16k2z_133579, %t16k2bias_133580
+  %wfw4_133749 = v_sad_hi_u8 %wfb4_133747, %t16k2z_133579, %wfl4_133748
+  %wfp4_133750 = v_pk_add_f16 %wfw4_133749, %t16k2m1534_133581
+  %wfa5_133751 = v_mad_u32_u24 %k16st10_133721, %t16k2ga_133577, %t16k2gb_133578
+  %wfb5_133752 = v_mad_u32_u24 %k16w1h_133717, %t16k2ga_133577, %t16k2gb_133578
+  %wfl5_133753 = v_sad_u8 %wfa5_133751, %t16k2z_133579, %t16k2bias_133580
+  %wfw5_133754 = v_sad_hi_u8 %wfb5_133752, %t16k2z_133579, %wfl5_133753
+  %wfp5_133755 = v_pk_add_f16 %wfw5_133754, %t16k2m1534_133581
+  %wfa6_133756 = v_mad_u32_u24 %k16st12_133722, %t16k2ga_133577, %t16k2gb_133578
+  %wfb6_133757 = v_mad_u32_u24 %k16st13_133723, %t16k2ga_133577, %t16k2gb_133578
+  %wfl6_133758 = v_sad_u8 %wfa6_133756, %t16k2z_133579, %t16k2bias_133580
+  %wfw6_133759 = v_sad_hi_u8 %wfb6_133757, %t16k2z_133579, %wfl6_133758
+  %wfp6_133760 = v_pk_add_f16 %wfw6_133759, %t16k2m1534_133581
+  %wfa7_133761 = v_mad_u32_u24 %k16st14_133724, %t16k2ga_133577, %t16k2gb_133578
+  %wfb7_133762 = v_mad_u32_u24 %k16st15_133725, %t16k2ga_133577, %t16k2gb_133578
+  %wfl7_133763 = v_sad_u8 %wfa7_133761, %t16k2z_133579, %t16k2bias_133580
+  %wfw7_133764 = v_sad_hi_u8 %wfb7_133762, %t16k2z_133579, %wfl7_133763
+  %wfp7_133765 = v_pk_add_f16 %wfw7_133764, %t16k2m1534_133581
+  %t16k2wfl4_t_133766 = concat(%wfp0_133730, %wfp1_133735, %wfp2_133740, %wfp3_133745) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t16k2wfh4_t_133767 = concat(%wfp4_133750, %wfp5_133755, %wfp6_133760, %wfp7_133765) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t16k2wrc0_133566, %t16k2wfl4_t_133766
+  ds_write_b128 %t16k2wrc1_133567, %t16k2wfh4_t_133767
+  %t16k2a0l_t_133768 = ds_read_b128 %t16k2rdc0_133564
+  %t16k2a0h_t_133769 = ds_read_b128 %t16k2rdc1_133565
+  %t16k2a0f_t_133770 = concat(%t16k2a0l_t_133768, %t16k2a0h_t_133769) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2a1l_t_133771 = ds_read_b128 %t16k2rdc0_133564 {offset = 512}
+  %t16k2a1h_t_133772 = ds_read_b128 %t16k2rdc1_133565 {offset = 512}
+  %t16k2a1f_t_133773 = concat(%t16k2a1l_t_133771, %t16k2a1h_t_133772) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2bf0_t_133774 = concat(%xb128_0_133700, %xb128_1_133701) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2ao0_t_133775 = v_wmma_f32_16x16x16_f16 %t16k2a0f_t_133770, %t16k2bf0_t_133774, %a0
+  %t16k2bf1_t_133776 = concat(%xb128_0_133702, %xb128_1_133703) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k2ao1_t_133777 = v_wmma_f32_16x16x16_f16 %t16k2a1f_t_133773, %t16k2bf1_t_133776, %t16k2ao0_t_133775
+  low.br ^ep_t16k2(%t16k2ao1_t_133777: reg<amdgpu.vgpr x8>)
+^ep_t16k2(%af: reg<amdgpu.vgpr x8>):
+  s_barrier
+  %t16k2lx8_133778 = v_lshlrev_b32_src0_inline %lane, 3
+  %t16k2lx16_133779 = v_lshlrev_b32_src0_inline %lane, 4
+  %t16k2bx256_133780 = s_lshl_b32 %by_m, %t16k2s8_133519
+  %t16k2scv_133781 = v_mov_b32_copy %t16k2bx256_133780
+  %t16k2scad_133782 = v_add_u32 %t16k2scv_133781, %t16k2lx8_133778
+  %t16k2sc0_133783 = global_load_b32_saddr %t16k2scad_133782, %scales_base
+  %t16k2sc1_133784 = global_load_b32_saddr %t16k2scad_133782, %scales_base {offset = 4}
+  %t16k2sf0_133785 = v_cvt_f32_f16 %t16k2sc0_133783
+  %t16k2sf1_133786 = v_cvt_f32_f16_input_high %t16k2sc0_133783
+  %t16k2sf2_133787 = v_cvt_f32_f16 %t16k2sc1_133784
+  %t16k2sf3_133788 = v_cvt_f32_f16_input_high %t16k2sc1_133784
+  %t16k2bx16_133789 = s_lshl_b32 %by_m, %t16k2s4_133516
+  %t16k2svv_133790 = v_mov_b32_copy %t16k2bx16_133789
+  %t16k2lwsv_133791 = v_lshrrev_b32_src0_inline %lane, 3
+  %t16k2lwx4sv_133792 = v_lshlrev_b32_src0_inline %t16k2lwsv_133791, 2
+  %t16k2svad_133793 = v_add_u32 %t16k2svv_133790, %t16k2lwx4sv_133792
+  %t16k2svu32_133794 = global_load_b32_saddr %t16k2svad_133793, %sv_base
+  %t16k2lnsv_133795 = v_and_b32_src0_inline %lane, 7
+  %t16k2svsh_133796 = v_lshlrev_b32_src0_inline %t16k2lnsv_133795, 2
+  %t16k2sv4_133797 = v_lshrrev_b32 %t16k2svsh_133796, %t16k2svu32_133794
+  %t16k2svb0_133798 = v_and_b32_src0_inline %t16k2sv4_133797, 1
+  %t16k2svm0_133799 = v_lshlrev_b32_src0_inline %t16k2svb0_133798, 31
+  %t16k2svs1_133800 = v_lshrrev_b32_src0_inline %t16k2sv4_133797, 1
+  %t16k2svb1_133801 = v_and_b32_src0_inline %t16k2svs1_133800, 1
+  %t16k2svm1_133802 = v_lshlrev_b32_src0_inline %t16k2svb1_133801, 31
+  %t16k2svs2_133803 = v_lshrrev_b32_src0_inline %t16k2sv4_133797, 2
+  %t16k2svb2_133804 = v_and_b32_src0_inline %t16k2svs2_133803, 1
+  %t16k2svm2_133805 = v_lshlrev_b32_src0_inline %t16k2svb2_133804, 31
+  %t16k2svs3_133806 = v_lshrrev_b32_src0_inline %t16k2sv4_133797, 3
+  %t16k2svb3_133807 = v_and_b32_src0_inline %t16k2svs3_133806, 1
+  %t16k2svm3_133808 = v_lshlrev_b32_src0_inline %t16k2svb3_133807, 31
+  %t16k2c516_133809 = v_mov_b32 516
+  %t16k2cinv_133810 = v_mov_b32 974958851
+  %t16k2c7f_133811 = v_mov_b32 32767
+  %t16k2sbf_133812 = v_mov_b32 117834498
+  %t16k2s8256_133820 = s_mov_b32 8256
+  %t16k2wx16s_133813 = s_lshl_b32 %t16k2wms_133527, %t16k2s4_133516
+  %t16k2wx16v_133814 = v_mov_b32_copy %t16k2wx16s_133813
+  %t16k2mh_133815 = v_add_u32 %t16k2wx16v_133814, %half
+  %t16k2mhb_133816 = v_lshlrev_b32_src0_inline %t16k2mh_133815, 2
+  %t16k2rx516_133817 = v_mul_lo_u32 %r, %t16k2c516_133809
+  %t16k2ksoffs_133821 = s_mul_i32 %t16k2ksid_133528, %t16k2s8256_133820
+  %t16k2ksoffv_133822 = v_mov_b32_copy %t16k2ksoffs_133821
+  %t16k2lwrb_133823 = v_add_u32 %lds_base, %t16k2ksoffv_133822
+  %t16k2lwr0_133818 = v_add_u32 %t16k2lwrb_133823, %t16k2rx516_133817
+  %t16k2lwr_133819 = v_add_u32 %t16k2lwr0_133818, %t16k2mhb_133816
+  %t16k2ev_0_133824 = slice %af[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_0_133824
+  %t16k2ev_1_133825 = slice %af[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_1_133825 {offset = 8}
+  %t16k2ev_2_133826 = slice %af[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_2_133826 {offset = 16}
+  %t16k2ev_3_133827 = slice %af[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_3_133827 {offset = 24}
+  %t16k2ev_4_133828 = slice %af[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_4_133828 {offset = 32}
+  %t16k2ev_5_133829 = slice %af[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_5_133829 {offset = 40}
+  %t16k2ev_6_133830 = slice %af[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_6_133830 {offset = 48}
+  %t16k2ev_7_133831 = slice %af[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k2lwr_133819, %t16k2ev_7_133831 {offset = 56}
+  s_barrier
+  %t16k2s516_133832 = s_mov_b32 516
+  %t16k2wtrds_133833 = s_mul_i32 %w_s, %t16k2s516_133832
+  %t16k2wtrdv_133834 = v_mov_b32_copy %t16k2wtrds_133833
+  %t16k2lrd0_133835 = v_add_u32 %lds_base, %t16k2wtrdv_133834
+  %t16k2lrd_133836 = v_add_u32 %t16k2lrd0_133835, %t16k2lx16_133779
+  %t16k2orbf_133837 = s_lshl_b32 %out_stride, %t16k2s2_133514
+  %t16k2orbb_133838 = s_lshl_b32 %out_stride, %t16k2s1_133513
+  %t16k2obbf_133839 = s_lshl_b32 %by_m, %t16k2s9_133520
+  %t16k2isf32_133840 = s_cmp_eq_i32 %out_bf16, %t16k2s0_133512
+  %t16k2s16_133841 = s_mov_b32 16
+  %t16k2tg_133842 = s_add_u32 %t16k2t0s_133572, %w_s
+  %t16k2tok_133843 = s_cmp_lt_u32 %t16k2tg_133842, %T
+  low.cond_br %t16k2tok_133843, ^epd_t16k2, ^eps_t16k2 : reg<amdgpu.scc>
+^epd_t16k2:
+  %t16k2yr0_0_133844 = ds_read_b32 %t16k2lrd_133836 {offset = 0}
+  %t16k2yr1_0_133845 = ds_read_b32 %t16k2lrd_133836 {offset = 8256}
+  %t16k2ys1_0_133846 = v_add_f32 %t16k2yr0_0_133844, %t16k2yr1_0_133845
+  %t16k2yr0_1_133847 = ds_read_b32 %t16k2lrd_133836 {offset = 4}
+  %t16k2yr1_1_133848 = ds_read_b32 %t16k2lrd_133836 {offset = 8260}
+  %t16k2ys1_1_133849 = v_add_f32 %t16k2yr0_1_133847, %t16k2yr1_1_133848
+  %t16k2yr0_2_133850 = ds_read_b32 %t16k2lrd_133836 {offset = 8}
+  %t16k2yr1_2_133851 = ds_read_b32 %t16k2lrd_133836 {offset = 8264}
+  %t16k2ys1_2_133852 = v_add_f32 %t16k2yr0_2_133850, %t16k2yr1_2_133851
+  %t16k2yr0_3_133853 = ds_read_b32 %t16k2lrd_133836 {offset = 12}
+  %t16k2yr1_3_133854 = ds_read_b32 %t16k2lrd_133836 {offset = 8268}
+  %t16k2ys1_3_133855 = v_add_f32 %t16k2yr0_3_133853, %t16k2yr1_3_133854
+  %t16k2ysc_0_133856 = v_mul_f32 %t16k2ys1_0_133846, %t16k2sf0_133785
+  %t16k2ysc_1_133857 = v_mul_f32 %t16k2ys1_1_133849, %t16k2sf1_133786
+  %t16k2ysc_2_133858 = v_mul_f32 %t16k2ys1_2_133852, %t16k2sf2_133787
+  %t16k2ysc_3_133859 = v_mul_f32 %t16k2ys1_3_133855, %t16k2sf3_133788
+  %fa_133860 = v_add_f32 %t16k2ysc_0_133856, %t16k2ysc_1_133857
+  %fb_133861 = v_sub_f32 %t16k2ysc_0_133856, %t16k2ysc_1_133857
+  %fc_133862 = v_add_f32 %t16k2ysc_2_133858, %t16k2ysc_3_133859
+  %fd_133863 = v_sub_f32 %t16k2ysc_2_133858, %t16k2ysc_3_133859
+  %r0_133864 = v_add_f32 %fa_133860, %fc_133862
+  %r1_133865 = v_add_f32 %fb_133861, %fd_133863
+  %r2_133866 = v_sub_f32 %fa_133860, %fc_133862
+  %r3_133867 = v_sub_f32 %fb_133861, %fd_133863
+  %up_133868 = v_and_b32_src0_inline %lane, 1
+  %sg_133869 = v_lshlrev_b32_src0_inline %up_133868, 31
+  %fo_133870 = v_mov_b32_dpp16 %r0_133864 {dpp_ctrl = 353}
+  %fvs_133871 = v_xor_b32 %r0_133864, %sg_133869
+  %fn_133872 = v_add_f32 %fo_133870, %fvs_133871
+  %fo_133873 = v_mov_b32_dpp16 %r1_133865 {dpp_ctrl = 353}
+  %fvs_133874 = v_xor_b32 %r1_133865, %sg_133869
+  %fn_133875 = v_add_f32 %fo_133873, %fvs_133874
+  %fo_133876 = v_mov_b32_dpp16 %r2_133866 {dpp_ctrl = 353}
+  %fvs_133877 = v_xor_b32 %r2_133866, %sg_133869
+  %fn_133878 = v_add_f32 %fo_133876, %fvs_133877
+  %fo_133879 = v_mov_b32_dpp16 %r3_133867 {dpp_ctrl = 353}
+  %fvs_133880 = v_xor_b32 %r3_133867, %sg_133869
+  %fn_133881 = v_add_f32 %fo_133879, %fvs_133880
+  %us_133882 = v_lshrrev_b32_src0_inline %lane, 1
+  %up_133883 = v_and_b32_src0_inline %us_133882, 1
+  %sg_133884 = v_lshlrev_b32_src0_inline %up_133883, 31
+  %fo_133885 = v_mov_b32_dpp16 %fn_133872 {dpp_ctrl = 354}
+  %fvs_133886 = v_xor_b32 %fn_133872, %sg_133884
+  %fn_133887 = v_add_f32 %fo_133885, %fvs_133886
+  %fo_133888 = v_mov_b32_dpp16 %fn_133875 {dpp_ctrl = 354}
+  %fvs_133889 = v_xor_b32 %fn_133875, %sg_133884
+  %fn_133890 = v_add_f32 %fo_133888, %fvs_133889
+  %fo_133891 = v_mov_b32_dpp16 %fn_133878 {dpp_ctrl = 354}
+  %fvs_133892 = v_xor_b32 %fn_133878, %sg_133884
+  %fn_133893 = v_add_f32 %fo_133891, %fvs_133892
+  %fo_133894 = v_mov_b32_dpp16 %fn_133881 {dpp_ctrl = 354}
+  %fvs_133895 = v_xor_b32 %fn_133881, %sg_133884
+  %fn_133896 = v_add_f32 %fo_133894, %fvs_133895
+  %us_133897 = v_lshrrev_b32_src0_inline %lane, 2
+  %up_133898 = v_and_b32_src0_inline %us_133897, 1
+  %sg_133899 = v_lshlrev_b32_src0_inline %up_133898, 31
+  %fo_133900 = v_mov_b32_dpp16 %fn_133887 {dpp_ctrl = 356}
+  %fvs_133901 = v_xor_b32 %fn_133887, %sg_133899
+  %fn_133902 = v_add_f32 %fo_133900, %fvs_133901
+  %fo_133903 = v_mov_b32_dpp16 %fn_133890 {dpp_ctrl = 356}
+  %fvs_133904 = v_xor_b32 %fn_133890, %sg_133899
+  %fn_133905 = v_add_f32 %fo_133903, %fvs_133904
+  %fo_133906 = v_mov_b32_dpp16 %fn_133893 {dpp_ctrl = 356}
+  %fvs_133907 = v_xor_b32 %fn_133893, %sg_133899
+  %fn_133908 = v_add_f32 %fo_133906, %fvs_133907
+  %fo_133909 = v_mov_b32_dpp16 %fn_133896 {dpp_ctrl = 356}
+  %fvs_133910 = v_xor_b32 %fn_133896, %sg_133899
+  %fn_133911 = v_add_f32 %fo_133909, %fvs_133910
+  %us_133912 = v_lshrrev_b32_src0_inline %lane, 3
+  %up_133913 = v_and_b32_src0_inline %us_133912, 1
+  %sg_133914 = v_lshlrev_b32_src0_inline %up_133913, 31
+  %fo_133915 = v_mov_b32_dpp16 %fn_133902 {dpp_ctrl = 360}
+  %fvs_133916 = v_xor_b32 %fn_133902, %sg_133914
+  %fn_133917 = v_add_f32 %fo_133915, %fvs_133916
+  %fo_133918 = v_mov_b32_dpp16 %fn_133905 {dpp_ctrl = 360}
+  %fvs_133919 = v_xor_b32 %fn_133905, %sg_133914
+  %fn_133920 = v_add_f32 %fo_133918, %fvs_133919
+  %fo_133921 = v_mov_b32_dpp16 %fn_133908 {dpp_ctrl = 360}
+  %fvs_133922 = v_xor_b32 %fn_133908, %sg_133914
+  %fn_133923 = v_add_f32 %fo_133921, %fvs_133922
+  %fo_133924 = v_mov_b32_dpp16 %fn_133911 {dpp_ctrl = 360}
+  %fvs_133925 = v_xor_b32 %fn_133911, %sg_133914
+  %fn_133926 = v_add_f32 %fo_133924, %fvs_133925
+  %pxs0_133927 = s_mov_b32 1985229328
+  %pxs1_133928 = s_mov_b32 4275878552
+  %us_133929 = v_lshrrev_b32_src0_inline %lane, 4
+  %up_133930 = v_and_b32_src0_inline %us_133929, 1
+  %sg_133931 = v_lshlrev_b32_src0_inline %up_133930, 31
+  %fo_133932 = v_permlanex16_b32_src12_sgpr %fn_133917, %pxs0_133927, %pxs1_133928
+  %fvs_133933 = v_xor_b32 %fn_133917, %sg_133931
+  %fn_133934 = v_add_f32 %fo_133932, %fvs_133933
+  %fo_133935 = v_permlanex16_b32_src12_sgpr %fn_133920, %pxs0_133927, %pxs1_133928
+  %fvs_133936 = v_xor_b32 %fn_133920, %sg_133931
+  %fn_133937 = v_add_f32 %fo_133935, %fvs_133936
+  %fo_133938 = v_permlanex16_b32_src12_sgpr %fn_133923, %pxs0_133927, %pxs1_133928
+  %fvs_133939 = v_xor_b32 %fn_133923, %sg_133931
+  %fn_133940 = v_add_f32 %fo_133938, %fvs_133939
+  %fo_133941 = v_permlanex16_b32_src12_sgpr %fn_133926, %pxs0_133927, %pxs1_133928
+  %fvs_133942 = v_xor_b32 %fn_133926, %sg_133931
+  %fn_133943 = v_add_f32 %fo_133941, %fvs_133942
+  %t16k2ym_0_133944 = v_mul_f32 %fn_133934, %t16k2cinv_133810
+  %t16k2yv_0_133945 = v_xor_b32 %t16k2ym_0_133944, %t16k2svm0_133799
+  %t16k2ym_1_133946 = v_mul_f32 %fn_133937, %t16k2cinv_133810
+  %t16k2yv_1_133947 = v_xor_b32 %t16k2ym_1_133946, %t16k2svm1_133802
+  %t16k2ym_2_133948 = v_mul_f32 %fn_133940, %t16k2cinv_133810
+  %t16k2yv_2_133949 = v_xor_b32 %t16k2ym_2_133948, %t16k2svm2_133805
+  %t16k2ym_3_133950 = v_mul_f32 %fn_133943, %t16k2cinv_133810
+  %t16k2yv_3_133951 = v_xor_b32 %t16k2ym_3_133950, %t16k2svm3_133808
+  low.cond_br %t16k2isf32_133840, ^epf_t16k2, ^epb_t16k2 : reg<amdgpu.scc>
+^epf_t16k2:
+  %t16k2otbf_133952 = s_mul_i32 %t16k2tg_133842, %t16k2orbf_133837
+  %t16k2obsf_133953 = s_add_u32 %t16k2otbf_133952, %t16k2obbf_133839
+  %t16k2obvf_133954 = v_mov_b32_copy %t16k2obsf_133953
+  %t16k2oadf_133955 = v_add_u32 %t16k2obvf_133954, %t16k2lx16_133779
+  %t16k2ypk4_133956 = concat(%t16k2yv_0_133945, %t16k2yv_1_133947, %t16k2yv_2_133949, %t16k2yv_3_133951) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  global_store_b128_saddr %t16k2oadf_133955, %t16k2ypk4_133956, %out_base
+  low.br ^eps_t16k2
+^epb_t16k2:
+  %t16k2otbb_133957 = s_mul_i32 %t16k2tg_133842, %t16k2orbb_133838
+  %t16k2obsb_133958 = s_add_u32 %t16k2otbb_133957, %t16k2bx256_133780
+  %t16k2obvb_133959 = v_mov_b32_copy %t16k2obsb_133958
+  %t16k2oadb_133960 = v_add_u32 %t16k2obvb_133959, %t16k2lx8_133778
+  %bal_133962 = v_lshrrev_b32_src0_inline %t16k2yv_0_133945, 16
+  %bab_133963 = v_and_b32_src0_inline %bal_133962, 1
+  %ba0_133964 = v_add_u32 %t16k2yv_0_133945, %t16k2c7f_133811
+  %bar_133965 = v_add_u32 %ba0_133964, %bab_133963
+  %bbl_133966 = v_lshrrev_b32_src0_inline %t16k2yv_1_133947, 16
+  %bbb_133967 = v_and_b32_src0_inline %bbl_133966, 1
+  %bb0_133968 = v_add_u32 %t16k2yv_1_133947, %t16k2c7f_133811
+  %bbr_133969 = v_add_u32 %bb0_133968, %bbb_133967
+  %bpk_133970 = v_perm_b32 %bbr_133969, %bar_133965, %t16k2sbf_133812
+  %bal_133971 = v_lshrrev_b32_src0_inline %t16k2yv_2_133949, 16
+  %bab_133972 = v_and_b32_src0_inline %bal_133971, 1
+  %ba0_133973 = v_add_u32 %t16k2yv_2_133949, %t16k2c7f_133811
+  %bar_133974 = v_add_u32 %ba0_133973, %bab_133972
+  %bbl_133975 = v_lshrrev_b32_src0_inline %t16k2yv_3_133951, 16
+  %bbb_133976 = v_and_b32_src0_inline %bbl_133975, 1
+  %bb0_133977 = v_add_u32 %t16k2yv_3_133951, %t16k2c7f_133811
+  %bbr_133978 = v_add_u32 %bb0_133977, %bbb_133976
+  %bpk_133979 = v_perm_b32 %bbr_133978, %bar_133974, %t16k2sbf_133812
+  %t16k2bpk2_133961 = concat(%bpk_133970, %bpk_133979) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>
+  global_store_b64_saddr %t16k2oadb_133960, %t16k2bpk2_133961, %out_base
+  low.br ^eps_t16k2
+^eps_t16k2:
+  return
+}
+kernel.def export("htr_w11_qraw_wmma_t16_soa_k16_ks2") @htr_w11_qraw_wmma_t16_soa_k16_ks2(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %tpw = index.constant 512 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%tpw, %one, %one) : index
+} launch(%qw: buffer, %x_f16: buffer, %scales: buffer, %sv: buffer, %out: buffer, %T: i32, %M: i32, %N: i32, %out_stride: i32, %out_bf16: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_w11_qraw_wmma_t16_soa_k16_ks2(%tv, %bx32, %by32, %qw, %x_f16, %scales, %sv, %out, %T, %M, %N, %out_stride, %out_bf16)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_w11_qraw_wmma_t16_soa_k16_ks4(
+    %tid: reg<amdgpu.vgpr>,
+    %bx_t: reg<amdgpu.sgpr>,
+    %by_m: reg<amdgpu.sgpr>,
+    %qw_base: reg<amdgpu.sgpr x2>,
+    %x_f16: reg<amdgpu.sgpr x2>,
+    %scales_base: reg<amdgpu.sgpr x2>,
+    %sv_base: reg<amdgpu.sgpr x2>,
+    %out_base: reg<amdgpu.sgpr x2>,
+    %T: reg<amdgpu.sgpr>,
+    %M: reg<amdgpu.sgpr>,
+    %N: reg<amdgpu.sgpr>,
+    %out_stride: reg<amdgpu.sgpr>,
+    %out_bf16: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 33024} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  %r = v_and_b32_src0_inline %lane, 15
+  %half = v_lshrrev_b32_src0_inline %lane, 4
+  %t16k4s0_133980 = s_mov_b32 0
+  %t16k4s1_133981 = s_mov_b32 1
+  %t16k4s2_133982 = s_mov_b32 2
+  %t16k4s3_133983 = s_mov_b32 3
+  %t16k4s4_133984 = s_mov_b32 4
+  %t16k4s5_133985 = s_mov_b32 5
+  %t16k4s7_133986 = s_mov_b32 7
+  %t16k4s8_133987 = s_mov_b32 8
+  %t16k4s9_133988 = s_mov_b32 9
+  %t16k4s10_133989 = s_mov_b32 10
+  %t16k4s12_133990 = s_mov_b32 12
+  %t16k4sstb_133991 = s_mov_b32 4096
+  %t16k4nt_133992 = s_lshr_b32 %N, %t16k4s4_133984
+  %t16k4mt_133993 = s_lshl_b32 %by_m, %t16k4s3_133983
+  %t16k4wms_133995 = s_and_b32 %w_s, %t16k4s7_133986
+  %t16k4ksid_133996 = s_lshr_b32 %w_s, %t16k4s3_133983
+  %t16k4mtw_133994 = s_add_u32 %t16k4mt_133993, %t16k4wms_133995
+  %t16k4mgw_133997 = s_lshr_b32 %t16k4mtw_133994, %t16k4s2_133982
+  %t16k4mlw_133998 = s_and_b32 %t16k4mtw_133994, %t16k4s3_133983
+  %t16k4ngc_133999 = s_lshr_b32 %t16k4nt_133992, %t16k4s3_133983
+  %t16k4mgb_134000 = s_mul_i32 %t16k4ngc_133999, %t16k4sstb_133991
+  %t16k4olo_134001 = s_mul_i32 %t16k4mgw_133997, %t16k4mgb_134000
+  %t16k4ohi_134002 = s_mul_hi_u32 %t16k4mgw_133997, %t16k4mgb_134000
+  %plo_134003 = slice %qw_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_134004 = slice %qw_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %nlo_134005, %cy0_134006 = s_add_co_u32 %plo_134003, %t16k4olo_134001
+  %nhi_134007, %cy1_134008 = s_addc_u32 %phi_134004, %t16k4ohi_134002, %cy0_134006
+  %ptr_134009 = concat(%nlo_134005, %nhi_134007) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t16k4ml128s_134010 = s_lshl_b32 %t16k4mlw_133998, %t16k4s7_133986
+  %t16k4ml128v_134011 = v_mov_b32_copy %t16k4ml128s_134010
+  %t16k4h16_134012 = v_lshlrev_b32_src0_inline %half, 4
+  %t16k4rhi_134013 = v_lshrrev_b32_src0_inline %r, 1
+  %t16k4rlo_134014 = v_and_b32_src0_inline %r, 1
+  %t16k4rhib_134015 = v_lshlrev_b32_src0_inline %t16k4rhi_134013, 9
+  %t16k4rlob_134016 = v_lshlrev_b32_src0_inline %t16k4rlo_134014, 3
+  %t16k4lo0_134017 = v_add_u32 %t16k4ml128v_134011, %t16k4rhib_134015
+  %t16k4lo1_134018 = v_add_u32 %t16k4rlob_134016, %t16k4h16_134012
+  %t16k4loff16_134019 = v_add_u32 %t16k4lo0_134017, %t16k4lo1_134018
+  %t16k4boff0_134020 = v_mov_b32 0
+  %t16k4nlinvs_134021 = s_lshl_b32 %t16k4ksid_133996, %t16k4s5_133985
+  %t16k4nlinvv_134022 = v_mov_b32_copy %t16k4nlinvs_134021
+  %t16k4hlo16_134023 = v_add_u32 %t16k4loff16_134019, %t16k4nlinvv_134022
+  %t16k4c16_134024 = v_mov_b32 16
+  %t16k4rsh2_134025 = v_lshrrev_b32_src0_inline %r, 2
+  %t16k4rsw0_134026 = v_and_b32_src0_inline %t16k4rsh2_134025, 1
+  %t16k4swb_134027 = v_lshlrev_b32_src0_inline %t16k4rsw0_134026, 4
+  %t16k4swb1_134028 = v_xor_b32 %t16k4swb_134027, %t16k4c16_134024
+  %t16k4wx1024s_134029 = s_lshl_b32 %w_s, %t16k4s10_133989
+  %t16k4wx1024v_134030 = v_mov_b32_copy %t16k4wx1024s_134029
+  %t16k4rx32_134031 = v_lshlrev_b32_src0_inline %r, 5
+  %t16k4hx512_134032 = v_lshlrev_b32_src0_inline %half, 9
+  %t16k4rdr0_134033 = v_add_u32 %lds_base, %t16k4wx1024v_134030
+  %t16k4rdr1_134034 = v_add_u32 %t16k4rdr0_134033, %t16k4rx32_134031
+  %t16k4rdc0_134035 = v_add_u32 %t16k4rdr1_134034, %t16k4swb_134027
+  %t16k4rdc1_134036 = v_add_u32 %t16k4rdr1_134034, %t16k4swb1_134028
+  %t16k4wrc0_134037 = v_add_u32 %t16k4rdc0_134035, %t16k4hx512_134032
+  %t16k4wrc1_134038 = v_add_u32 %t16k4rdc1_134036, %t16k4hx512_134032
+  %t16k4xrb_134039 = s_lshl_b32 %N, %t16k4s1_133981
+  %t16k4xrbv_134040 = v_mov_b32_copy %t16k4xrb_134039
+  %t16k4tm1s_134041 = s_sub_u32 %T, %t16k4s1_133981
+  %t16k4tm1v_134042 = v_mov_b32_copy %t16k4tm1s_134041
+  %t16k4t0s_134043 = s_lshl_b32 %bx_t, %t16k4s4_133984
+  %t16k4t0v_134044 = v_mov_b32_copy %t16k4t0s_134043
+  %t16k4ti0_134045 = v_add_u32 %t16k4t0v_134044, %r
+  %t16k4tic_134046 = v_min_u32 %t16k4ti0_134045, %t16k4tm1v_134042
+  %t16k4xrv0_134047 = v_mul_lo_u32 %t16k4tic_134046, %t16k4xrbv_134040
+  %t16k4ga_134048 = v_mov_b32 14641887
+  %t16k4gb_134049 = v_mov_b32 215427
+  %t16k4z_134050 = v_mov_b32 0
+  %t16k4bias_134051 = v_mov_b32 1677747200
+  %t16k4m1534_134052 = s_mov_b32 3858687486
+  %t16k4m16_134053 = v_mov_b32 65535
+  %t16k4c32_134054 = v_mov_b32 32
+  %t16k4z8_134055 = concat(%t16k4z_134050, %t16k4z_134050, %t16k4z_134050, %t16k4z_134050, %t16k4z_134050, %t16k4z_134050, %t16k4z_134050, %t16k4z_134050) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  %t16k4kgi_134056 = s_lshl_b32 %t16k4ksid_133996, %t16k4s1_133981
+  %t16k4lkg0_134057 = s_sub_u32 %t16k4nt_133992, %t16k4s8_133987
+  %t16k4lkg_134058 = s_add_u32 %t16k4lkg0_134057, %t16k4kgi_134056
+  %t16k4q64_i0_134059 = global_load_b64_saddr %t16k4hlo16_134023, %ptr_134009 {dlc = 1}
+  %t16k4w0_i0_134060 = slice %t16k4q64_i0_134059[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %t16k4w1_i0_134061 = slice %t16k4q64_i0_134059[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  low.br ^lp_t16k4(%t16k4kgi_134056: reg<amdgpu.sgpr>, %ptr_134009: reg<amdgpu.sgpr x2>, %t16k4z8_134055: reg<amdgpu.vgpr x8>, %t16k4w0_i0_134060: reg<amdgpu.vgpr>, %t16k4w1_i0_134061: reg<amdgpu.vgpr>)
+^lp_t16k4(%kg: reg<amdgpu.sgpr>, %qwp: reg<amdgpu.sgpr x2>, %a0: reg<amdgpu.vgpr x8>, %t16k4rw_0: reg<amdgpu.vgpr>, %t16k4rw_1: reg<amdgpu.vgpr>):
+  %t16k4km_134062 = s_cmp_lt_u32 %kg, %t16k4lkg_134058
+  low.cond_br %t16k4km_134062, ^bd_t16k4, ^dr_t16k4 : reg<amdgpu.scc>
+^bd_t16k4:
+  %t16k4kgn_134063 = s_add_u32 %kg, %t16k4s8_133987
+  %t16k4xks_m_134064 = s_lshl_b32 %kg, %t16k4s5_133985
+  %t16k4xkv_m_134065 = v_mov_b32_copy %t16k4xks_m_134064
+  %t16k4xad_m_134066 = v_add_u32 %t16k4xrv0_134047, %t16k4xkv_m_134065
+  %xb128_0_134067 = global_load_b128_saddr %t16k4xad_m_134066, %x_f16
+  %xb128_1_134068 = global_load_b128_saddr %t16k4xad_m_134066, %x_f16 {offset = 16}
+  %xb128_0_134069 = global_load_b128_saddr %t16k4xad_m_134066, %x_f16 {offset = 32}
+  %xb128_1_134070 = global_load_b128_saddr %t16k4xad_m_134066, %x_f16 {offset = 48}
+  %plo_134071 = slice %qwp[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_134072 = slice %qwp[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %z_134073 = s_mov_b32 0
+  %nlo_134074, %cy0_134075 = s_add_co_u32 %plo_134071, %t16k4sstb_133991
+  %nhi_134076, %cy1_134077 = s_addc_u32 %phi_134072, %z_134073, %cy0_134075
+  %ptr_134078 = concat(%nlo_134074, %nhi_134076) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t16k4q64_m_134079 = global_load_b64_saddr %t16k4hlo16_134023, %ptr_134078 {dlc = 1}
+  %t16k4w0_m_134080 = slice %t16k4q64_m_134079[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %t16k4w1_m_134081 = slice %t16k4q64_m_134079[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %k16st15_134082 = v_bfe_u32_offset_0_width_inline_low16 %t16k4rw_1
+  %k16prev_134083 = v_mov_b32_dpp16 %k16st15_134082 {dpp_ctrl = 289}
+  %k16p0h_134084 = v_lshlrev_b32_src0_inline %k16prev_134083, 16
+  %k16w0h_134085 = v_lshrrev_b32_src0_inline %t16k4rw_0, 16
+  %k16p0_134086 = v_or_b32 %k16p0h_134084, %k16w0h_134085
+  %k16st0_134087 = v_bfe_u32_offset_width_inline %k16p0_134086 {offset = 12, width = 16}
+  %k16st1_134088 = v_bfe_u32_offset_width_inline %k16p0_134086 {offset = 8, width = 16}
+  %k16st2_134089 = v_bfe_u32_offset_width_inline %k16p0_134086 {offset = 4, width = 16}
+  %k16st4_134090 = v_bfe_u32_offset_width_inline %t16k4rw_0 {offset = 12, width = 16}
+  %k16st5_134091 = v_bfe_u32_offset_width_inline %t16k4rw_0 {offset = 8, width = 16}
+  %k16st6_134092 = v_bfe_u32_offset_width_inline %t16k4rw_0 {offset = 4, width = 16}
+  %k16st7_134093 = v_bfe_u32_offset_0_width_inline_low16 %t16k4rw_0
+  %k16p1h_134094 = v_lshlrev_b32_src0_inline %t16k4rw_0, 16
+  %k16w1h_134095 = v_lshrrev_b32_src0_inline %t16k4rw_1, 16
+  %k16p1_134096 = v_or_b32 %k16p1h_134094, %k16w1h_134095
+  %k16st8_134097 = v_bfe_u32_offset_width_inline %k16p1_134096 {offset = 12, width = 16}
+  %k16st9_134098 = v_bfe_u32_offset_width_inline %k16p1_134096 {offset = 8, width = 16}
+  %k16st10_134099 = v_bfe_u32_offset_width_inline %k16p1_134096 {offset = 4, width = 16}
+  %k16st12_134100 = v_bfe_u32_offset_width_inline %t16k4rw_1 {offset = 12, width = 16}
+  %k16st13_134101 = v_bfe_u32_offset_width_inline %t16k4rw_1 {offset = 8, width = 16}
+  %k16st14_134102 = v_bfe_u32_offset_width_inline %t16k4rw_1 {offset = 4, width = 16}
+  %k16st15_134103 = v_bfe_u32_offset_0_width_inline_low16 %t16k4rw_1
+  %wfa0_134104 = v_mad_u32_u24 %k16st0_134087, %t16k4ga_134048, %t16k4gb_134049
+  %wfb0_134105 = v_mad_u32_u24 %k16st1_134088, %t16k4ga_134048, %t16k4gb_134049
+  %wfl0_134106 = v_sad_u8 %wfa0_134104, %t16k4z_134050, %t16k4bias_134051
+  %wfw0_134107 = v_sad_hi_u8 %wfb0_134105, %t16k4z_134050, %wfl0_134106
+  %wfp0_134108 = v_pk_add_f16 %wfw0_134107, %t16k4m1534_134052
+  %wfa1_134109 = v_mad_u32_u24 %k16st2_134089, %t16k4ga_134048, %t16k4gb_134049
+  %wfb1_134110 = v_mad_u32_u24 %k16w0h_134085, %t16k4ga_134048, %t16k4gb_134049
+  %wfl1_134111 = v_sad_u8 %wfa1_134109, %t16k4z_134050, %t16k4bias_134051
+  %wfw1_134112 = v_sad_hi_u8 %wfb1_134110, %t16k4z_134050, %wfl1_134111
+  %wfp1_134113 = v_pk_add_f16 %wfw1_134112, %t16k4m1534_134052
+  %wfa2_134114 = v_mad_u32_u24 %k16st4_134090, %t16k4ga_134048, %t16k4gb_134049
+  %wfb2_134115 = v_mad_u32_u24 %k16st5_134091, %t16k4ga_134048, %t16k4gb_134049
+  %wfl2_134116 = v_sad_u8 %wfa2_134114, %t16k4z_134050, %t16k4bias_134051
+  %wfw2_134117 = v_sad_hi_u8 %wfb2_134115, %t16k4z_134050, %wfl2_134116
+  %wfp2_134118 = v_pk_add_f16 %wfw2_134117, %t16k4m1534_134052
+  %wfa3_134119 = v_mad_u32_u24 %k16st6_134092, %t16k4ga_134048, %t16k4gb_134049
+  %wfb3_134120 = v_mad_u32_u24 %k16st7_134093, %t16k4ga_134048, %t16k4gb_134049
+  %wfl3_134121 = v_sad_u8 %wfa3_134119, %t16k4z_134050, %t16k4bias_134051
+  %wfw3_134122 = v_sad_hi_u8 %wfb3_134120, %t16k4z_134050, %wfl3_134121
+  %wfp3_134123 = v_pk_add_f16 %wfw3_134122, %t16k4m1534_134052
+  %wfa4_134124 = v_mad_u32_u24 %k16st8_134097, %t16k4ga_134048, %t16k4gb_134049
+  %wfb4_134125 = v_mad_u32_u24 %k16st9_134098, %t16k4ga_134048, %t16k4gb_134049
+  %wfl4_134126 = v_sad_u8 %wfa4_134124, %t16k4z_134050, %t16k4bias_134051
+  %wfw4_134127 = v_sad_hi_u8 %wfb4_134125, %t16k4z_134050, %wfl4_134126
+  %wfp4_134128 = v_pk_add_f16 %wfw4_134127, %t16k4m1534_134052
+  %wfa5_134129 = v_mad_u32_u24 %k16st10_134099, %t16k4ga_134048, %t16k4gb_134049
+  %wfb5_134130 = v_mad_u32_u24 %k16w1h_134095, %t16k4ga_134048, %t16k4gb_134049
+  %wfl5_134131 = v_sad_u8 %wfa5_134129, %t16k4z_134050, %t16k4bias_134051
+  %wfw5_134132 = v_sad_hi_u8 %wfb5_134130, %t16k4z_134050, %wfl5_134131
+  %wfp5_134133 = v_pk_add_f16 %wfw5_134132, %t16k4m1534_134052
+  %wfa6_134134 = v_mad_u32_u24 %k16st12_134100, %t16k4ga_134048, %t16k4gb_134049
+  %wfb6_134135 = v_mad_u32_u24 %k16st13_134101, %t16k4ga_134048, %t16k4gb_134049
+  %wfl6_134136 = v_sad_u8 %wfa6_134134, %t16k4z_134050, %t16k4bias_134051
+  %wfw6_134137 = v_sad_hi_u8 %wfb6_134135, %t16k4z_134050, %wfl6_134136
+  %wfp6_134138 = v_pk_add_f16 %wfw6_134137, %t16k4m1534_134052
+  %wfa7_134139 = v_mad_u32_u24 %k16st14_134102, %t16k4ga_134048, %t16k4gb_134049
+  %wfb7_134140 = v_mad_u32_u24 %k16st15_134103, %t16k4ga_134048, %t16k4gb_134049
+  %wfl7_134141 = v_sad_u8 %wfa7_134139, %t16k4z_134050, %t16k4bias_134051
+  %wfw7_134142 = v_sad_hi_u8 %wfb7_134140, %t16k4z_134050, %wfl7_134141
+  %wfp7_134143 = v_pk_add_f16 %wfw7_134142, %t16k4m1534_134052
+  %t16k4wfl4_m_134144 = concat(%wfp0_134108, %wfp1_134113, %wfp2_134118, %wfp3_134123) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t16k4wfh4_m_134145 = concat(%wfp4_134128, %wfp5_134133, %wfp6_134138, %wfp7_134143) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t16k4wrc0_134037, %t16k4wfl4_m_134144
+  ds_write_b128 %t16k4wrc1_134038, %t16k4wfh4_m_134145
+  %t16k4a0l_m_134146 = ds_read_b128 %t16k4rdc0_134035
+  %t16k4a0h_m_134147 = ds_read_b128 %t16k4rdc1_134036
+  %t16k4a0f_m_134148 = concat(%t16k4a0l_m_134146, %t16k4a0h_m_134147) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4a1l_m_134149 = ds_read_b128 %t16k4rdc0_134035 {offset = 512}
+  %t16k4a1h_m_134150 = ds_read_b128 %t16k4rdc1_134036 {offset = 512}
+  %t16k4a1f_m_134151 = concat(%t16k4a1l_m_134149, %t16k4a1h_m_134150) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4bf0_m_134152 = concat(%xb128_0_134067, %xb128_1_134068) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4ao0_m_134153 = v_wmma_f32_16x16x16_f16 %t16k4a0f_m_134148, %t16k4bf0_m_134152, %a0
+  %t16k4bf1_m_134154 = concat(%xb128_0_134069, %xb128_1_134070) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4ao1_m_134155 = v_wmma_f32_16x16x16_f16 %t16k4a1f_m_134151, %t16k4bf1_m_134154, %t16k4ao0_m_134153
+  low.br ^lp_t16k4(%t16k4kgn_134063: reg<amdgpu.sgpr>, %ptr_134078: reg<amdgpu.sgpr x2>, %t16k4ao1_m_134155: reg<amdgpu.vgpr x8>, %t16k4w0_m_134080: reg<amdgpu.vgpr>, %t16k4w1_m_134081: reg<amdgpu.vgpr>)
+^dr_t16k4:
+  %t16k4xks_t_134156 = s_lshl_b32 %kg, %t16k4s5_133985
+  %t16k4xkv_t_134157 = v_mov_b32_copy %t16k4xks_t_134156
+  %t16k4xad_t_134158 = v_add_u32 %t16k4xrv0_134047, %t16k4xkv_t_134157
+  %xb128_0_134159 = global_load_b128_saddr %t16k4xad_t_134158, %x_f16
+  %xb128_1_134160 = global_load_b128_saddr %t16k4xad_t_134158, %x_f16 {offset = 16}
+  %xb128_0_134161 = global_load_b128_saddr %t16k4xad_t_134158, %x_f16 {offset = 32}
+  %xb128_1_134162 = global_load_b128_saddr %t16k4xad_t_134158, %x_f16 {offset = 48}
+  %k16st15_134163 = v_bfe_u32_offset_0_width_inline_low16 %t16k4rw_1
+  %k16prev_134164 = v_mov_b32_dpp16 %k16st15_134163 {dpp_ctrl = 289}
+  %k16p0h_134165 = v_lshlrev_b32_src0_inline %k16prev_134164, 16
+  %k16w0h_134166 = v_lshrrev_b32_src0_inline %t16k4rw_0, 16
+  %k16p0_134167 = v_or_b32 %k16p0h_134165, %k16w0h_134166
+  %k16st0_134168 = v_bfe_u32_offset_width_inline %k16p0_134167 {offset = 12, width = 16}
+  %k16st1_134169 = v_bfe_u32_offset_width_inline %k16p0_134167 {offset = 8, width = 16}
+  %k16st2_134170 = v_bfe_u32_offset_width_inline %k16p0_134167 {offset = 4, width = 16}
+  %k16st4_134171 = v_bfe_u32_offset_width_inline %t16k4rw_0 {offset = 12, width = 16}
+  %k16st5_134172 = v_bfe_u32_offset_width_inline %t16k4rw_0 {offset = 8, width = 16}
+  %k16st6_134173 = v_bfe_u32_offset_width_inline %t16k4rw_0 {offset = 4, width = 16}
+  %k16st7_134174 = v_bfe_u32_offset_0_width_inline_low16 %t16k4rw_0
+  %k16p1h_134175 = v_lshlrev_b32_src0_inline %t16k4rw_0, 16
+  %k16w1h_134176 = v_lshrrev_b32_src0_inline %t16k4rw_1, 16
+  %k16p1_134177 = v_or_b32 %k16p1h_134175, %k16w1h_134176
+  %k16st8_134178 = v_bfe_u32_offset_width_inline %k16p1_134177 {offset = 12, width = 16}
+  %k16st9_134179 = v_bfe_u32_offset_width_inline %k16p1_134177 {offset = 8, width = 16}
+  %k16st10_134180 = v_bfe_u32_offset_width_inline %k16p1_134177 {offset = 4, width = 16}
+  %k16st12_134181 = v_bfe_u32_offset_width_inline %t16k4rw_1 {offset = 12, width = 16}
+  %k16st13_134182 = v_bfe_u32_offset_width_inline %t16k4rw_1 {offset = 8, width = 16}
+  %k16st14_134183 = v_bfe_u32_offset_width_inline %t16k4rw_1 {offset = 4, width = 16}
+  %k16st15_134184 = v_bfe_u32_offset_0_width_inline_low16 %t16k4rw_1
+  %wfa0_134185 = v_mad_u32_u24 %k16st0_134168, %t16k4ga_134048, %t16k4gb_134049
+  %wfb0_134186 = v_mad_u32_u24 %k16st1_134169, %t16k4ga_134048, %t16k4gb_134049
+  %wfl0_134187 = v_sad_u8 %wfa0_134185, %t16k4z_134050, %t16k4bias_134051
+  %wfw0_134188 = v_sad_hi_u8 %wfb0_134186, %t16k4z_134050, %wfl0_134187
+  %wfp0_134189 = v_pk_add_f16 %wfw0_134188, %t16k4m1534_134052
+  %wfa1_134190 = v_mad_u32_u24 %k16st2_134170, %t16k4ga_134048, %t16k4gb_134049
+  %wfb1_134191 = v_mad_u32_u24 %k16w0h_134166, %t16k4ga_134048, %t16k4gb_134049
+  %wfl1_134192 = v_sad_u8 %wfa1_134190, %t16k4z_134050, %t16k4bias_134051
+  %wfw1_134193 = v_sad_hi_u8 %wfb1_134191, %t16k4z_134050, %wfl1_134192
+  %wfp1_134194 = v_pk_add_f16 %wfw1_134193, %t16k4m1534_134052
+  %wfa2_134195 = v_mad_u32_u24 %k16st4_134171, %t16k4ga_134048, %t16k4gb_134049
+  %wfb2_134196 = v_mad_u32_u24 %k16st5_134172, %t16k4ga_134048, %t16k4gb_134049
+  %wfl2_134197 = v_sad_u8 %wfa2_134195, %t16k4z_134050, %t16k4bias_134051
+  %wfw2_134198 = v_sad_hi_u8 %wfb2_134196, %t16k4z_134050, %wfl2_134197
+  %wfp2_134199 = v_pk_add_f16 %wfw2_134198, %t16k4m1534_134052
+  %wfa3_134200 = v_mad_u32_u24 %k16st6_134173, %t16k4ga_134048, %t16k4gb_134049
+  %wfb3_134201 = v_mad_u32_u24 %k16st7_134174, %t16k4ga_134048, %t16k4gb_134049
+  %wfl3_134202 = v_sad_u8 %wfa3_134200, %t16k4z_134050, %t16k4bias_134051
+  %wfw3_134203 = v_sad_hi_u8 %wfb3_134201, %t16k4z_134050, %wfl3_134202
+  %wfp3_134204 = v_pk_add_f16 %wfw3_134203, %t16k4m1534_134052
+  %wfa4_134205 = v_mad_u32_u24 %k16st8_134178, %t16k4ga_134048, %t16k4gb_134049
+  %wfb4_134206 = v_mad_u32_u24 %k16st9_134179, %t16k4ga_134048, %t16k4gb_134049
+  %wfl4_134207 = v_sad_u8 %wfa4_134205, %t16k4z_134050, %t16k4bias_134051
+  %wfw4_134208 = v_sad_hi_u8 %wfb4_134206, %t16k4z_134050, %wfl4_134207
+  %wfp4_134209 = v_pk_add_f16 %wfw4_134208, %t16k4m1534_134052
+  %wfa5_134210 = v_mad_u32_u24 %k16st10_134180, %t16k4ga_134048, %t16k4gb_134049
+  %wfb5_134211 = v_mad_u32_u24 %k16w1h_134176, %t16k4ga_134048, %t16k4gb_134049
+  %wfl5_134212 = v_sad_u8 %wfa5_134210, %t16k4z_134050, %t16k4bias_134051
+  %wfw5_134213 = v_sad_hi_u8 %wfb5_134211, %t16k4z_134050, %wfl5_134212
+  %wfp5_134214 = v_pk_add_f16 %wfw5_134213, %t16k4m1534_134052
+  %wfa6_134215 = v_mad_u32_u24 %k16st12_134181, %t16k4ga_134048, %t16k4gb_134049
+  %wfb6_134216 = v_mad_u32_u24 %k16st13_134182, %t16k4ga_134048, %t16k4gb_134049
+  %wfl6_134217 = v_sad_u8 %wfa6_134215, %t16k4z_134050, %t16k4bias_134051
+  %wfw6_134218 = v_sad_hi_u8 %wfb6_134216, %t16k4z_134050, %wfl6_134217
+  %wfp6_134219 = v_pk_add_f16 %wfw6_134218, %t16k4m1534_134052
+  %wfa7_134220 = v_mad_u32_u24 %k16st14_134183, %t16k4ga_134048, %t16k4gb_134049
+  %wfb7_134221 = v_mad_u32_u24 %k16st15_134184, %t16k4ga_134048, %t16k4gb_134049
+  %wfl7_134222 = v_sad_u8 %wfa7_134220, %t16k4z_134050, %t16k4bias_134051
+  %wfw7_134223 = v_sad_hi_u8 %wfb7_134221, %t16k4z_134050, %wfl7_134222
+  %wfp7_134224 = v_pk_add_f16 %wfw7_134223, %t16k4m1534_134052
+  %t16k4wfl4_t_134225 = concat(%wfp0_134189, %wfp1_134194, %wfp2_134199, %wfp3_134204) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t16k4wfh4_t_134226 = concat(%wfp4_134209, %wfp5_134214, %wfp6_134219, %wfp7_134224) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t16k4wrc0_134037, %t16k4wfl4_t_134225
+  ds_write_b128 %t16k4wrc1_134038, %t16k4wfh4_t_134226
+  %t16k4a0l_t_134227 = ds_read_b128 %t16k4rdc0_134035
+  %t16k4a0h_t_134228 = ds_read_b128 %t16k4rdc1_134036
+  %t16k4a0f_t_134229 = concat(%t16k4a0l_t_134227, %t16k4a0h_t_134228) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4a1l_t_134230 = ds_read_b128 %t16k4rdc0_134035 {offset = 512}
+  %t16k4a1h_t_134231 = ds_read_b128 %t16k4rdc1_134036 {offset = 512}
+  %t16k4a1f_t_134232 = concat(%t16k4a1l_t_134230, %t16k4a1h_t_134231) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4bf0_t_134233 = concat(%xb128_0_134159, %xb128_1_134160) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4ao0_t_134234 = v_wmma_f32_16x16x16_f16 %t16k4a0f_t_134229, %t16k4bf0_t_134233, %a0
+  %t16k4bf1_t_134235 = concat(%xb128_0_134161, %xb128_1_134162) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t16k4ao1_t_134236 = v_wmma_f32_16x16x16_f16 %t16k4a1f_t_134232, %t16k4bf1_t_134235, %t16k4ao0_t_134234
+  low.br ^ep_t16k4(%t16k4ao1_t_134236: reg<amdgpu.vgpr x8>)
+^ep_t16k4(%af: reg<amdgpu.vgpr x8>):
+  s_barrier
+  %t16k4lx8_134237 = v_lshlrev_b32_src0_inline %lane, 3
+  %t16k4lx16_134238 = v_lshlrev_b32_src0_inline %lane, 4
+  %t16k4bx256_134239 = s_lshl_b32 %by_m, %t16k4s8_133987
+  %t16k4scv_134240 = v_mov_b32_copy %t16k4bx256_134239
+  %t16k4scad_134241 = v_add_u32 %t16k4scv_134240, %t16k4lx8_134237
+  %t16k4sc0_134242 = global_load_b32_saddr %t16k4scad_134241, %scales_base
+  %t16k4sc1_134243 = global_load_b32_saddr %t16k4scad_134241, %scales_base {offset = 4}
+  %t16k4sf0_134244 = v_cvt_f32_f16 %t16k4sc0_134242
+  %t16k4sf1_134245 = v_cvt_f32_f16_input_high %t16k4sc0_134242
+  %t16k4sf2_134246 = v_cvt_f32_f16 %t16k4sc1_134243
+  %t16k4sf3_134247 = v_cvt_f32_f16_input_high %t16k4sc1_134243
+  %t16k4bx16_134248 = s_lshl_b32 %by_m, %t16k4s4_133984
+  %t16k4svv_134249 = v_mov_b32_copy %t16k4bx16_134248
+  %t16k4lwsv_134250 = v_lshrrev_b32_src0_inline %lane, 3
+  %t16k4lwx4sv_134251 = v_lshlrev_b32_src0_inline %t16k4lwsv_134250, 2
+  %t16k4svad_134252 = v_add_u32 %t16k4svv_134249, %t16k4lwx4sv_134251
+  %t16k4svu32_134253 = global_load_b32_saddr %t16k4svad_134252, %sv_base
+  %t16k4lnsv_134254 = v_and_b32_src0_inline %lane, 7
+  %t16k4svsh_134255 = v_lshlrev_b32_src0_inline %t16k4lnsv_134254, 2
+  %t16k4sv4_134256 = v_lshrrev_b32 %t16k4svsh_134255, %t16k4svu32_134253
+  %t16k4svb0_134257 = v_and_b32_src0_inline %t16k4sv4_134256, 1
+  %t16k4svm0_134258 = v_lshlrev_b32_src0_inline %t16k4svb0_134257, 31
+  %t16k4svs1_134259 = v_lshrrev_b32_src0_inline %t16k4sv4_134256, 1
+  %t16k4svb1_134260 = v_and_b32_src0_inline %t16k4svs1_134259, 1
+  %t16k4svm1_134261 = v_lshlrev_b32_src0_inline %t16k4svb1_134260, 31
+  %t16k4svs2_134262 = v_lshrrev_b32_src0_inline %t16k4sv4_134256, 2
+  %t16k4svb2_134263 = v_and_b32_src0_inline %t16k4svs2_134262, 1
+  %t16k4svm2_134264 = v_lshlrev_b32_src0_inline %t16k4svb2_134263, 31
+  %t16k4svs3_134265 = v_lshrrev_b32_src0_inline %t16k4sv4_134256, 3
+  %t16k4svb3_134266 = v_and_b32_src0_inline %t16k4svs3_134265, 1
+  %t16k4svm3_134267 = v_lshlrev_b32_src0_inline %t16k4svb3_134266, 31
+  %t16k4c516_134268 = v_mov_b32 516
+  %t16k4cinv_134269 = v_mov_b32 974958851
+  %t16k4c7f_134270 = v_mov_b32 32767
+  %t16k4sbf_134271 = v_mov_b32 117834498
+  %t16k4s8256_134279 = s_mov_b32 8256
+  %t16k4wx16s_134272 = s_lshl_b32 %t16k4wms_133995, %t16k4s4_133984
+  %t16k4wx16v_134273 = v_mov_b32_copy %t16k4wx16s_134272
+  %t16k4mh_134274 = v_add_u32 %t16k4wx16v_134273, %half
+  %t16k4mhb_134275 = v_lshlrev_b32_src0_inline %t16k4mh_134274, 2
+  %t16k4rx516_134276 = v_mul_lo_u32 %r, %t16k4c516_134268
+  %t16k4ksoffs_134280 = s_mul_i32 %t16k4ksid_133996, %t16k4s8256_134279
+  %t16k4ksoffv_134281 = v_mov_b32_copy %t16k4ksoffs_134280
+  %t16k4lwrb_134282 = v_add_u32 %lds_base, %t16k4ksoffv_134281
+  %t16k4lwr0_134277 = v_add_u32 %t16k4lwrb_134282, %t16k4rx516_134276
+  %t16k4lwr_134278 = v_add_u32 %t16k4lwr0_134277, %t16k4mhb_134275
+  %t16k4ev_0_134283 = slice %af[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_0_134283
+  %t16k4ev_1_134284 = slice %af[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_1_134284 {offset = 8}
+  %t16k4ev_2_134285 = slice %af[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_2_134285 {offset = 16}
+  %t16k4ev_3_134286 = slice %af[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_3_134286 {offset = 24}
+  %t16k4ev_4_134287 = slice %af[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_4_134287 {offset = 32}
+  %t16k4ev_5_134288 = slice %af[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_5_134288 {offset = 40}
+  %t16k4ev_6_134289 = slice %af[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_6_134289 {offset = 48}
+  %t16k4ev_7_134290 = slice %af[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t16k4lwr_134278, %t16k4ev_7_134290 {offset = 56}
+  s_barrier
+  %t16k4s516_134291 = s_mov_b32 516
+  %t16k4wtrds_134292 = s_mul_i32 %w_s, %t16k4s516_134291
+  %t16k4wtrdv_134293 = v_mov_b32_copy %t16k4wtrds_134292
+  %t16k4lrd0_134294 = v_add_u32 %lds_base, %t16k4wtrdv_134293
+  %t16k4lrd_134295 = v_add_u32 %t16k4lrd0_134294, %t16k4lx16_134238
+  %t16k4orbf_134296 = s_lshl_b32 %out_stride, %t16k4s2_133982
+  %t16k4orbb_134297 = s_lshl_b32 %out_stride, %t16k4s1_133981
+  %t16k4obbf_134298 = s_lshl_b32 %by_m, %t16k4s9_133988
+  %t16k4isf32_134299 = s_cmp_eq_i32 %out_bf16, %t16k4s0_133980
+  %t16k4s16_134300 = s_mov_b32 16
+  %t16k4tg_134301 = s_add_u32 %t16k4t0s_134043, %w_s
+  %t16k4wlt16_134303 = s_cmp_lt_u32 %w_s, %t16k4s16_134300
+  low.cond_br %t16k4wlt16_134303, ^w16ok_t16k4, ^eps_t16k4 : reg<amdgpu.scc>
+^w16ok_t16k4:
+  %t16k4tok_134302 = s_cmp_lt_u32 %t16k4tg_134301, %T
+  low.cond_br %t16k4tok_134302, ^epd_t16k4, ^eps_t16k4 : reg<amdgpu.scc>
+^epd_t16k4:
+  %t16k4yr0_0_134304 = ds_read_b32 %t16k4lrd_134295 {offset = 0}
+  %t16k4yr1_0_134305 = ds_read_b32 %t16k4lrd_134295 {offset = 8256}
+  %t16k4ys1_0_134306 = v_add_f32 %t16k4yr0_0_134304, %t16k4yr1_0_134305
+  %t16k4yr2_0_134307 = ds_read_b32 %t16k4lrd_134295 {offset = 16512}
+  %t16k4ys2_0_134308 = v_add_f32 %t16k4ys1_0_134306, %t16k4yr2_0_134307
+  %t16k4yr3_0_134309 = ds_read_b32 %t16k4lrd_134295 {offset = 24768}
+  %t16k4ys3_0_134310 = v_add_f32 %t16k4ys2_0_134308, %t16k4yr3_0_134309
+  %t16k4yr0_1_134311 = ds_read_b32 %t16k4lrd_134295 {offset = 4}
+  %t16k4yr1_1_134312 = ds_read_b32 %t16k4lrd_134295 {offset = 8260}
+  %t16k4ys1_1_134313 = v_add_f32 %t16k4yr0_1_134311, %t16k4yr1_1_134312
+  %t16k4yr2_1_134314 = ds_read_b32 %t16k4lrd_134295 {offset = 16516}
+  %t16k4ys2_1_134315 = v_add_f32 %t16k4ys1_1_134313, %t16k4yr2_1_134314
+  %t16k4yr3_1_134316 = ds_read_b32 %t16k4lrd_134295 {offset = 24772}
+  %t16k4ys3_1_134317 = v_add_f32 %t16k4ys2_1_134315, %t16k4yr3_1_134316
+  %t16k4yr0_2_134318 = ds_read_b32 %t16k4lrd_134295 {offset = 8}
+  %t16k4yr1_2_134319 = ds_read_b32 %t16k4lrd_134295 {offset = 8264}
+  %t16k4ys1_2_134320 = v_add_f32 %t16k4yr0_2_134318, %t16k4yr1_2_134319
+  %t16k4yr2_2_134321 = ds_read_b32 %t16k4lrd_134295 {offset = 16520}
+  %t16k4ys2_2_134322 = v_add_f32 %t16k4ys1_2_134320, %t16k4yr2_2_134321
+  %t16k4yr3_2_134323 = ds_read_b32 %t16k4lrd_134295 {offset = 24776}
+  %t16k4ys3_2_134324 = v_add_f32 %t16k4ys2_2_134322, %t16k4yr3_2_134323
+  %t16k4yr0_3_134325 = ds_read_b32 %t16k4lrd_134295 {offset = 12}
+  %t16k4yr1_3_134326 = ds_read_b32 %t16k4lrd_134295 {offset = 8268}
+  %t16k4ys1_3_134327 = v_add_f32 %t16k4yr0_3_134325, %t16k4yr1_3_134326
+  %t16k4yr2_3_134328 = ds_read_b32 %t16k4lrd_134295 {offset = 16524}
+  %t16k4ys2_3_134329 = v_add_f32 %t16k4ys1_3_134327, %t16k4yr2_3_134328
+  %t16k4yr3_3_134330 = ds_read_b32 %t16k4lrd_134295 {offset = 24780}
+  %t16k4ys3_3_134331 = v_add_f32 %t16k4ys2_3_134329, %t16k4yr3_3_134330
+  %t16k4ysc_0_134332 = v_mul_f32 %t16k4ys3_0_134310, %t16k4sf0_134244
+  %t16k4ysc_1_134333 = v_mul_f32 %t16k4ys3_1_134317, %t16k4sf1_134245
+  %t16k4ysc_2_134334 = v_mul_f32 %t16k4ys3_2_134324, %t16k4sf2_134246
+  %t16k4ysc_3_134335 = v_mul_f32 %t16k4ys3_3_134331, %t16k4sf3_134247
+  %fa_134336 = v_add_f32 %t16k4ysc_0_134332, %t16k4ysc_1_134333
+  %fb_134337 = v_sub_f32 %t16k4ysc_0_134332, %t16k4ysc_1_134333
+  %fc_134338 = v_add_f32 %t16k4ysc_2_134334, %t16k4ysc_3_134335
+  %fd_134339 = v_sub_f32 %t16k4ysc_2_134334, %t16k4ysc_3_134335
+  %r0_134340 = v_add_f32 %fa_134336, %fc_134338
+  %r1_134341 = v_add_f32 %fb_134337, %fd_134339
+  %r2_134342 = v_sub_f32 %fa_134336, %fc_134338
+  %r3_134343 = v_sub_f32 %fb_134337, %fd_134339
+  %up_134344 = v_and_b32_src0_inline %lane, 1
+  %sg_134345 = v_lshlrev_b32_src0_inline %up_134344, 31
+  %fo_134346 = v_mov_b32_dpp16 %r0_134340 {dpp_ctrl = 353}
+  %fvs_134347 = v_xor_b32 %r0_134340, %sg_134345
+  %fn_134348 = v_add_f32 %fo_134346, %fvs_134347
+  %fo_134349 = v_mov_b32_dpp16 %r1_134341 {dpp_ctrl = 353}
+  %fvs_134350 = v_xor_b32 %r1_134341, %sg_134345
+  %fn_134351 = v_add_f32 %fo_134349, %fvs_134350
+  %fo_134352 = v_mov_b32_dpp16 %r2_134342 {dpp_ctrl = 353}
+  %fvs_134353 = v_xor_b32 %r2_134342, %sg_134345
+  %fn_134354 = v_add_f32 %fo_134352, %fvs_134353
+  %fo_134355 = v_mov_b32_dpp16 %r3_134343 {dpp_ctrl = 353}
+  %fvs_134356 = v_xor_b32 %r3_134343, %sg_134345
+  %fn_134357 = v_add_f32 %fo_134355, %fvs_134356
+  %us_134358 = v_lshrrev_b32_src0_inline %lane, 1
+  %up_134359 = v_and_b32_src0_inline %us_134358, 1
+  %sg_134360 = v_lshlrev_b32_src0_inline %up_134359, 31
+  %fo_134361 = v_mov_b32_dpp16 %fn_134348 {dpp_ctrl = 354}
+  %fvs_134362 = v_xor_b32 %fn_134348, %sg_134360
+  %fn_134363 = v_add_f32 %fo_134361, %fvs_134362
+  %fo_134364 = v_mov_b32_dpp16 %fn_134351 {dpp_ctrl = 354}
+  %fvs_134365 = v_xor_b32 %fn_134351, %sg_134360
+  %fn_134366 = v_add_f32 %fo_134364, %fvs_134365
+  %fo_134367 = v_mov_b32_dpp16 %fn_134354 {dpp_ctrl = 354}
+  %fvs_134368 = v_xor_b32 %fn_134354, %sg_134360
+  %fn_134369 = v_add_f32 %fo_134367, %fvs_134368
+  %fo_134370 = v_mov_b32_dpp16 %fn_134357 {dpp_ctrl = 354}
+  %fvs_134371 = v_xor_b32 %fn_134357, %sg_134360
+  %fn_134372 = v_add_f32 %fo_134370, %fvs_134371
+  %us_134373 = v_lshrrev_b32_src0_inline %lane, 2
+  %up_134374 = v_and_b32_src0_inline %us_134373, 1
+  %sg_134375 = v_lshlrev_b32_src0_inline %up_134374, 31
+  %fo_134376 = v_mov_b32_dpp16 %fn_134363 {dpp_ctrl = 356}
+  %fvs_134377 = v_xor_b32 %fn_134363, %sg_134375
+  %fn_134378 = v_add_f32 %fo_134376, %fvs_134377
+  %fo_134379 = v_mov_b32_dpp16 %fn_134366 {dpp_ctrl = 356}
+  %fvs_134380 = v_xor_b32 %fn_134366, %sg_134375
+  %fn_134381 = v_add_f32 %fo_134379, %fvs_134380
+  %fo_134382 = v_mov_b32_dpp16 %fn_134369 {dpp_ctrl = 356}
+  %fvs_134383 = v_xor_b32 %fn_134369, %sg_134375
+  %fn_134384 = v_add_f32 %fo_134382, %fvs_134383
+  %fo_134385 = v_mov_b32_dpp16 %fn_134372 {dpp_ctrl = 356}
+  %fvs_134386 = v_xor_b32 %fn_134372, %sg_134375
+  %fn_134387 = v_add_f32 %fo_134385, %fvs_134386
+  %us_134388 = v_lshrrev_b32_src0_inline %lane, 3
+  %up_134389 = v_and_b32_src0_inline %us_134388, 1
+  %sg_134390 = v_lshlrev_b32_src0_inline %up_134389, 31
+  %fo_134391 = v_mov_b32_dpp16 %fn_134378 {dpp_ctrl = 360}
+  %fvs_134392 = v_xor_b32 %fn_134378, %sg_134390
+  %fn_134393 = v_add_f32 %fo_134391, %fvs_134392
+  %fo_134394 = v_mov_b32_dpp16 %fn_134381 {dpp_ctrl = 360}
+  %fvs_134395 = v_xor_b32 %fn_134381, %sg_134390
+  %fn_134396 = v_add_f32 %fo_134394, %fvs_134395
+  %fo_134397 = v_mov_b32_dpp16 %fn_134384 {dpp_ctrl = 360}
+  %fvs_134398 = v_xor_b32 %fn_134384, %sg_134390
+  %fn_134399 = v_add_f32 %fo_134397, %fvs_134398
+  %fo_134400 = v_mov_b32_dpp16 %fn_134387 {dpp_ctrl = 360}
+  %fvs_134401 = v_xor_b32 %fn_134387, %sg_134390
+  %fn_134402 = v_add_f32 %fo_134400, %fvs_134401
+  %pxs0_134403 = s_mov_b32 1985229328
+  %pxs1_134404 = s_mov_b32 4275878552
+  %us_134405 = v_lshrrev_b32_src0_inline %lane, 4
+  %up_134406 = v_and_b32_src0_inline %us_134405, 1
+  %sg_134407 = v_lshlrev_b32_src0_inline %up_134406, 31
+  %fo_134408 = v_permlanex16_b32_src12_sgpr %fn_134393, %pxs0_134403, %pxs1_134404
+  %fvs_134409 = v_xor_b32 %fn_134393, %sg_134407
+  %fn_134410 = v_add_f32 %fo_134408, %fvs_134409
+  %fo_134411 = v_permlanex16_b32_src12_sgpr %fn_134396, %pxs0_134403, %pxs1_134404
+  %fvs_134412 = v_xor_b32 %fn_134396, %sg_134407
+  %fn_134413 = v_add_f32 %fo_134411, %fvs_134412
+  %fo_134414 = v_permlanex16_b32_src12_sgpr %fn_134399, %pxs0_134403, %pxs1_134404
+  %fvs_134415 = v_xor_b32 %fn_134399, %sg_134407
+  %fn_134416 = v_add_f32 %fo_134414, %fvs_134415
+  %fo_134417 = v_permlanex16_b32_src12_sgpr %fn_134402, %pxs0_134403, %pxs1_134404
+  %fvs_134418 = v_xor_b32 %fn_134402, %sg_134407
+  %fn_134419 = v_add_f32 %fo_134417, %fvs_134418
+  %t16k4ym_0_134420 = v_mul_f32 %fn_134410, %t16k4cinv_134269
+  %t16k4yv_0_134421 = v_xor_b32 %t16k4ym_0_134420, %t16k4svm0_134258
+  %t16k4ym_1_134422 = v_mul_f32 %fn_134413, %t16k4cinv_134269
+  %t16k4yv_1_134423 = v_xor_b32 %t16k4ym_1_134422, %t16k4svm1_134261
+  %t16k4ym_2_134424 = v_mul_f32 %fn_134416, %t16k4cinv_134269
+  %t16k4yv_2_134425 = v_xor_b32 %t16k4ym_2_134424, %t16k4svm2_134264
+  %t16k4ym_3_134426 = v_mul_f32 %fn_134419, %t16k4cinv_134269
+  %t16k4yv_3_134427 = v_xor_b32 %t16k4ym_3_134426, %t16k4svm3_134267
+  low.cond_br %t16k4isf32_134299, ^epf_t16k4, ^epb_t16k4 : reg<amdgpu.scc>
+^epf_t16k4:
+  %t16k4otbf_134428 = s_mul_i32 %t16k4tg_134301, %t16k4orbf_134296
+  %t16k4obsf_134429 = s_add_u32 %t16k4otbf_134428, %t16k4obbf_134298
+  %t16k4obvf_134430 = v_mov_b32_copy %t16k4obsf_134429
+  %t16k4oadf_134431 = v_add_u32 %t16k4obvf_134430, %t16k4lx16_134238
+  %t16k4ypk4_134432 = concat(%t16k4yv_0_134421, %t16k4yv_1_134423, %t16k4yv_2_134425, %t16k4yv_3_134427) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  global_store_b128_saddr %t16k4oadf_134431, %t16k4ypk4_134432, %out_base
+  low.br ^eps_t16k4
+^epb_t16k4:
+  %t16k4otbb_134433 = s_mul_i32 %t16k4tg_134301, %t16k4orbb_134297
+  %t16k4obsb_134434 = s_add_u32 %t16k4otbb_134433, %t16k4bx256_134239
+  %t16k4obvb_134435 = v_mov_b32_copy %t16k4obsb_134434
+  %t16k4oadb_134436 = v_add_u32 %t16k4obvb_134435, %t16k4lx8_134237
+  %bal_134438 = v_lshrrev_b32_src0_inline %t16k4yv_0_134421, 16
+  %bab_134439 = v_and_b32_src0_inline %bal_134438, 1
+  %ba0_134440 = v_add_u32 %t16k4yv_0_134421, %t16k4c7f_134270
+  %bar_134441 = v_add_u32 %ba0_134440, %bab_134439
+  %bbl_134442 = v_lshrrev_b32_src0_inline %t16k4yv_1_134423, 16
+  %bbb_134443 = v_and_b32_src0_inline %bbl_134442, 1
+  %bb0_134444 = v_add_u32 %t16k4yv_1_134423, %t16k4c7f_134270
+  %bbr_134445 = v_add_u32 %bb0_134444, %bbb_134443
+  %bpk_134446 = v_perm_b32 %bbr_134445, %bar_134441, %t16k4sbf_134271
+  %bal_134447 = v_lshrrev_b32_src0_inline %t16k4yv_2_134425, 16
+  %bab_134448 = v_and_b32_src0_inline %bal_134447, 1
+  %ba0_134449 = v_add_u32 %t16k4yv_2_134425, %t16k4c7f_134270
+  %bar_134450 = v_add_u32 %ba0_134449, %bab_134448
+  %bbl_134451 = v_lshrrev_b32_src0_inline %t16k4yv_3_134427, 16
+  %bbb_134452 = v_and_b32_src0_inline %bbl_134451, 1
+  %bb0_134453 = v_add_u32 %t16k4yv_3_134427, %t16k4c7f_134270
+  %bbr_134454 = v_add_u32 %bb0_134453, %bbb_134452
+  %bpk_134455 = v_perm_b32 %bbr_134454, %bar_134450, %t16k4sbf_134271
+  %t16k4bpk2_134437 = concat(%bpk_134446, %bpk_134455) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>
+  global_store_b64_saddr %t16k4oadb_134436, %t16k4bpk2_134437, %out_base
+  low.br ^eps_t16k4
+^eps_t16k4:
+  return
+}
+kernel.def export("htr_w11_qraw_wmma_t16_soa_k16_ks4") @htr_w11_qraw_wmma_t16_soa_k16_ks4(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %tpw = index.constant 1024 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%tpw, %one, %one) : index
+} launch(%qw: buffer, %x_f16: buffer, %scales: buffer, %sv: buffer, %out: buffer, %T: i32, %M: i32, %N: i32, %out_stride: i32, %out_bf16: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_w11_qraw_wmma_t16_soa_k16_ks4(%tv, %bx32, %by32, %qw, %x_f16, %scales, %sv, %out, %T, %M, %N, %out_stride, %out_bf16)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_w11_qraw_wmma_t16_soa_k20_ks4(
+    %tid: reg<amdgpu.vgpr>,
+    %bx_t: reg<amdgpu.sgpr>,
+    %by_m: reg<amdgpu.sgpr>,
+    %qw_base: reg<amdgpu.sgpr x2>,
+    %x_f16: reg<amdgpu.sgpr x2>,
+    %scales_base: reg<amdgpu.sgpr x2>,
+    %sv_base: reg<amdgpu.sgpr x2>,
+    %out_base: reg<amdgpu.sgpr x2>,
+    %T: reg<amdgpu.sgpr>,
+    %M: reg<amdgpu.sgpr>,
+    %N: reg<amdgpu.sgpr>,
+    %out_stride: reg<amdgpu.sgpr>,
+    %out_bf16: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 33024} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  %r = v_and_b32_src0_inline %lane, 15
+  %half = v_lshrrev_b32_src0_inline %lane, 4
+  %t20k4s0_134456 = s_mov_b32 0
+  %t20k4s1_134457 = s_mov_b32 1
+  %t20k4s2_134458 = s_mov_b32 2
+  %t20k4s3_134459 = s_mov_b32 3
+  %t20k4s4_134460 = s_mov_b32 4
+  %t20k4s5_134461 = s_mov_b32 5
+  %t20k4s7_134462 = s_mov_b32 7
+  %t20k4s8_134463 = s_mov_b32 8
+  %t20k4s9_134464 = s_mov_b32 9
+  %t20k4s10_134465 = s_mov_b32 10
+  %t20k4s12_134466 = s_mov_b32 12
+  %t20k4sstb_134467 = s_mov_b32 5120
+  %t20k4nt_134468 = s_lshr_b32 %N, %t20k4s4_134460
+  %t20k4mt_134469 = s_lshl_b32 %by_m, %t20k4s3_134459
+  %t20k4wms_134471 = s_and_b32 %w_s, %t20k4s7_134462
+  %t20k4ksid_134472 = s_lshr_b32 %w_s, %t20k4s3_134459
+  %t20k4mtw_134470 = s_add_u32 %t20k4mt_134469, %t20k4wms_134471
+  %t20k4mgw_134473 = s_lshr_b32 %t20k4mtw_134470, %t20k4s2_134458
+  %t20k4mlw_134474 = s_and_b32 %t20k4mtw_134470, %t20k4s3_134459
+  %t20k4ngc_134475 = s_lshr_b32 %t20k4nt_134468, %t20k4s3_134459
+  %t20k4mgb_134476 = s_mul_i32 %t20k4ngc_134475, %t20k4sstb_134467
+  %t20k4olo_134477 = s_mul_i32 %t20k4mgw_134473, %t20k4mgb_134476
+  %t20k4ohi_134478 = s_mul_hi_u32 %t20k4mgw_134473, %t20k4mgb_134476
+  %plo_134479 = slice %qw_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_134480 = slice %qw_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %nlo_134481, %cy0_134482 = s_add_co_u32 %plo_134479, %t20k4olo_134477
+  %nhi_134483, %cy1_134484 = s_addc_u32 %phi_134480, %t20k4ohi_134478, %cy0_134482
+  %ptr_134485 = concat(%nlo_134481, %nhi_134483) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t20k4ml128s_134486 = s_lshl_b32 %t20k4mlw_134474, %t20k4s7_134462
+  %t20k4ml128v_134487 = v_mov_b32_copy %t20k4ml128s_134486
+  %t20k4h16_134488 = v_lshlrev_b32_src0_inline %half, 4
+  %t20k4mhb_134489 = v_add_u32 %t20k4ml128v_134487, %t20k4h16_134488
+  %t20k4pr_134490 = v_lshrrev_b32_src0_inline %r, 1
+  %t20k4od_134491 = v_and_b32_src0_inline %r, 1
+  %t20k4p4_134492 = v_lshlrev_b32_src0_inline %t20k4pr_134490, 2
+  %t20k4p5_134493 = v_add_u32 %t20k4p4_134492, %t20k4pr_134490
+  %t20k4o2_134494 = v_lshlrev_b32_src0_inline %t20k4od_134491, 1
+  %t20k4w0i_134495 = v_add_u32 %t20k4p5_134493, %t20k4o2_134494
+  %t20k4gb0_134496 = v_lshrrev_b32_src0_inline %t20k4w0i_134495, 2
+  %t20k4gc0_134497 = v_and_b32_src0_inline %t20k4w0i_134495, 3
+  %t20k4gbs0_134498 = v_lshlrev_b32_src0_inline %t20k4gb0_134496, 9
+  %t20k4gcs0_134499 = v_lshlrev_b32_src0_inline %t20k4gc0_134497, 2
+  %t20k4go0_134500 = v_add_u32 %t20k4gbs0_134498, %t20k4gcs0_134499
+  %t20k4loj0_134501 = v_add_u32 %t20k4mhb_134489, %t20k4go0_134500
+  %t20k4j1_134503 = v_mov_b32 1
+  %t20k4gv1_134502 = v_add_u32 %t20k4w0i_134495, %t20k4j1_134503
+  %t20k4gb1_134504 = v_lshrrev_b32_src0_inline %t20k4gv1_134502, 2
+  %t20k4gc1_134505 = v_and_b32_src0_inline %t20k4gv1_134502, 3
+  %t20k4gbs1_134506 = v_lshlrev_b32_src0_inline %t20k4gb1_134504, 9
+  %t20k4gcs1_134507 = v_lshlrev_b32_src0_inline %t20k4gc1_134505, 2
+  %t20k4go1_134508 = v_add_u32 %t20k4gbs1_134506, %t20k4gcs1_134507
+  %t20k4loj1_134509 = v_add_u32 %t20k4mhb_134489, %t20k4go1_134508
+  %t20k4j2_134511 = v_mov_b32 2
+  %t20k4gv2_134510 = v_add_u32 %t20k4w0i_134495, %t20k4j2_134511
+  %t20k4gb2_134512 = v_lshrrev_b32_src0_inline %t20k4gv2_134510, 2
+  %t20k4gc2_134513 = v_and_b32_src0_inline %t20k4gv2_134510, 3
+  %t20k4gbs2_134514 = v_lshlrev_b32_src0_inline %t20k4gb2_134512, 9
+  %t20k4gcs2_134515 = v_lshlrev_b32_src0_inline %t20k4gc2_134513, 2
+  %t20k4go2_134516 = v_add_u32 %t20k4gbs2_134514, %t20k4gcs2_134515
+  %t20k4loj2_134517 = v_add_u32 %t20k4mhb_134489, %t20k4go2_134516
+  %t20k4boff_134518 = v_lshlrev_b32_src0_inline %t20k4od_134491, 4
+  %t20k4nlinvs_134519 = s_lshl_b32 %t20k4ksid_134472, %t20k4s5_134461
+  %t20k4nlinvv_134520 = v_mov_b32_copy %t20k4nlinvs_134519
+  %t20k4hlo0_134521 = v_add_u32 %t20k4loj0_134501, %t20k4nlinvv_134520
+  %t20k4hlo1_134522 = v_add_u32 %t20k4loj1_134509, %t20k4nlinvv_134520
+  %t20k4hlo2_134523 = v_add_u32 %t20k4loj2_134517, %t20k4nlinvv_134520
+  %t20k4c16_134524 = v_mov_b32 16
+  %t20k4rsh2_134525 = v_lshrrev_b32_src0_inline %r, 2
+  %t20k4rsw0_134526 = v_and_b32_src0_inline %t20k4rsh2_134525, 1
+  %t20k4swb_134527 = v_lshlrev_b32_src0_inline %t20k4rsw0_134526, 4
+  %t20k4swb1_134528 = v_xor_b32 %t20k4swb_134527, %t20k4c16_134524
+  %t20k4wx1024s_134529 = s_lshl_b32 %w_s, %t20k4s10_134465
+  %t20k4wx1024v_134530 = v_mov_b32_copy %t20k4wx1024s_134529
+  %t20k4rx32_134531 = v_lshlrev_b32_src0_inline %r, 5
+  %t20k4hx512_134532 = v_lshlrev_b32_src0_inline %half, 9
+  %t20k4rdr0_134533 = v_add_u32 %lds_base, %t20k4wx1024v_134530
+  %t20k4rdr1_134534 = v_add_u32 %t20k4rdr0_134533, %t20k4rx32_134531
+  %t20k4rdc0_134535 = v_add_u32 %t20k4rdr1_134534, %t20k4swb_134527
+  %t20k4rdc1_134536 = v_add_u32 %t20k4rdr1_134534, %t20k4swb1_134528
+  %t20k4wrc0_134537 = v_add_u32 %t20k4rdc0_134535, %t20k4hx512_134532
+  %t20k4wrc1_134538 = v_add_u32 %t20k4rdc1_134536, %t20k4hx512_134532
+  %t20k4xrb_134539 = s_lshl_b32 %N, %t20k4s1_134457
+  %t20k4xrbv_134540 = v_mov_b32_copy %t20k4xrb_134539
+  %t20k4tm1s_134541 = s_sub_u32 %T, %t20k4s1_134457
+  %t20k4tm1v_134542 = v_mov_b32_copy %t20k4tm1s_134541
+  %t20k4t0s_134543 = s_lshl_b32 %bx_t, %t20k4s4_134460
+  %t20k4t0v_134544 = v_mov_b32_copy %t20k4t0s_134543
+  %t20k4ti0_134545 = v_add_u32 %t20k4t0v_134544, %r
+  %t20k4tic_134546 = v_min_u32 %t20k4ti0_134545, %t20k4tm1v_134542
+  %t20k4xrv0_134547 = v_mul_lo_u32 %t20k4tic_134546, %t20k4xrbv_134540
+  %t20k4ga_134548 = v_mov_b32 14641887
+  %t20k4gb_134549 = v_mov_b32 215427
+  %t20k4z_134550 = v_mov_b32 0
+  %t20k4bias_134551 = v_mov_b32 1677747200
+  %t20k4m1534_134552 = s_mov_b32 3858687486
+  %t20k4m16_134553 = v_mov_b32 65535
+  %t20k4c32_134554 = v_mov_b32 32
+  %t20k4z8_134555 = concat(%t20k4z_134550, %t20k4z_134550, %t20k4z_134550, %t20k4z_134550, %t20k4z_134550, %t20k4z_134550, %t20k4z_134550, %t20k4z_134550) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  %t20k4kgi_134556 = s_lshl_b32 %t20k4ksid_134472, %t20k4s1_134457
+  %t20k4lkg0_134557 = s_sub_u32 %t20k4nt_134468, %t20k4s8_134463
+  %t20k4lkg_134558 = s_add_u32 %t20k4lkg0_134557, %t20k4kgi_134556
+  %t20k4lv_i0_0_134559 = global_load_b32_saddr %t20k4hlo0_134521, %ptr_134485 {dlc = 1}
+  %t20k4lv_i0_1_134560 = global_load_b32_saddr %t20k4hlo1_134522, %ptr_134485 {dlc = 1}
+  %t20k4lv_i0_2_134561 = global_load_b32_saddr %t20k4hlo2_134523, %ptr_134485 {dlc = 1}
+  low.br ^lp_t20k4(%t20k4kgi_134556: reg<amdgpu.sgpr>, %ptr_134485: reg<amdgpu.sgpr x2>, %t20k4z8_134555: reg<amdgpu.vgpr x8>, %t20k4lv_i0_0_134559: reg<amdgpu.vgpr>, %t20k4lv_i0_1_134560: reg<amdgpu.vgpr>, %t20k4lv_i0_2_134561: reg<amdgpu.vgpr>)
+^lp_t20k4(%kg: reg<amdgpu.sgpr>, %qwp: reg<amdgpu.sgpr x2>, %a0: reg<amdgpu.vgpr x8>, %t20k4rw_0: reg<amdgpu.vgpr>, %t20k4rw_1: reg<amdgpu.vgpr>, %t20k4rw_2: reg<amdgpu.vgpr>):
+  %t20k4km_134562 = s_cmp_lt_u32 %kg, %t20k4lkg_134558
+  low.cond_br %t20k4km_134562, ^bd_t20k4, ^dr_t20k4 : reg<amdgpu.scc>
+^bd_t20k4:
+  %t20k4kgn_134563 = s_add_u32 %kg, %t20k4s8_134463
+  %t20k4xks_m_134564 = s_lshl_b32 %kg, %t20k4s5_134461
+  %t20k4xkv_m_134565 = v_mov_b32_copy %t20k4xks_m_134564
+  %t20k4xad_m_134566 = v_add_u32 %t20k4xrv0_134547, %t20k4xkv_m_134565
+  %xb128_0_134567 = global_load_b128_saddr %t20k4xad_m_134566, %x_f16
+  %xb128_1_134568 = global_load_b128_saddr %t20k4xad_m_134566, %x_f16 {offset = 16}
+  %xb128_0_134569 = global_load_b128_saddr %t20k4xad_m_134566, %x_f16 {offset = 32}
+  %xb128_1_134570 = global_load_b128_saddr %t20k4xad_m_134566, %x_f16 {offset = 48}
+  %plo_134571 = slice %qwp[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %phi_134572 = slice %qwp[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %z_134573 = s_mov_b32 0
+  %nlo_134574, %cy0_134575 = s_add_co_u32 %plo_134571, %t20k4sstb_134467
+  %nhi_134576, %cy1_134577 = s_addc_u32 %phi_134572, %z_134573, %cy0_134575
+  %ptr_134578 = concat(%nlo_134574, %nhi_134576) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t20k4lv_m_0_134579 = global_load_b32_saddr %t20k4hlo0_134521, %ptr_134578 {dlc = 1}
+  %t20k4lv_m_1_134580 = global_load_b32_saddr %t20k4hlo1_134522, %ptr_134578 {dlc = 1}
+  %t20k4lv_m_2_134581 = global_load_b32_saddr %t20k4hlo2_134523, %ptr_134578 {dlc = 1}
+  %k20s0_134582 = v_mov_b32 117835012
+  %k20s1_134583 = v_mov_b32 84148994
+  %k20odd_134584 = v_cmp_ne_i32 %t20k4boff_134518, %t20k4z_134550
+  %k20sel_134585 = v_cndmask_b32 %k20s0_134582, %k20s1_134583, %k20odd_134584
+  %k20u0_134586 = v_perm_b32 %t20k4rw_0, %t20k4rw_1, %k20sel_134585
+  %k20u1_134587 = v_perm_b32 %t20k4rw_1, %t20k4rw_2, %k20sel_134585
+  %k20tsh_134588 = v_xor_b32_src0_inline %t20k4boff_134518, 16
+  %k20u2s_134589 = v_lshrrev_b32 %k20tsh_134588, %t20k4rw_2
+  %k20st15_134590 = v_bfe_u32_offset_0_width_inline_low16 %k20u2s_134589
+  %k20prev_134591 = v_mov_b32_dpp16 %k20st15_134590 {dpp_ctrl = 289}
+  %k20p0h_134592 = v_lshlrev_b32_src0_inline %k20prev_134591, 15
+  %k20p0l_134593 = v_lshrrev_b32_src0_inline %k20u0_134586, 17
+  %k20p0_134594 = v_or_b32 %k20p0h_134592, %k20p0l_134593
+  %k20st0_134595 = v_bfe_u32_offset_width_inline %k20p0_134594 {offset = 10, width = 16}
+  %k20st1_134596 = v_bfe_u32_offset_width_inline %k20p0_134594 {offset = 5, width = 16}
+  %k20st2_134597 = v_bfe_u32_offset_0_width_inline_low16 %k20p0_134594
+  %k20st3_134598 = v_bfe_u32_offset_width_inline %k20u0_134586 {offset = 12, width = 16}
+  %k20st4_134599 = v_bfe_u32_offset_width_inline %k20u0_134586 {offset = 7, width = 16}
+  %k20st5_134600 = v_bfe_u32_offset_width_inline %k20u0_134586 {offset = 2, width = 16}
+  %k20p1h_134601 = v_lshlrev_b32_src0_inline %k20u0_134586, 13
+  %k20p1l_134602 = v_lshrrev_b32_src0_inline %k20u1_134587, 19
+  %k20p1_134603 = v_or_b32 %k20p1h_134601, %k20p1l_134602
+  %k20st6_134604 = v_bfe_u32_offset_width_inline %k20p1_134603 {offset = 10, width = 16}
+  %k20st7_134605 = v_bfe_u32_offset_width_inline %k20p1_134603 {offset = 5, width = 16}
+  %k20st8_134606 = v_bfe_u32_offset_0_width_inline_low16 %k20p1_134603
+  %k20st9_134607 = v_bfe_u32_offset_width_inline %k20u1_134587 {offset = 14, width = 16}
+  %k20st10_134608 = v_bfe_u32_offset_width_inline %k20u1_134587 {offset = 9, width = 16}
+  %k20st11_134609 = v_bfe_u32_offset_width_inline %k20u1_134587 {offset = 4, width = 16}
+  %k20p2h_134610 = v_lshlrev_b32_src0_inline %k20u1_134587, 11
+  %k20p2l_134611 = v_lshrrev_b32_src0_inline %k20st15_134590, 5
+  %k20p2_134612 = v_or_b32 %k20p2h_134610, %k20p2l_134611
+  %k20st12_134613 = v_bfe_u32_offset_width_inline %k20p2_134612 {offset = 10, width = 16}
+  %k20st13_134614 = v_bfe_u32_offset_width_inline %k20p2_134612 {offset = 5, width = 16}
+  %k20st14_134615 = v_bfe_u32_offset_0_width_inline_low16 %k20p2_134612
+  %wfa0_134616 = v_mad_u32_u24 %k20st0_134595, %t20k4ga_134548, %t20k4gb_134549
+  %wfb0_134617 = v_mad_u32_u24 %k20st1_134596, %t20k4ga_134548, %t20k4gb_134549
+  %wfl0_134618 = v_sad_u8 %wfa0_134616, %t20k4z_134550, %t20k4bias_134551
+  %wfw0_134619 = v_sad_hi_u8 %wfb0_134617, %t20k4z_134550, %wfl0_134618
+  %wfp0_134620 = v_pk_add_f16 %wfw0_134619, %t20k4m1534_134552
+  %wfa1_134621 = v_mad_u32_u24 %k20st2_134597, %t20k4ga_134548, %t20k4gb_134549
+  %wfb1_134622 = v_mad_u32_u24 %k20st3_134598, %t20k4ga_134548, %t20k4gb_134549
+  %wfl1_134623 = v_sad_u8 %wfa1_134621, %t20k4z_134550, %t20k4bias_134551
+  %wfw1_134624 = v_sad_hi_u8 %wfb1_134622, %t20k4z_134550, %wfl1_134623
+  %wfp1_134625 = v_pk_add_f16 %wfw1_134624, %t20k4m1534_134552
+  %wfa2_134626 = v_mad_u32_u24 %k20st4_134599, %t20k4ga_134548, %t20k4gb_134549
+  %wfb2_134627 = v_mad_u32_u24 %k20st5_134600, %t20k4ga_134548, %t20k4gb_134549
+  %wfl2_134628 = v_sad_u8 %wfa2_134626, %t20k4z_134550, %t20k4bias_134551
+  %wfw2_134629 = v_sad_hi_u8 %wfb2_134627, %t20k4z_134550, %wfl2_134628
+  %wfp2_134630 = v_pk_add_f16 %wfw2_134629, %t20k4m1534_134552
+  %wfa3_134631 = v_mad_u32_u24 %k20st6_134604, %t20k4ga_134548, %t20k4gb_134549
+  %wfb3_134632 = v_mad_u32_u24 %k20st7_134605, %t20k4ga_134548, %t20k4gb_134549
+  %wfl3_134633 = v_sad_u8 %wfa3_134631, %t20k4z_134550, %t20k4bias_134551
+  %wfw3_134634 = v_sad_hi_u8 %wfb3_134632, %t20k4z_134550, %wfl3_134633
+  %wfp3_134635 = v_pk_add_f16 %wfw3_134634, %t20k4m1534_134552
+  %wfa4_134636 = v_mad_u32_u24 %k20st8_134606, %t20k4ga_134548, %t20k4gb_134549
+  %wfb4_134637 = v_mad_u32_u24 %k20st9_134607, %t20k4ga_134548, %t20k4gb_134549
+  %wfl4_134638 = v_sad_u8 %wfa4_134636, %t20k4z_134550, %t20k4bias_134551
+  %wfw4_134639 = v_sad_hi_u8 %wfb4_134637, %t20k4z_134550, %wfl4_134638
+  %wfp4_134640 = v_pk_add_f16 %wfw4_134639, %t20k4m1534_134552
+  %wfa5_134641 = v_mad_u32_u24 %k20st10_134608, %t20k4ga_134548, %t20k4gb_134549
+  %wfb5_134642 = v_mad_u32_u24 %k20st11_134609, %t20k4ga_134548, %t20k4gb_134549
+  %wfl5_134643 = v_sad_u8 %wfa5_134641, %t20k4z_134550, %t20k4bias_134551
+  %wfw5_134644 = v_sad_hi_u8 %wfb5_134642, %t20k4z_134550, %wfl5_134643
+  %wfp5_134645 = v_pk_add_f16 %wfw5_134644, %t20k4m1534_134552
+  %wfa6_134646 = v_mad_u32_u24 %k20st12_134613, %t20k4ga_134548, %t20k4gb_134549
+  %wfb6_134647 = v_mad_u32_u24 %k20st13_134614, %t20k4ga_134548, %t20k4gb_134549
+  %wfl6_134648 = v_sad_u8 %wfa6_134646, %t20k4z_134550, %t20k4bias_134551
+  %wfw6_134649 = v_sad_hi_u8 %wfb6_134647, %t20k4z_134550, %wfl6_134648
+  %wfp6_134650 = v_pk_add_f16 %wfw6_134649, %t20k4m1534_134552
+  %wfa7_134651 = v_mad_u32_u24 %k20st14_134615, %t20k4ga_134548, %t20k4gb_134549
+  %wfb7_134652 = v_mad_u32_u24 %k20st15_134590, %t20k4ga_134548, %t20k4gb_134549
+  %wfl7_134653 = v_sad_u8 %wfa7_134651, %t20k4z_134550, %t20k4bias_134551
+  %wfw7_134654 = v_sad_hi_u8 %wfb7_134652, %t20k4z_134550, %wfl7_134653
+  %wfp7_134655 = v_pk_add_f16 %wfw7_134654, %t20k4m1534_134552
+  %t20k4wfl4_m_134656 = concat(%wfp0_134620, %wfp1_134625, %wfp2_134630, %wfp3_134635) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t20k4wfh4_m_134657 = concat(%wfp4_134640, %wfp5_134645, %wfp6_134650, %wfp7_134655) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t20k4wrc0_134537, %t20k4wfl4_m_134656
+  ds_write_b128 %t20k4wrc1_134538, %t20k4wfh4_m_134657
+  %t20k4a0l_m_134658 = ds_read_b128 %t20k4rdc0_134535
+  %t20k4a0h_m_134659 = ds_read_b128 %t20k4rdc1_134536
+  %t20k4a0f_m_134660 = concat(%t20k4a0l_m_134658, %t20k4a0h_m_134659) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4a1l_m_134661 = ds_read_b128 %t20k4rdc0_134535 {offset = 512}
+  %t20k4a1h_m_134662 = ds_read_b128 %t20k4rdc1_134536 {offset = 512}
+  %t20k4a1f_m_134663 = concat(%t20k4a1l_m_134661, %t20k4a1h_m_134662) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4bf0_m_134664 = concat(%xb128_0_134567, %xb128_1_134568) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4ao0_m_134665 = v_wmma_f32_16x16x16_f16 %t20k4a0f_m_134660, %t20k4bf0_m_134664, %a0
+  %t20k4bf1_m_134666 = concat(%xb128_0_134569, %xb128_1_134570) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4ao1_m_134667 = v_wmma_f32_16x16x16_f16 %t20k4a1f_m_134663, %t20k4bf1_m_134666, %t20k4ao0_m_134665
+  low.br ^lp_t20k4(%t20k4kgn_134563: reg<amdgpu.sgpr>, %ptr_134578: reg<amdgpu.sgpr x2>, %t20k4ao1_m_134667: reg<amdgpu.vgpr x8>, %t20k4lv_m_0_134579: reg<amdgpu.vgpr>, %t20k4lv_m_1_134580: reg<amdgpu.vgpr>, %t20k4lv_m_2_134581: reg<amdgpu.vgpr>)
+^dr_t20k4:
+  %t20k4xks_t_134668 = s_lshl_b32 %kg, %t20k4s5_134461
+  %t20k4xkv_t_134669 = v_mov_b32_copy %t20k4xks_t_134668
+  %t20k4xad_t_134670 = v_add_u32 %t20k4xrv0_134547, %t20k4xkv_t_134669
+  %xb128_0_134671 = global_load_b128_saddr %t20k4xad_t_134670, %x_f16
+  %xb128_1_134672 = global_load_b128_saddr %t20k4xad_t_134670, %x_f16 {offset = 16}
+  %xb128_0_134673 = global_load_b128_saddr %t20k4xad_t_134670, %x_f16 {offset = 32}
+  %xb128_1_134674 = global_load_b128_saddr %t20k4xad_t_134670, %x_f16 {offset = 48}
+  %k20s0_134675 = v_mov_b32 117835012
+  %k20s1_134676 = v_mov_b32 84148994
+  %k20odd_134677 = v_cmp_ne_i32 %t20k4boff_134518, %t20k4z_134550
+  %k20sel_134678 = v_cndmask_b32 %k20s0_134675, %k20s1_134676, %k20odd_134677
+  %k20u0_134679 = v_perm_b32 %t20k4rw_0, %t20k4rw_1, %k20sel_134678
+  %k20u1_134680 = v_perm_b32 %t20k4rw_1, %t20k4rw_2, %k20sel_134678
+  %k20tsh_134681 = v_xor_b32_src0_inline %t20k4boff_134518, 16
+  %k20u2s_134682 = v_lshrrev_b32 %k20tsh_134681, %t20k4rw_2
+  %k20st15_134683 = v_bfe_u32_offset_0_width_inline_low16 %k20u2s_134682
+  %k20prev_134684 = v_mov_b32_dpp16 %k20st15_134683 {dpp_ctrl = 289}
+  %k20p0h_134685 = v_lshlrev_b32_src0_inline %k20prev_134684, 15
+  %k20p0l_134686 = v_lshrrev_b32_src0_inline %k20u0_134679, 17
+  %k20p0_134687 = v_or_b32 %k20p0h_134685, %k20p0l_134686
+  %k20st0_134688 = v_bfe_u32_offset_width_inline %k20p0_134687 {offset = 10, width = 16}
+  %k20st1_134689 = v_bfe_u32_offset_width_inline %k20p0_134687 {offset = 5, width = 16}
+  %k20st2_134690 = v_bfe_u32_offset_0_width_inline_low16 %k20p0_134687
+  %k20st3_134691 = v_bfe_u32_offset_width_inline %k20u0_134679 {offset = 12, width = 16}
+  %k20st4_134692 = v_bfe_u32_offset_width_inline %k20u0_134679 {offset = 7, width = 16}
+  %k20st5_134693 = v_bfe_u32_offset_width_inline %k20u0_134679 {offset = 2, width = 16}
+  %k20p1h_134694 = v_lshlrev_b32_src0_inline %k20u0_134679, 13
+  %k20p1l_134695 = v_lshrrev_b32_src0_inline %k20u1_134680, 19
+  %k20p1_134696 = v_or_b32 %k20p1h_134694, %k20p1l_134695
+  %k20st6_134697 = v_bfe_u32_offset_width_inline %k20p1_134696 {offset = 10, width = 16}
+  %k20st7_134698 = v_bfe_u32_offset_width_inline %k20p1_134696 {offset = 5, width = 16}
+  %k20st8_134699 = v_bfe_u32_offset_0_width_inline_low16 %k20p1_134696
+  %k20st9_134700 = v_bfe_u32_offset_width_inline %k20u1_134680 {offset = 14, width = 16}
+  %k20st10_134701 = v_bfe_u32_offset_width_inline %k20u1_134680 {offset = 9, width = 16}
+  %k20st11_134702 = v_bfe_u32_offset_width_inline %k20u1_134680 {offset = 4, width = 16}
+  %k20p2h_134703 = v_lshlrev_b32_src0_inline %k20u1_134680, 11
+  %k20p2l_134704 = v_lshrrev_b32_src0_inline %k20st15_134683, 5
+  %k20p2_134705 = v_or_b32 %k20p2h_134703, %k20p2l_134704
+  %k20st12_134706 = v_bfe_u32_offset_width_inline %k20p2_134705 {offset = 10, width = 16}
+  %k20st13_134707 = v_bfe_u32_offset_width_inline %k20p2_134705 {offset = 5, width = 16}
+  %k20st14_134708 = v_bfe_u32_offset_0_width_inline_low16 %k20p2_134705
+  %wfa0_134709 = v_mad_u32_u24 %k20st0_134688, %t20k4ga_134548, %t20k4gb_134549
+  %wfb0_134710 = v_mad_u32_u24 %k20st1_134689, %t20k4ga_134548, %t20k4gb_134549
+  %wfl0_134711 = v_sad_u8 %wfa0_134709, %t20k4z_134550, %t20k4bias_134551
+  %wfw0_134712 = v_sad_hi_u8 %wfb0_134710, %t20k4z_134550, %wfl0_134711
+  %wfp0_134713 = v_pk_add_f16 %wfw0_134712, %t20k4m1534_134552
+  %wfa1_134714 = v_mad_u32_u24 %k20st2_134690, %t20k4ga_134548, %t20k4gb_134549
+  %wfb1_134715 = v_mad_u32_u24 %k20st3_134691, %t20k4ga_134548, %t20k4gb_134549
+  %wfl1_134716 = v_sad_u8 %wfa1_134714, %t20k4z_134550, %t20k4bias_134551
+  %wfw1_134717 = v_sad_hi_u8 %wfb1_134715, %t20k4z_134550, %wfl1_134716
+  %wfp1_134718 = v_pk_add_f16 %wfw1_134717, %t20k4m1534_134552
+  %wfa2_134719 = v_mad_u32_u24 %k20st4_134692, %t20k4ga_134548, %t20k4gb_134549
+  %wfb2_134720 = v_mad_u32_u24 %k20st5_134693, %t20k4ga_134548, %t20k4gb_134549
+  %wfl2_134721 = v_sad_u8 %wfa2_134719, %t20k4z_134550, %t20k4bias_134551
+  %wfw2_134722 = v_sad_hi_u8 %wfb2_134720, %t20k4z_134550, %wfl2_134721
+  %wfp2_134723 = v_pk_add_f16 %wfw2_134722, %t20k4m1534_134552
+  %wfa3_134724 = v_mad_u32_u24 %k20st6_134697, %t20k4ga_134548, %t20k4gb_134549
+  %wfb3_134725 = v_mad_u32_u24 %k20st7_134698, %t20k4ga_134548, %t20k4gb_134549
+  %wfl3_134726 = v_sad_u8 %wfa3_134724, %t20k4z_134550, %t20k4bias_134551
+  %wfw3_134727 = v_sad_hi_u8 %wfb3_134725, %t20k4z_134550, %wfl3_134726
+  %wfp3_134728 = v_pk_add_f16 %wfw3_134727, %t20k4m1534_134552
+  %wfa4_134729 = v_mad_u32_u24 %k20st8_134699, %t20k4ga_134548, %t20k4gb_134549
+  %wfb4_134730 = v_mad_u32_u24 %k20st9_134700, %t20k4ga_134548, %t20k4gb_134549
+  %wfl4_134731 = v_sad_u8 %wfa4_134729, %t20k4z_134550, %t20k4bias_134551
+  %wfw4_134732 = v_sad_hi_u8 %wfb4_134730, %t20k4z_134550, %wfl4_134731
+  %wfp4_134733 = v_pk_add_f16 %wfw4_134732, %t20k4m1534_134552
+  %wfa5_134734 = v_mad_u32_u24 %k20st10_134701, %t20k4ga_134548, %t20k4gb_134549
+  %wfb5_134735 = v_mad_u32_u24 %k20st11_134702, %t20k4ga_134548, %t20k4gb_134549
+  %wfl5_134736 = v_sad_u8 %wfa5_134734, %t20k4z_134550, %t20k4bias_134551
+  %wfw5_134737 = v_sad_hi_u8 %wfb5_134735, %t20k4z_134550, %wfl5_134736
+  %wfp5_134738 = v_pk_add_f16 %wfw5_134737, %t20k4m1534_134552
+  %wfa6_134739 = v_mad_u32_u24 %k20st12_134706, %t20k4ga_134548, %t20k4gb_134549
+  %wfb6_134740 = v_mad_u32_u24 %k20st13_134707, %t20k4ga_134548, %t20k4gb_134549
+  %wfl6_134741 = v_sad_u8 %wfa6_134739, %t20k4z_134550, %t20k4bias_134551
+  %wfw6_134742 = v_sad_hi_u8 %wfb6_134740, %t20k4z_134550, %wfl6_134741
+  %wfp6_134743 = v_pk_add_f16 %wfw6_134742, %t20k4m1534_134552
+  %wfa7_134744 = v_mad_u32_u24 %k20st14_134708, %t20k4ga_134548, %t20k4gb_134549
+  %wfb7_134745 = v_mad_u32_u24 %k20st15_134683, %t20k4ga_134548, %t20k4gb_134549
+  %wfl7_134746 = v_sad_u8 %wfa7_134744, %t20k4z_134550, %t20k4bias_134551
+  %wfw7_134747 = v_sad_hi_u8 %wfb7_134745, %t20k4z_134550, %wfl7_134746
+  %wfp7_134748 = v_pk_add_f16 %wfw7_134747, %t20k4m1534_134552
+  %t20k4wfl4_t_134749 = concat(%wfp0_134713, %wfp1_134718, %wfp2_134723, %wfp3_134728) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %t20k4wfh4_t_134750 = concat(%wfp4_134733, %wfp5_134738, %wfp6_134743, %wfp7_134748) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %t20k4wrc0_134537, %t20k4wfl4_t_134749
+  ds_write_b128 %t20k4wrc1_134538, %t20k4wfh4_t_134750
+  %t20k4a0l_t_134751 = ds_read_b128 %t20k4rdc0_134535
+  %t20k4a0h_t_134752 = ds_read_b128 %t20k4rdc1_134536
+  %t20k4a0f_t_134753 = concat(%t20k4a0l_t_134751, %t20k4a0h_t_134752) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4a1l_t_134754 = ds_read_b128 %t20k4rdc0_134535 {offset = 512}
+  %t20k4a1h_t_134755 = ds_read_b128 %t20k4rdc1_134536 {offset = 512}
+  %t20k4a1f_t_134756 = concat(%t20k4a1l_t_134754, %t20k4a1h_t_134755) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4bf0_t_134757 = concat(%xb128_0_134671, %xb128_1_134672) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4ao0_t_134758 = v_wmma_f32_16x16x16_f16 %t20k4a0f_t_134753, %t20k4bf0_t_134757, %a0
+  %t20k4bf1_t_134759 = concat(%xb128_0_134673, %xb128_1_134674) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %t20k4ao1_t_134760 = v_wmma_f32_16x16x16_f16 %t20k4a1f_t_134756, %t20k4bf1_t_134759, %t20k4ao0_t_134758
+  low.br ^ep_t20k4(%t20k4ao1_t_134760: reg<amdgpu.vgpr x8>)
+^ep_t20k4(%af: reg<amdgpu.vgpr x8>):
+  s_barrier
+  %t20k4lx8_134761 = v_lshlrev_b32_src0_inline %lane, 3
+  %t20k4lx16_134762 = v_lshlrev_b32_src0_inline %lane, 4
+  %t20k4bx256_134763 = s_lshl_b32 %by_m, %t20k4s8_134463
+  %t20k4scv_134764 = v_mov_b32_copy %t20k4bx256_134763
+  %t20k4scad_134765 = v_add_u32 %t20k4scv_134764, %t20k4lx8_134761
+  %t20k4sc0_134766 = global_load_b32_saddr %t20k4scad_134765, %scales_base
+  %t20k4sc1_134767 = global_load_b32_saddr %t20k4scad_134765, %scales_base {offset = 4}
+  %t20k4sf0_134768 = v_cvt_f32_f16 %t20k4sc0_134766
+  %t20k4sf1_134769 = v_cvt_f32_f16_input_high %t20k4sc0_134766
+  %t20k4sf2_134770 = v_cvt_f32_f16 %t20k4sc1_134767
+  %t20k4sf3_134771 = v_cvt_f32_f16_input_high %t20k4sc1_134767
+  %t20k4bx16_134772 = s_lshl_b32 %by_m, %t20k4s4_134460
+  %t20k4svv_134773 = v_mov_b32_copy %t20k4bx16_134772
+  %t20k4lwsv_134774 = v_lshrrev_b32_src0_inline %lane, 3
+  %t20k4lwx4sv_134775 = v_lshlrev_b32_src0_inline %t20k4lwsv_134774, 2
+  %t20k4svad_134776 = v_add_u32 %t20k4svv_134773, %t20k4lwx4sv_134775
+  %t20k4svu32_134777 = global_load_b32_saddr %t20k4svad_134776, %sv_base
+  %t20k4lnsv_134778 = v_and_b32_src0_inline %lane, 7
+  %t20k4svsh_134779 = v_lshlrev_b32_src0_inline %t20k4lnsv_134778, 2
+  %t20k4sv4_134780 = v_lshrrev_b32 %t20k4svsh_134779, %t20k4svu32_134777
+  %t20k4svb0_134781 = v_and_b32_src0_inline %t20k4sv4_134780, 1
+  %t20k4svm0_134782 = v_lshlrev_b32_src0_inline %t20k4svb0_134781, 31
+  %t20k4svs1_134783 = v_lshrrev_b32_src0_inline %t20k4sv4_134780, 1
+  %t20k4svb1_134784 = v_and_b32_src0_inline %t20k4svs1_134783, 1
+  %t20k4svm1_134785 = v_lshlrev_b32_src0_inline %t20k4svb1_134784, 31
+  %t20k4svs2_134786 = v_lshrrev_b32_src0_inline %t20k4sv4_134780, 2
+  %t20k4svb2_134787 = v_and_b32_src0_inline %t20k4svs2_134786, 1
+  %t20k4svm2_134788 = v_lshlrev_b32_src0_inline %t20k4svb2_134787, 31
+  %t20k4svs3_134789 = v_lshrrev_b32_src0_inline %t20k4sv4_134780, 3
+  %t20k4svb3_134790 = v_and_b32_src0_inline %t20k4svs3_134789, 1
+  %t20k4svm3_134791 = v_lshlrev_b32_src0_inline %t20k4svb3_134790, 31
+  %t20k4c516_134792 = v_mov_b32 516
+  %t20k4cinv_134793 = v_mov_b32 974958851
+  %t20k4c7f_134794 = v_mov_b32 32767
+  %t20k4sbf_134795 = v_mov_b32 117834498
+  %t20k4s8256_134803 = s_mov_b32 8256
+  %t20k4wx16s_134796 = s_lshl_b32 %t20k4wms_134471, %t20k4s4_134460
+  %t20k4wx16v_134797 = v_mov_b32_copy %t20k4wx16s_134796
+  %t20k4mh_134798 = v_add_u32 %t20k4wx16v_134797, %half
+  %t20k4mhb_134799 = v_lshlrev_b32_src0_inline %t20k4mh_134798, 2
+  %t20k4rx516_134800 = v_mul_lo_u32 %r, %t20k4c516_134792
+  %t20k4ksoffs_134804 = s_mul_i32 %t20k4ksid_134472, %t20k4s8256_134803
+  %t20k4ksoffv_134805 = v_mov_b32_copy %t20k4ksoffs_134804
+  %t20k4lwrb_134806 = v_add_u32 %lds_base, %t20k4ksoffv_134805
+  %t20k4lwr0_134801 = v_add_u32 %t20k4lwrb_134806, %t20k4rx516_134800
+  %t20k4lwr_134802 = v_add_u32 %t20k4lwr0_134801, %t20k4mhb_134799
+  %t20k4ev_0_134807 = slice %af[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_0_134807
+  %t20k4ev_1_134808 = slice %af[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_1_134808 {offset = 8}
+  %t20k4ev_2_134809 = slice %af[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_2_134809 {offset = 16}
+  %t20k4ev_3_134810 = slice %af[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_3_134810 {offset = 24}
+  %t20k4ev_4_134811 = slice %af[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_4_134811 {offset = 32}
+  %t20k4ev_5_134812 = slice %af[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_5_134812 {offset = 40}
+  %t20k4ev_6_134813 = slice %af[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_6_134813 {offset = 48}
+  %t20k4ev_7_134814 = slice %af[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %t20k4lwr_134802, %t20k4ev_7_134814 {offset = 56}
+  s_barrier
+  %t20k4s516_134815 = s_mov_b32 516
+  %t20k4wtrds_134816 = s_mul_i32 %w_s, %t20k4s516_134815
+  %t20k4wtrdv_134817 = v_mov_b32_copy %t20k4wtrds_134816
+  %t20k4lrd0_134818 = v_add_u32 %lds_base, %t20k4wtrdv_134817
+  %t20k4lrd_134819 = v_add_u32 %t20k4lrd0_134818, %t20k4lx16_134762
+  %t20k4orbf_134820 = s_lshl_b32 %out_stride, %t20k4s2_134458
+  %t20k4orbb_134821 = s_lshl_b32 %out_stride, %t20k4s1_134457
+  %t20k4obbf_134822 = s_lshl_b32 %by_m, %t20k4s9_134464
+  %t20k4isf32_134823 = s_cmp_eq_i32 %out_bf16, %t20k4s0_134456
+  %t20k4s16_134824 = s_mov_b32 16
+  %t20k4tg_134825 = s_add_u32 %t20k4t0s_134543, %w_s
+  %t20k4wlt16_134827 = s_cmp_lt_u32 %w_s, %t20k4s16_134824
+  low.cond_br %t20k4wlt16_134827, ^w16ok_t20k4, ^eps_t20k4 : reg<amdgpu.scc>
+^w16ok_t20k4:
+  %t20k4tok_134826 = s_cmp_lt_u32 %t20k4tg_134825, %T
+  low.cond_br %t20k4tok_134826, ^epd_t20k4, ^eps_t20k4 : reg<amdgpu.scc>
+^epd_t20k4:
+  %t20k4yr0_0_134828 = ds_read_b32 %t20k4lrd_134819 {offset = 0}
+  %t20k4yr1_0_134829 = ds_read_b32 %t20k4lrd_134819 {offset = 8256}
+  %t20k4ys1_0_134830 = v_add_f32 %t20k4yr0_0_134828, %t20k4yr1_0_134829
+  %t20k4yr2_0_134831 = ds_read_b32 %t20k4lrd_134819 {offset = 16512}
+  %t20k4ys2_0_134832 = v_add_f32 %t20k4ys1_0_134830, %t20k4yr2_0_134831
+  %t20k4yr3_0_134833 = ds_read_b32 %t20k4lrd_134819 {offset = 24768}
+  %t20k4ys3_0_134834 = v_add_f32 %t20k4ys2_0_134832, %t20k4yr3_0_134833
+  %t20k4yr0_1_134835 = ds_read_b32 %t20k4lrd_134819 {offset = 4}
+  %t20k4yr1_1_134836 = ds_read_b32 %t20k4lrd_134819 {offset = 8260}
+  %t20k4ys1_1_134837 = v_add_f32 %t20k4yr0_1_134835, %t20k4yr1_1_134836
+  %t20k4yr2_1_134838 = ds_read_b32 %t20k4lrd_134819 {offset = 16516}
+  %t20k4ys2_1_134839 = v_add_f32 %t20k4ys1_1_134837, %t20k4yr2_1_134838
+  %t20k4yr3_1_134840 = ds_read_b32 %t20k4lrd_134819 {offset = 24772}
+  %t20k4ys3_1_134841 = v_add_f32 %t20k4ys2_1_134839, %t20k4yr3_1_134840
+  %t20k4yr0_2_134842 = ds_read_b32 %t20k4lrd_134819 {offset = 8}
+  %t20k4yr1_2_134843 = ds_read_b32 %t20k4lrd_134819 {offset = 8264}
+  %t20k4ys1_2_134844 = v_add_f32 %t20k4yr0_2_134842, %t20k4yr1_2_134843
+  %t20k4yr2_2_134845 = ds_read_b32 %t20k4lrd_134819 {offset = 16520}
+  %t20k4ys2_2_134846 = v_add_f32 %t20k4ys1_2_134844, %t20k4yr2_2_134845
+  %t20k4yr3_2_134847 = ds_read_b32 %t20k4lrd_134819 {offset = 24776}
+  %t20k4ys3_2_134848 = v_add_f32 %t20k4ys2_2_134846, %t20k4yr3_2_134847
+  %t20k4yr0_3_134849 = ds_read_b32 %t20k4lrd_134819 {offset = 12}
+  %t20k4yr1_3_134850 = ds_read_b32 %t20k4lrd_134819 {offset = 8268}
+  %t20k4ys1_3_134851 = v_add_f32 %t20k4yr0_3_134849, %t20k4yr1_3_134850
+  %t20k4yr2_3_134852 = ds_read_b32 %t20k4lrd_134819 {offset = 16524}
+  %t20k4ys2_3_134853 = v_add_f32 %t20k4ys1_3_134851, %t20k4yr2_3_134852
+  %t20k4yr3_3_134854 = ds_read_b32 %t20k4lrd_134819 {offset = 24780}
+  %t20k4ys3_3_134855 = v_add_f32 %t20k4ys2_3_134853, %t20k4yr3_3_134854
+  %t20k4ysc_0_134856 = v_mul_f32 %t20k4ys3_0_134834, %t20k4sf0_134768
+  %t20k4ysc_1_134857 = v_mul_f32 %t20k4ys3_1_134841, %t20k4sf1_134769
+  %t20k4ysc_2_134858 = v_mul_f32 %t20k4ys3_2_134848, %t20k4sf2_134770
+  %t20k4ysc_3_134859 = v_mul_f32 %t20k4ys3_3_134855, %t20k4sf3_134771
+  %fa_134860 = v_add_f32 %t20k4ysc_0_134856, %t20k4ysc_1_134857
+  %fb_134861 = v_sub_f32 %t20k4ysc_0_134856, %t20k4ysc_1_134857
+  %fc_134862 = v_add_f32 %t20k4ysc_2_134858, %t20k4ysc_3_134859
+  %fd_134863 = v_sub_f32 %t20k4ysc_2_134858, %t20k4ysc_3_134859
+  %r0_134864 = v_add_f32 %fa_134860, %fc_134862
+  %r1_134865 = v_add_f32 %fb_134861, %fd_134863
+  %r2_134866 = v_sub_f32 %fa_134860, %fc_134862
+  %r3_134867 = v_sub_f32 %fb_134861, %fd_134863
+  %up_134868 = v_and_b32_src0_inline %lane, 1
+  %sg_134869 = v_lshlrev_b32_src0_inline %up_134868, 31
+  %fo_134870 = v_mov_b32_dpp16 %r0_134864 {dpp_ctrl = 353}
+  %fvs_134871 = v_xor_b32 %r0_134864, %sg_134869
+  %fn_134872 = v_add_f32 %fo_134870, %fvs_134871
+  %fo_134873 = v_mov_b32_dpp16 %r1_134865 {dpp_ctrl = 353}
+  %fvs_134874 = v_xor_b32 %r1_134865, %sg_134869
+  %fn_134875 = v_add_f32 %fo_134873, %fvs_134874
+  %fo_134876 = v_mov_b32_dpp16 %r2_134866 {dpp_ctrl = 353}
+  %fvs_134877 = v_xor_b32 %r2_134866, %sg_134869
+  %fn_134878 = v_add_f32 %fo_134876, %fvs_134877
+  %fo_134879 = v_mov_b32_dpp16 %r3_134867 {dpp_ctrl = 353}
+  %fvs_134880 = v_xor_b32 %r3_134867, %sg_134869
+  %fn_134881 = v_add_f32 %fo_134879, %fvs_134880
+  %us_134882 = v_lshrrev_b32_src0_inline %lane, 1
+  %up_134883 = v_and_b32_src0_inline %us_134882, 1
+  %sg_134884 = v_lshlrev_b32_src0_inline %up_134883, 31
+  %fo_134885 = v_mov_b32_dpp16 %fn_134872 {dpp_ctrl = 354}
+  %fvs_134886 = v_xor_b32 %fn_134872, %sg_134884
+  %fn_134887 = v_add_f32 %fo_134885, %fvs_134886
+  %fo_134888 = v_mov_b32_dpp16 %fn_134875 {dpp_ctrl = 354}
+  %fvs_134889 = v_xor_b32 %fn_134875, %sg_134884
+  %fn_134890 = v_add_f32 %fo_134888, %fvs_134889
+  %fo_134891 = v_mov_b32_dpp16 %fn_134878 {dpp_ctrl = 354}
+  %fvs_134892 = v_xor_b32 %fn_134878, %sg_134884
+  %fn_134893 = v_add_f32 %fo_134891, %fvs_134892
+  %fo_134894 = v_mov_b32_dpp16 %fn_134881 {dpp_ctrl = 354}
+  %fvs_134895 = v_xor_b32 %fn_134881, %sg_134884
+  %fn_134896 = v_add_f32 %fo_134894, %fvs_134895
+  %us_134897 = v_lshrrev_b32_src0_inline %lane, 2
+  %up_134898 = v_and_b32_src0_inline %us_134897, 1
+  %sg_134899 = v_lshlrev_b32_src0_inline %up_134898, 31
+  %fo_134900 = v_mov_b32_dpp16 %fn_134887 {dpp_ctrl = 356}
+  %fvs_134901 = v_xor_b32 %fn_134887, %sg_134899
+  %fn_134902 = v_add_f32 %fo_134900, %fvs_134901
+  %fo_134903 = v_mov_b32_dpp16 %fn_134890 {dpp_ctrl = 356}
+  %fvs_134904 = v_xor_b32 %fn_134890, %sg_134899
+  %fn_134905 = v_add_f32 %fo_134903, %fvs_134904
+  %fo_134906 = v_mov_b32_dpp16 %fn_134893 {dpp_ctrl = 356}
+  %fvs_134907 = v_xor_b32 %fn_134893, %sg_134899
+  %fn_134908 = v_add_f32 %fo_134906, %fvs_134907
+  %fo_134909 = v_mov_b32_dpp16 %fn_134896 {dpp_ctrl = 356}
+  %fvs_134910 = v_xor_b32 %fn_134896, %sg_134899
+  %fn_134911 = v_add_f32 %fo_134909, %fvs_134910
+  %us_134912 = v_lshrrev_b32_src0_inline %lane, 3
+  %up_134913 = v_and_b32_src0_inline %us_134912, 1
+  %sg_134914 = v_lshlrev_b32_src0_inline %up_134913, 31
+  %fo_134915 = v_mov_b32_dpp16 %fn_134902 {dpp_ctrl = 360}
+  %fvs_134916 = v_xor_b32 %fn_134902, %sg_134914
+  %fn_134917 = v_add_f32 %fo_134915, %fvs_134916
+  %fo_134918 = v_mov_b32_dpp16 %fn_134905 {dpp_ctrl = 360}
+  %fvs_134919 = v_xor_b32 %fn_134905, %sg_134914
+  %fn_134920 = v_add_f32 %fo_134918, %fvs_134919
+  %fo_134921 = v_mov_b32_dpp16 %fn_134908 {dpp_ctrl = 360}
+  %fvs_134922 = v_xor_b32 %fn_134908, %sg_134914
+  %fn_134923 = v_add_f32 %fo_134921, %fvs_134922
+  %fo_134924 = v_mov_b32_dpp16 %fn_134911 {dpp_ctrl = 360}
+  %fvs_134925 = v_xor_b32 %fn_134911, %sg_134914
+  %fn_134926 = v_add_f32 %fo_134924, %fvs_134925
+  %pxs0_134927 = s_mov_b32 1985229328
+  %pxs1_134928 = s_mov_b32 4275878552
+  %us_134929 = v_lshrrev_b32_src0_inline %lane, 4
+  %up_134930 = v_and_b32_src0_inline %us_134929, 1
+  %sg_134931 = v_lshlrev_b32_src0_inline %up_134930, 31
+  %fo_134932 = v_permlanex16_b32_src12_sgpr %fn_134917, %pxs0_134927, %pxs1_134928
+  %fvs_134933 = v_xor_b32 %fn_134917, %sg_134931
+  %fn_134934 = v_add_f32 %fo_134932, %fvs_134933
+  %fo_134935 = v_permlanex16_b32_src12_sgpr %fn_134920, %pxs0_134927, %pxs1_134928
+  %fvs_134936 = v_xor_b32 %fn_134920, %sg_134931
+  %fn_134937 = v_add_f32 %fo_134935, %fvs_134936
+  %fo_134938 = v_permlanex16_b32_src12_sgpr %fn_134923, %pxs0_134927, %pxs1_134928
+  %fvs_134939 = v_xor_b32 %fn_134923, %sg_134931
+  %fn_134940 = v_add_f32 %fo_134938, %fvs_134939
+  %fo_134941 = v_permlanex16_b32_src12_sgpr %fn_134926, %pxs0_134927, %pxs1_134928
+  %fvs_134942 = v_xor_b32 %fn_134926, %sg_134931
+  %fn_134943 = v_add_f32 %fo_134941, %fvs_134942
+  %t20k4ym_0_134944 = v_mul_f32 %fn_134934, %t20k4cinv_134793
+  %t20k4yv_0_134945 = v_xor_b32 %t20k4ym_0_134944, %t20k4svm0_134782
+  %t20k4ym_1_134946 = v_mul_f32 %fn_134937, %t20k4cinv_134793
+  %t20k4yv_1_134947 = v_xor_b32 %t20k4ym_1_134946, %t20k4svm1_134785
+  %t20k4ym_2_134948 = v_mul_f32 %fn_134940, %t20k4cinv_134793
+  %t20k4yv_2_134949 = v_xor_b32 %t20k4ym_2_134948, %t20k4svm2_134788
+  %t20k4ym_3_134950 = v_mul_f32 %fn_134943, %t20k4cinv_134793
+  %t20k4yv_3_134951 = v_xor_b32 %t20k4ym_3_134950, %t20k4svm3_134791
+  low.cond_br %t20k4isf32_134823, ^epf_t20k4, ^epb_t20k4 : reg<amdgpu.scc>
+^epf_t20k4:
+  %t20k4otbf_134952 = s_mul_i32 %t20k4tg_134825, %t20k4orbf_134820
+  %t20k4obsf_134953 = s_add_u32 %t20k4otbf_134952, %t20k4obbf_134822
+  %t20k4obvf_134954 = v_mov_b32_copy %t20k4obsf_134953
+  %t20k4oadf_134955 = v_add_u32 %t20k4obvf_134954, %t20k4lx16_134762
+  %t20k4ypk4_134956 = concat(%t20k4yv_0_134945, %t20k4yv_1_134947, %t20k4yv_2_134949, %t20k4yv_3_134951) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  global_store_b128_saddr %t20k4oadf_134955, %t20k4ypk4_134956, %out_base
+  low.br ^eps_t20k4
+^epb_t20k4:
+  %t20k4otbb_134957 = s_mul_i32 %t20k4tg_134825, %t20k4orbb_134821
+  %t20k4obsb_134958 = s_add_u32 %t20k4otbb_134957, %t20k4bx256_134763
+  %t20k4obvb_134959 = v_mov_b32_copy %t20k4obsb_134958
+  %t20k4oadb_134960 = v_add_u32 %t20k4obvb_134959, %t20k4lx8_134761
+  %bal_134962 = v_lshrrev_b32_src0_inline %t20k4yv_0_134945, 16
+  %bab_134963 = v_and_b32_src0_inline %bal_134962, 1
+  %ba0_134964 = v_add_u32 %t20k4yv_0_134945, %t20k4c7f_134794
+  %bar_134965 = v_add_u32 %ba0_134964, %bab_134963
+  %bbl_134966 = v_lshrrev_b32_src0_inline %t20k4yv_1_134947, 16
+  %bbb_134967 = v_and_b32_src0_inline %bbl_134966, 1
+  %bb0_134968 = v_add_u32 %t20k4yv_1_134947, %t20k4c7f_134794
+  %bbr_134969 = v_add_u32 %bb0_134968, %bbb_134967
+  %bpk_134970 = v_perm_b32 %bbr_134969, %bar_134965, %t20k4sbf_134795
+  %bal_134971 = v_lshrrev_b32_src0_inline %t20k4yv_2_134949, 16
+  %bab_134972 = v_and_b32_src0_inline %bal_134971, 1
+  %ba0_134973 = v_add_u32 %t20k4yv_2_134949, %t20k4c7f_134794
+  %bar_134974 = v_add_u32 %ba0_134973, %bab_134972
+  %bbl_134975 = v_lshrrev_b32_src0_inline %t20k4yv_3_134951, 16
+  %bbb_134976 = v_and_b32_src0_inline %bbl_134975, 1
+  %bb0_134977 = v_add_u32 %t20k4yv_3_134951, %t20k4c7f_134794
+  %bbr_134978 = v_add_u32 %bb0_134977, %bbb_134976
+  %bpk_134979 = v_perm_b32 %bbr_134978, %bar_134974, %t20k4sbf_134795
+  %t20k4bpk2_134961 = concat(%bpk_134970, %bpk_134979) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>
+  global_store_b64_saddr %t20k4oadb_134960, %t20k4bpk2_134961, %out_base
+  low.br ^eps_t20k4
+^eps_t20k4:
+  return
+}
+kernel.def export("htr_w11_qraw_wmma_t16_soa_k20_ks4") @htr_w11_qraw_wmma_t16_soa_k20_ks4(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %tpw = index.constant 1024 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%tpw, %one, %one) : index
+} launch(%qw: buffer, %x_f16: buffer, %scales: buffer, %sv: buffer, %out: buffer, %T: i32, %M: i32, %N: i32, %out_stride: i32, %out_bf16: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_w11_qraw_wmma_t16_soa_k20_ks4(%tv, %bx32, %by32, %qw, %x_f16, %scales, %sv, %out, %T, %M, %N, %out_stride, %out_bf16)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32)
+  kernel.return
+}
+

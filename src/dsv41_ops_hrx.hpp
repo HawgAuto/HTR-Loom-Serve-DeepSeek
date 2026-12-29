@@ -334,6 +334,14 @@ class Dsv41OpsHrx {
                             size_t win_kv_off = 0, size_t comp_kv_off = 0) const;
 
   // Router (sqrt(softplus(logits)) + bias top-K). Caller passes route_scale=1.0f if MoE applies 1.5f.
+  bool has_k3p_ssl_swiglu() const { return has_k3p_ssl_swiglu_; }
+  void k3p_swiglu_rht128_ssl_f16(const htr::HrxContext& ctx,
+                                 const htr::HrxBuffer& mid_f32,
+                                 const htr::HrxBuffer& topk_ids_i32,
+                                 const htr::HrxBuffer& sorted_sl_i32,
+                                 const htr::HrxBuffer& w2_su,
+                                 const htr::HrxBuffer& h_f16,
+                                 int n_slots, int N2, float swiglu_limit) const;
   void router_topk(const htr::HrxContext& ctx,
                    const htr::HrxBuffer& topk_idx_i32,
                    const htr::HrxBuffer& topk_w_f32,
@@ -499,6 +507,7 @@ class Dsv41OpsHrx {
   bool has_idx_bmw_ = false;
   bool has_bf16_wmma128_ = false;
   bool has_bf16_mt_ = false;
+  bool has_k3p_ssl_swiglu_ = false;
   bool force_bf16_wmma64_ = false;
   htr::HrxModule mod_;
   htr::HrxModule mod_prefill_;

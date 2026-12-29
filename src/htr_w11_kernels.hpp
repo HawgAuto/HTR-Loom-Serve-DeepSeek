@@ -330,7 +330,7 @@ class HtrW11Kernels {
                                       const htr::HrxBuffer& plan_num_grp,
                                       uint32_t ng_host, int max_cnt,
                                       int T, int top_k,
-                                      float swiglu_limit = 10.0f) const;
+                                      float swiglu_limit = 10.0f, bool run_swiglu = true) const;
   void moe_routed_decode_k3p_plan_w2(const htr::HrxContext& ctx,
                                      const HtrW11MoeLayer& layer,
                                      const htr::HrxBuffer& scratch_h,
@@ -424,6 +424,10 @@ class HtrW11Kernels {
   bool has_soa_k20_t16_ = false;
   bool has_soa_k12_t16_ = false;
   bool has_soa_k16_t16_ = false;
+  bool has_soa_k12_t16_ks4_ = false;
+  bool has_soa_k16_t16_ks2_ = false;
+  bool has_soa_k16_t16_ks4_ = false;
+  bool has_soa_k20_t16_ks4_ = false;
   bool has_dual_soa_k16_t16_ = false;
   bool has_woa8_soa_k12_t16_ = false;
   bool has_woa8_soa_t16_ = false;

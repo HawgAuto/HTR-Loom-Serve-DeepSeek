@@ -1709,4 +1709,20 @@ void Dsv41OpsHrx::sparse_attn_ragged(const htr::HrxContext& ctx, const htr::HrxB
                static_cast<uint32_t>(total_T), 1u, refs, 8, &c, sizeof(c), 512u, 1u, 1u);
 }
 
+void Dsv41OpsHrx::k3p_swiglu_rht128_ssl_f16(const htr::HrxContext& ctx,
+                                            const htr::HrxBuffer& mid_f32,
+                                            const htr::HrxBuffer& topk_ids_i32,
+                                            const htr::HrxBuffer& sorted_sl_i32,
+                                            const htr::HrxBuffer& w2_su,
+                                            const htr::HrxBuffer& h_f16,
+                                            int n_slots, int N2, float swiglu_limit) const {
+  if (n_slots <= 0 || N2 <= 0) return;
+  hrx_buffer_ref_t refs[5] = {mid_f32.ref(), topk_ids_i32.ref(), sorted_sl_i32.ref(), w2_su.ref(), h_f16.ref()};
+  struct __attribute__((packed)) C { int32_t N2; uint32_t limit_bits; } c{N2, std::bit_cast<uint32_t>(swiglu_limit)};
+  ctx.dispatch(mod_, "k_k3p_swiglu_rht128_ssl_f16",
+               static_cast<uint32_t>(((N2 / 128) + 5) / 6),
+               static_cast<uint32_t>(n_slots), 1u,
+               refs, 5, &c, sizeof(c), 192u, 1u, 1u);
+}
+
 }  // namespace dsv41
