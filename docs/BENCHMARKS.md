@@ -11,6 +11,50 @@ Before comparing numbers:
 
 The charts in the main README are drawn from the [version 0.0.6](#version-006) tables by [`assets/charts.py`](../assets/charts.py).
 
+## 3.125 bpw (`K3Plus` SSD-streamed) & 1.65 bpw (Waves 12A–20C)
+
+Measured on 2026-12-29 on one GMKtec EVO-X2 (AMD Strix Halo `gfx1151`, 40 CUs, 128 GB LPDDR5X-8000, default clocks, 2× Gen4 NVMe `O_DIRECT` striping at `13.02 GB/s`, Engram ON, 1M context `--ctx-size 1048576`, `SwapDelta <= 0`, `MemAvailable >= 5.0 GiB`).
+
+### 3.125 bpw all-hit kernel ceiling & DSpark-5 (`1M` ctx, `20–103 GiB` UMA cache)
+
+| Metric | Latency | Throughput / Notes |
+|---|---:|---|
+| Undrafted decode `T = 1` (all-hit ceiling) | **`40.63 ms`** | **`24.61 tok/s`** (`8.00 GB` weights/tok; within ~4 ms of 220 GB/s LPDDR5X ceiling) |
+| Speculative verify `T = 2` (all-hit) | **`53.20 ms`** | `18.80 steps/s` (concurrent `HrxGraph` lanes) |
+| Speculative verify `T = 4` (all-hit) | **`71.22 ms`** | `14.04 steps/s` (`dlc=1` `MALL=NOA` on `t16_soa`, `-1.34 ms` vs `nt=0`) |
+| Speculative verify `T = 6` (all-hit) | **`89.19 ms`** | `11.21 steps/s` (`-1.54 ms` vs `nt=0`) |
+| Speculative verify `T = 8` (all-hit) | **`101.47 ms`** | `9.86 steps/s` (`-1.69 ms` vs `nt=0`) |
+| DSpark-5 `draft_tree_chain` (`K = 5`) | **`5.56–5.68 ms`** | 1-graph capture + fused RoPE/Attn BF16 + `k12` SoA + `dual_t16_k16` + 128-row Q4 Markov v2 |
+
+### 3.125 bpw live HTTP same-domain C++20 multi-turn (`103.3 GiB` auto UMA cache, `DSpark-5`, `1M` ctx)
+
+Same-domain C++20 systems programming multi-turn (`12` turns × `500` tokens, `temperature=0`, `103.30 GiB` auto UMA cache = `7,982` slots, EB-Hyp eviction, Tree-Shrink DP; excludes turns hit by hardware stalls on the test machine's failing 2 TB Lexar drive):
+
+| Session | Cache Hit Rate | Misses / tok | GPU-Only Decode | End-to-End Decode |
+|---|---:|---:|---:|---:|
+| **12-turn C++20 coding** (`thinking=False`, 10 healthy turns / 5,000 tok) | **`96.2%`** (`95.8–96.9%`) | **`7.4`** (`6.6–8.3`) | **`54.3 tok/s`** avg (**`74.69 tok/s`** peak) | **`29.5 tok/s`** avg (**`35.35 tok/s`** peak) |
+| **6-turn C++20 coding** (`thinking=True`, 5 healthy turns / 3,500 tok) | **`96.2%`** (`95.7–97.1%`) | **`8.1`** (`7.1–8.9`) | **`50.3 tok/s`** avg (**`57.97 tok/s`** peak) | **`26.6 tok/s`** avg (**`29.30 tok/s`** peak) |
+
+### 3.125 bpw Layer-First Super-Block prefill (`1M` ctx, `92 GiB` UMA cache, `ub=2048`, `ring=32`)
+
+64K RoPE table cap + dynamic `kIdxStrip=512` + zero-copy Layer-First arena aliasing + `LfSubmitGuard` + 128-thread NT `k3p_scatter_add` + 3× arena big MoE batch + fused Sub-pass 3 mHC (`cos = 0.99997` vs 64K-ctx ref, `19,342/19,342` exact top-1):
+
+| Prompt Length | Mode | Elapsed Time | Prefill Speed |
+|---:|---|---:|---:|
+| `7,062` tok | Warm cache | `6.52 s` | **`1,083.4 tok/s`** |
+| `24,662` tok | Cold NVMe | `22.42 s` | **`1,100.1 tok/s`** |
+| `24,662` tok | Warm cache | `17.28 s` | **`1,427.6 tok/s`** (`+26.0%` vs Wave 18) |
+
+### 1.65 bpw zero-regression verification & speedup (`1M` ctx, Engram ON)
+
+| Metric (`1.65 bpw`, `1M` ctx) | `v0.0.6` (`f5534b5`) | Current (Waves 12A–20C) | Delta |
+|---|---:|---:|---:|
+| Decode `B = 1` (`decode_batch`) | `37.08 ms` (`26.97 tok/s`) | **`36.97 ms` (`27.05 tok/s`)** | `-0.11 ms` |
+| Verify `T = 6` (`verify_tree_slot`) | `66.24 ms` | **`64.71 ms`** | **`-1.53 ms` (`+2.4%`)** |
+| Prefill `4,096` tok (`1M` ctx) | `3,529 ms` (`1,160.6 tok/s`) | **`3,130 ms` (`1,310.4 tok/s`)** | **`+12.9%`** |
+| Prefill `8,192` tok (`1M` ctx) | — | **`5,950 ms` (`1,376.1 tok/s`)** | — |
+| Prefill `16,384` tok (`1M` ctx) | — | **`11,690 ms` (`1,401.1 tok/s`)** | — |
+
 ## Version 0.0.6
 
 Measured on 2026-12-26 with Engram on. **Every number is the best round**, out of 4 for 1.55 bpw and 3 for 1.65 bpw. The test SSD had slow spells: in the 34 requests that ran more than 30% below their best, its reads averaged 41 to 137 ms, against a median of 2 ms in the other 113. Those requests ran at 7 to 35 tok/s, so expect similar drops on a drive that stalls.

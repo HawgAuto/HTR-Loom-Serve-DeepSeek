@@ -94,7 +94,7 @@ Check that `/health` shows `"engram_ready":true`. If the metadata file is missin
 
 ### Running 3.125 bpw (K3Plus SSD-streamed MoE)
 
-`3.125 bpw` (`197.75 GiB` routed MoE) exceeds 128 GB unified memory, so `dsv41-loom-serve` automatically enables two-pool UMA caching (`~95–105 GiB`, 2Q/ARC + `io_uring` `O_DIRECT` + Layer-First Super-Block prefill) when it detects `K3Plus` metadata. First repack the routed experts into Wave32-SoA stripes across 1 or 2 Gen4 NVMe drives:
+`3.125 bpw` (`197.75 GiB` routed MoE) exceeds 128 GB unified memory, so `dsv41-loom-serve` automatically enables two-pool UMA caching (`~95–105 GiB`, EB-Hyp + `io_uring` `O_DIRECT` + Layer-First Super-Block prefill) when it detects `K3Plus` metadata. First repack the routed experts into Wave32-SoA stripes across 1 or 2 Gen4 NVMe drives:
 
 ```bash
 build/dsv41-repack-htr \
@@ -111,7 +111,7 @@ build/dsv41-loom-serve \
   --host 127.0.0.1 --port 8000
 ```
 
-Measured on Strix Halo (2× Gen4 NVMe, `K3P v2` intra-expert 2× NVMe striping at **12.71 GB/s** `O_DIRECT` + fused partial `HrxGraph` decode + streaming-native Tree Speculation + Layer-First Super-Block prefill + live Engram draft prefetch): **24.0 tok/s** unseen C++ (**23.0 tok/s** live HTTP Tree) / **21.4 tok/s** unseen Python / **14.9 tok/s** unseen Prose (`DSpark-5`, `~96%` cache hit), **22.6 tok/s** warm `T=1` ceiling, and **1,268 / 1,216 / 1,296 / 1,325 tok/s** warm Layer-First prefill at 4K / 8K / 16K / 32K. NVMe KV prefix disk caching is opt-in (`--cache-disk-gb 0` default) to avoid unsolicited SSD wear, and requests can be inspected or cancelled via `GET /v1/requests` and `POST /v1/requests/{id}/cancel`.
+Measured on Strix Halo (1M context, 2× Gen4 NVMe, `K3P v2` intra-expert 2× NVMe striping at **13.02 GB/s** `O_DIRECT` + EB-Hyp eviction + `dlc=1` `MALL=NOA` dense decode + 1-graph DSpark-5 + streaming Tree-Shrink DP + Layer-First Super-Block prefill): **29.5 tok/s** avg (**35.35 tok/s** peak; **54.3 tok/s** avg / **74.69 tok/s** peak GPU-only) on settled same-domain C++20 multi-turn coding (**26.6 tok/s** avg / **29.30 tok/s** peak with `<think>` reasoning, **96.2–97.1%** cache hit rate at `103.3 GiB` auto UMA cache, `0` swap), **24.61 tok/s** (`40.63 ms`) warm `T=1` all-hit ceiling, and **1,428 tok/s** warm (**1,100 tok/s** cold NVMe) Layer-First prefill at 24.7K (**1,083 tok/s** at 7.0K). These kernel and runtime improvements also lift `1.65 bpw` 1M-context prefill to **1,310 / 1,376 / 1,401 tok/s** (4K / 8K / 16K) and `Verify T=6` to **64.71 ms**. NVMe KV prefix disk caching is opt-in (`--cache-disk-gb 0` default) to avoid unsolicited SSD wear, and requests can be inspected or cancelled via `GET /v1/requests` and `POST /v1/requests/{id}/cancel`.
 
 ## Build from source
 
