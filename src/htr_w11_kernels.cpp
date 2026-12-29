@@ -699,6 +699,12 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
     (void)mod_rht_.get_export("htr_w11_rht128_multi_su_2_bf16_to_f16");
     (void)mod_rht_.get_export("htr_w11_rht128_multi_su_3_bf16_to_f16");
     has_multi_su_f16_ = true;
+    try {
+      (void)mod_rht_.get_export("htr_w11_swiglu_rht128_f16");
+      has_swiglu_rht128_f16_ = true;
+    } catch (...) {
+      has_swiglu_rht128_f16_ = false;
+    }
   } catch (...) { has_multi_su_f16_ = false; }
   (void)mod_dense_.get_export("htr_w11_qraw_wmma_t128_iu8_k16");
   (void)mod_dense_.get_export("htr_w11_qraw_wmma_t128_iu8_k20");
@@ -2388,6 +2394,24 @@ bool HtrW11Kernels::prefill_uses_int8() const { return iu8_dense_enabled() || iu
 
 bool HtrW11Kernels::use_iu8_dense() const {
   return iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ && !force_f16_woa8_;
+}
+
+void HtrW11Kernels::swiglu_rht128_f16(const htr::HrxContext& ctx,
+                                      const htr::HrxBuffer& out_f16,
+                                      const htr::HrxBuffer& gate_f32,
+                                      const htr::HrxBuffer& up_f32,
+                                      const htr::HrxBuffer& su,
+                                      int T, int N, float limit) const {
+  if (!ready_ || !has_swiglu_rht128_f16_ || T <= 0 || (N % 128) != 0) {
+    throw std::runtime_error("HtrW11Kernels::swiglu_rht128_f16: unsupported state/shape");
+  }
+  uint32_t lim_bits = 0;
+  std::memcpy(&lim_bits, &limit, sizeof(lim_bits));
+  struct __attribute__((packed)) C { int32_t N; uint32_t limit_bits; } c{N, lim_bits};
+  hrx_buffer_ref_t refs[4] = {gate_f32.ref(), up_f32.ref(), su.ref(), out_f16.ref()};
+  ctx.dispatch(mod_rht_, "htr_w11_swiglu_rht128_f16",
+               static_cast<uint32_t>(((N / 128) + 7) / 8), static_cast<uint32_t>(T), 1u,
+               refs, 4, &c, sizeof(c), 256u, 1u, 1u);
 }
 
 void HtrW11Kernels::rht128_multi_su_2_f16(const htr::HrxContext& ctx,

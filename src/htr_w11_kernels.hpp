@@ -173,11 +173,19 @@ class HtrW11Kernels {
 
 
   bool has_multi_su_f16() const { return has_multi_su_f16_; }
+  bool has_swiglu_rht128_f16() const { return has_swiglu_rht128_f16_; }
   void rht128_multi_su_2_f16(const htr::HrxContext& ctx,
                              const htr::HrxBuffer& x_bf16, size_t x_off,
                              const htr::HrxBuffer& su0, const htr::HrxBuffer& out0, size_t out0_off,
                              const htr::HrxBuffer& su1, const htr::HrxBuffer& out1, size_t out1_off,
                              int T, int N) const;
+  void swiglu_rht128_f16(const htr::HrxContext& ctx,
+                         const htr::HrxBuffer& out_f16,
+                         const htr::HrxBuffer& gate_f32,
+                         const htr::HrxBuffer& up_f32,
+                         const htr::HrxBuffer& su,
+                         int T, int N, float limit) const;
+
   void rht128_multi_su_3_f16(const htr::HrxContext& ctx,
                              const htr::HrxBuffer& x_bf16, size_t x_off,
                              const htr::HrxBuffer& su0, const htr::HrxBuffer& out0, size_t out0_off,
@@ -414,6 +422,7 @@ class HtrW11Kernels {
   bool woa8_ready_ = false;
   bool has_woa8_inv_rope_ = false;
   bool has_multi_su_f16_ = false;
+  bool has_swiglu_rht128_f16_ = false;
   bool moe_sk_ready_ = false;
   bool has_soa_moe_ = false;
   bool has_soa_moe_dedup_ = false;

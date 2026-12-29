@@ -1597,8 +1597,15 @@ void Dsv41Engine::ensure_graphs_slot0() {
             } else {
               htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
               htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
-              ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
-              htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
+              static const bool no_swiglu_rht = env_flag_enabled("DSV41_NO_SWIGLU_RHT");
+              if (!no_swiglu_rht && htr_.has_swiglu_rht128_f16() && T < 128 &&
+                  lw.sh_w2.is_soa && (lw.sh_w2.k4 == 20 || lw.sh_w2.k4 == 16)) {
+                htr_.swiglu_rht128_f16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, lw.sh_w2.su, T, INTER, Config::SWIGLU_LIMIT);
+                htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, T, false);
+              } else {
+                ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
+                htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
+              }
             }
           } else {
             htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
@@ -1706,8 +1713,15 @@ void Dsv41Engine::ensure_graphs_slot0() {
             htr_.dense_linear_prequant_f16(*ctx_, sh_up, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
             if (side_by_side) htr_.swap_partial();
             ctx_->graph_lane(3, {1, 2});
-            ops_.swiglu_bf16(*ctx_, sh_mid, sh_gate, sh_up, nullptr, T, INTER, Config::SWIGLU_LIMIT);
-            htr_.dense_linear(*ctx_, b_ffn_acc_, 0, sh_mid, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
+            static const bool no_swiglu_rht_p = env_flag_enabled("DSV41_NO_SWIGLU_RHT");
+            if (!no_swiglu_rht_p && htr_.has_swiglu_rht128_f16() && T < 128 &&
+                lw.sh_w2.is_soa && (lw.sh_w2.k4 == 20 || lw.sh_w2.k4 == 16)) {
+              htr_.swiglu_rht128_f16(*ctx_, sh_mid, sh_gate, sh_up, lw.sh_w2.su, T, INTER, Config::SWIGLU_LIMIT);
+              htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, sh_mid, 0, lw.sh_w2, T, false);
+            } else {
+              ops_.swiglu_bf16(*ctx_, sh_mid, sh_gate, sh_up, nullptr, T, INTER, Config::SWIGLU_LIMIT);
+              htr_.dense_linear(*ctx_, b_ffn_acc_, 0, sh_mid, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
+            }
           }
         } else {
           htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
@@ -5706,8 +5720,15 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
                                    lw.moe.w13.su, b_moe_xrot_, 0, total_T, D);
         htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, total_T, false);
         htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, total_T, false);
-        ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER, Config::SWIGLU_LIMIT);
-        htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, total_T, false);
+        static const bool no_swiglu_rht_vb = env_flag_enabled("DSV41_NO_SWIGLU_RHT");
+        if (!no_swiglu_rht_vb && htr_.has_swiglu_rht128_f16() && total_T < 128 &&
+            lw.sh_w2.is_soa && (lw.sh_w2.k4 == 20 || lw.sh_w2.k4 == 16)) {
+          htr_.swiglu_rht128_f16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, lw.sh_w2.su, total_T, INTER, Config::SWIGLU_LIMIT);
+          htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, total_T, false);
+        } else {
+          ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, total_T, INTER, Config::SWIGLU_LIMIT);
+          htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, total_T, false);
+        }
       } else {
         htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, total_T, false);
         htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, total_T, false);
