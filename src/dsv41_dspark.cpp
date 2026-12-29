@@ -28,6 +28,9 @@ inline constexpr const char* kSymDsparkAttn =
 inline constexpr const char* kSymMhcPreOnly = "k_mhc_pre_only";
 inline constexpr const char* kSymMarkovAddStep = "k_dspark_markov_add_step";
 inline constexpr const char* kSymMarkovAddStepQ4 = "k_dspark_markov_add_step_q4";
+inline constexpr const char* kSymMarkovAddStepQ4V2 = "k_dspark_markov_add_step_q4_v2";
+inline constexpr const char* kSymKvNormRopeMeta = "k_dspark_kv_norm_rope_meta";
+inline constexpr const char* kSymDsparkAttnRopeBf16 = "k_dspark_attn_rope_bf16";
 inline constexpr const char* kSymPickConfStep = "k_dspark_pick_conf_step";
 inline constexpr const char* kSymCandidates = "k_dspark_candidates";
 inline constexpr const char* kSymTop8Step = "k_dspark_top8_step";
@@ -234,6 +237,19 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   if (use_markov_q4_) {
     try { (void)mod_ops_.get_export(kSymMarkovAddStepQ4); } catch (...) { use_markov_q4_ = false; }
   }
+  use_markov_q4_v2_ = use_markov_q4_ && !env_flag("DSV41_NO_DSPARK_MKV_V2");
+  if (use_markov_q4_v2_) {
+    try { (void)mod_ops_.get_export(kSymMarkovAddStepQ4V2); } catch (...) { use_markov_q4_v2_ = false; }
+  }
+  has_single_graph_ops_ = !env_flag("DSV41_NO_DSPARK_SINGLE_GRAPH");
+  if (has_single_graph_ops_) {
+    try {
+      (void)mod_ops_.get_export(kSymKvNormRopeMeta);
+      (void)mod_ops_.get_export(kSymDsparkAttnRopeBf16);
+    } catch (...) {
+      has_single_graph_ops_ = false;
+    }
+  }
   (void)mod_ops_.get_export(kSymPickConfStep);
   (void)mod_ops_.get_export(kSymCandidates);
   (void)mod_ops_.get_export(kSymTop8Step);
@@ -287,6 +303,8 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   };
 
   win_kv_.resize(static_cast<size_t>(max_seqs_));
+  single_graphs_.clear();
+  single_graphs_.resize(static_cast<size_t>(max_seqs_));
   slot_pos_.assign(static_cast<size_t>(max_seqs_), 0);
   oov_hist_.assign(static_cast<size_t>(max_seqs_), 0u);
   oov_mode_.assign(static_cast<size_t>(max_seqs_), 0u);
@@ -936,6 +954,70 @@ bool Dsv41DSpark::run_backbone_and_head(const htr::HrxContext& ctx,
     }
   };
 
+  const bool use_single_graph = use_graph && has_single_graph_ops_ && mod_fast_loaded_ &&
+                                n == 1 && !(carry_bf16_ && carry_alpha_ > 0.0f) &&
+                                active_layers_ >= 1 && active_layers_ <= 3 &&
+                                jobs[0].slot >= 0 && jobs[0].slot < max_seqs_;
+  if (use_single_graph) {
+    auto& sg = single_graphs_[static_cast<size_t>(jobs[0].slot)][static_cast<size_t>(mslot)][static_cast<size_t>(take)];
+    if (!sg.ready || sg.fused_mhc != use_fused_mhc || sg.frspec_mode != use_frspec ||
+        sg.active_layers != active_layers_ || sg.cos0_handle != cos0.handle()) {
+      const auto& meta_buf = b_draft_meta_[static_cast<size_t>(mslot)];
+      sg.g.begin(ctx.gpu());
+      {
+        DsparkCaptureGuard cg(ctx, &sg.g);
+        emit_seed_mtp_h(0);
+        for (int dl = 0; dl < active_layers_; ++dl) {
+          const auto& lw = ds.layers[static_cast<size_t>(dl)];
+          const bool mhc_ready = (dl > 0) && use_fused_mhc;
+          const bool fuse_next = (dl + 1 < active_layers_) && use_fused_mhc;
+          if (!mhc_ready) {
+            ops.mhc_mixes_part(ctx, b_mhc_pmix_, b_mhc_pss_, b_mtp_h_, lw.hc_attn_fn, rows, D);
+            ops.mhc_sinkhorn_finish(ctx, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                                    b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
+                                    rows, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+          }
+          const auto& prev_pre = (dl == 0) ? b_mhc_id_pre_ : b_mhc_pre_;
+          ops.mhc_pre_rmsnorm(ctx, b_x_, b_mtp_h_, prev_pre, lw.attn_norm, rows, D, Config::RMS_EPS);
+          htr.dense_linear(ctx, b_qr_, 0, b_x_, 0, lw.wq_a, b_htr_sx_, b_htr_sy_, rows, true);
+          ops.rmsnorm(ctx, b_qr_, 0, b_qr_, 0, lw.q_norm, rows, QLR, Config::RMS_EPS);
+          htr.dense_linear(ctx, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_htr_sy_, rows, true);
+          htr.dense_linear(ctx, b_kv_, 0, b_x_, 0, lw.wkv, b_htr_sx_, b_htr_sy_, rows, true);
+          {
+            hrx_buffer_ref_t krefs[4] = {b_kv_.ref(), lw.kv_norm.ref(), cos0.ref(), meta_buf.ref()};
+            struct __attribute__((packed)) KC { int32_t D, rope_dim; float eps; } kc{HD, Config::ROPE_DIM, Config::RMS_EPS};
+            ctx.dispatch(mod_ops_, kSymKvNormRopeMeta, static_cast<uint32_t>(B), 1u, 1u,
+                         krefs, 4, &kc, sizeof(kc), 256u, 1u, 1u);
+          }
+          {
+            hrx_buffer_ref_t arefs[7] = {
+                b_attn_o_.ref(), b_q_.ref(),
+                win_kv_[static_cast<size_t>(jobs[0].slot)][static_cast<size_t>(dl)].ref(),
+                b_kv_.ref(), lw.attn_sink.ref(), cos0.ref(), meta_buf.ref(),
+            };
+            struct __attribute__((packed)) AC {
+              int32_t win_size, block_size, H, D, rope_dim;
+              float scale;
+            } ac{Config::SLIDING_WINDOW, B, H, HD, Config::ROPE_DIM, attn_scale};
+            ctx.dispatch(mod_ops_, kSymDsparkAttnRopeBf16,
+                         static_cast<uint32_t>(H), static_cast<uint32_t>(B), 1u,
+                         arefs, 7, &ac, sizeof(ac), 32u, 1u, 1u);
+          }
+          emit_post_attn_ffn(dl, fuse_next);
+        }
+        emit_final_head(take);
+      }
+      sg.g.instantiate(ctx.compute_queue());
+      sg.fused_mhc = use_fused_mhc;
+      sg.frspec_mode = use_frspec;
+      sg.active_layers = active_layers_;
+      sg.cos0_handle = cos0.handle();
+      sg.ready = true;
+    }
+    sg.g.launch(ctx.stream());
+    return use_frspec;
+  }
+
   for (int b = 0; b < n; ++b) emit_seed_mtp_h(b);
   if (use_graph && active_layers_ >= 1 && active_layers_ <= 3) {
     DraftGraphs& gs = graphs_[static_cast<size_t>(n - 1)];
@@ -1135,7 +1217,12 @@ void Dsv41DSpark::dispatch_markov_add(const htr::HrxContext& ctx, const Dsv41DSp
   if (use_markov_q4_) {
     hrx_buffer_ref_t refs[6] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), b_mkv_full_q4_.ref(),
                                 b_mkv_full_q4s_.ref(), b_mtp_toks_.ref(), b_row_max_.ref()};
-    ctx.dispatch(mod_ops_, kSymMarkovAddStepQ4, cdiv(Config::VOCAB_SIZE, 16), 1, 1, refs, 6, &c, sizeof(c), 256, 1, 1);
+    if (use_markov_q4_v2_ && mask == 1) {
+      struct __attribute__((packed)) C2 { int32_t step, rows, V; } c2{step, rows, Config::VOCAB_SIZE};
+      ctx.dispatch(mod_ops_, kSymMarkovAddStepQ4V2, cdiv(Config::VOCAB_SIZE, 128), 1, 1, refs, 6, &c2, sizeof(c2), 256, 1, 1);
+    } else {
+      ctx.dispatch(mod_ops_, kSymMarkovAddStepQ4, cdiv(Config::VOCAB_SIZE, 16), 1, 1, refs, 6, &c, sizeof(c), 256, 1, 1);
+    }
   } else {
     hrx_buffer_ref_t refs[6] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), b_mkv_q8_.ref(), b_mkv_scale_.ref(),
                                 b_mtp_toks_.ref(), b_row_max_.ref()};

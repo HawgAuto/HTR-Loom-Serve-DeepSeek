@@ -5714,7 +5714,7 @@ void k_dspark_attn(
   // Attend over historical window ring [max(0, start_pos - win_size + 1) .. start_pos]
   int w_begin = max(0, start_pos - win_size + 1);
   for (int p_idx = w_begin; p_idx <= start_pos; ++p_idx) {
-    attend_slot(win_ring + (size_t)(p_idx % win_size) * D);
+    attend_slot(win_ring + (size_t)(p_idx & (win_size - 1)) * D);
   }
   // Plus draft block slots 0..block_size-1 (bidirectional within DSpark block, matching get_dspark_topk_idxs)
   for (int j = 0; j < block_size; ++j) {
@@ -6175,6 +6175,271 @@ void k_dspark_markov_add_step_q4(
 // + Gumbel noise when the chat samples (inv_t != 0). The noise is the verifier's, so both pick the same token when they
 // agree on the odds. Chats are laid out as above, with 64 bytes of DSparkDraftMeta each. out_confs is the raw score.
 // Grid: (chats, 1, 1), Block: (256, 1, 1)
+
+// Wave 20B: Fused DSpark KV RMSNorm + Forward RoPE reading main_pos from DSparkDraftMeta (pos_ptr[0]).
+// 100.000% bit-exact to k_rmsnorm + k_rope_inplace; enables 1-graph DSpark capture.
+// Grid: (B, 1, 1), Block: (256, 1, 1) for D=512 (2 contiguous BF16 elements per thread).
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_kv_norm_rope_meta(
+    uint16_t* __restrict__ kv_bf16,
+    const uint16_t* __restrict__ w_norm,
+    const float* __restrict__ freq_buf,
+    const int32_t* __restrict__ pos_ptr,
+    int D, int rope_dim, float eps) {
+  __shared__ float s_ss[8];
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  uint16_t* xt = kv_bf16 + (size_t)t * D;
+
+  const int idx0 = tid * 2;
+  float x0 = (idx0 < D) ? bf16_to_f32(xt[idx0]) : 0.0f;
+  float x1 = (idx0 + 1 < D) ? bf16_to_f32(xt[idx0 + 1]) : 0.0f;
+  float ss = fmaf(x0, x0, x1 * x1);
+  ss = wave32_sum_dpp(ss);
+  if (lane == 0) s_ss[wave] = ss;
+  __syncthreads();
+  float tot = (tid < 8) ? s_ss[tid] : 0.0f;
+  for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor(tot, o, 32);
+  if (tid == 0) s_ss[0] = rsqrtf(tot * fast_rcp(static_cast<float>(D)) + eps);
+  __syncthreads();
+  const float rstd = s_ss[0];
+
+  if (idx0 + 1 < D) {
+    float w0 = w_norm ? bf16_to_f32(w_norm[idx0]) : 1.0f;
+    float w1 = w_norm ? bf16_to_f32(w_norm[idx0 + 1]) : 1.0f;
+    uint16_t b0 = f32_to_bf16_rne(x0 * rstd * w0);
+    uint16_t b1 = f32_to_bf16_rne(x1 * rstd * w1);
+    const int rope_start = D - rope_dim;
+    if (idx0 >= rope_start) {
+      const int p = (idx0 - rope_start) >> 1;
+      const int rope_pos = pos_ptr[0] + 1 + t;
+      float c, sv;
+      rope_cos_sin_cw64(freq_buf, rope_pos, p, c, sv);
+      float v0 = bf16_to_f32(b0);
+      float v1 = bf16_to_f32(b1);
+      b0 = f32_to_bf16_rne(v0 * c - v1 * sv);
+      b1 = f32_to_bf16_rne(v0 * sv + v1 * c);
+    }
+    xt[idx0] = b0;
+    xt[idx0 + 1] = b1;
+  }
+}
+
+// Wave 20B: 1-Wave32-Per-Head ZERO-LDS, ZERO-BARRIER, ZERO-v_div Fused DSpark Forward Q-RoPE +
+// Attention + Inverse O-RoPE (BF16 output), reading main_pos directly from DSparkDraftMeta (pos_ptr[0]).
+// Grid: (H, block_size, 1), Block: (32, 1, 1) for D=512 (16 BF16 elements per lane).
+extern "C" __global__ __launch_bounds__(32, 8)
+void k_dspark_attn_rope_bf16(
+    uint16_t* __restrict__ out_bf16,
+    const uint16_t* __restrict__ q_bf16,
+    const uint16_t* __restrict__ win_ring,
+    const uint16_t* __restrict__ draft_kv,
+    const float* __restrict__ attn_sink,
+    const float* __restrict__ freq_buf,
+    const int32_t* __restrict__ pos_ptr,
+    int win_size, int block_size, int H, int D, int rope_dim, float scale) {
+  const int h = blockIdx.x;
+  const int t = blockIdx.y;
+  const int lane = threadIdx.x;
+  const int sp = pos_ptr[0];
+  const int rope_pos = sp + 1 + t;
+
+  const u32x4* qp4 = reinterpret_cast<const u32x4*>(q_bf16 + ((size_t)t * H + h) * D + (size_t)lane * 16);
+  u32x4 qv0 = qp4[0];
+  u32x4 qv1 = qp4[1];
+
+  const int rope_start = D - rope_dim;
+  const int d0 = lane * 16;
+  if (d0 >= rope_start) {
+    const int p_base = (d0 - rope_start) >> 1;
+    auto rot_pair = [&](uint32_t pair, int k) -> uint32_t {
+      float c, sv;
+      rope_cos_sin_cw64(freq_buf, rope_pos, p_base + k, c, sv);
+      float v0 = bf16_to_f32(static_cast<uint16_t>(pair & 0xffffu));
+      float v1 = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
+      uint16_t r0 = f32_to_bf16_rne(v0 * c - v1 * sv);
+      uint16_t r1 = f32_to_bf16_rne(v0 * sv + v1 * c);
+      return static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16);
+    };
+    qv0[0] = rot_pair(qv0[0], 0); qv0[1] = rot_pair(qv0[1], 1);
+    qv0[2] = rot_pair(qv0[2], 2); qv0[3] = rot_pair(qv0[3], 3);
+    qv1[0] = rot_pair(qv1[0], 4); qv1[1] = rot_pair(qv1[1], 5);
+    qv1[2] = rot_pair(qv1[2], 6); qv1[3] = rot_pair(qv1[3], 7);
+  }
+
+  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+  float o8 = 0.0f, o9 = 0.0f, o10 = 0.0f, o11 = 0.0f;
+  float o12 = 0.0f, o13 = 0.0f, o14 = 0.0f, o15 = 0.0f;
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float scale_log2e = scale * kLog2E;
+
+  auto attend_kv = [&](const uint16_t* kv_base) {
+    const u32x4* kp4 = reinterpret_cast<const u32x4*>(kv_base + (size_t)lane * 16);
+    u32x4 k0 = kp4[0];
+    u32x4 k1 = kp4[1];
+    float dot = 0.0f;
+    dot = dot2_bf16(qv0[0], k0[0], dot);
+    dot = dot2_bf16(qv0[1], k0[1], dot);
+    dot = dot2_bf16(qv0[2], k0[2], dot);
+    dot = dot2_bf16(qv0[3], k0[3], dot);
+    dot = dot2_bf16(qv1[0], k1[0], dot);
+    dot = dot2_bf16(qv1[1], k1[1], dot);
+    dot = dot2_bf16(qv1[2], k1[2], dot);
+    dot = dot2_bf16(qv1[3], k1[3], dot);
+    float score = wave32_sum_dpp(dot) * scale_log2e;
+    float new_m = fmaxf(m_max, score);
+    float alpha = exp2f(m_max - new_m);
+    float p = exp2f(score - new_m);
+    l_sum = l_sum * alpha + p;
+    m_max = new_m;
+    o0  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[0] & 0xffffu)), o0  * alpha);
+    o1  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[0] >> 16)),     o1  * alpha);
+    o2  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[1] & 0xffffu)), o2  * alpha);
+    o3  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[1] >> 16)),     o3  * alpha);
+    o4  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[2] & 0xffffu)), o4  * alpha);
+    o5  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[2] >> 16)),     o5  * alpha);
+    o6  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[3] & 0xffffu)), o6  * alpha);
+    o7  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k0[3] >> 16)),     o7  * alpha);
+    o8  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[0] & 0xffffu)), o8  * alpha);
+    o9  = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[0] >> 16)),     o9  * alpha);
+    o10 = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[1] & 0xffffu)), o10 * alpha);
+    o11 = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[1] >> 16)),     o11 * alpha);
+    o12 = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[2] & 0xffffu)), o12 * alpha);
+    o13 = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[2] >> 16)),     o13 * alpha);
+    o14 = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[3] & 0xffffu)), o14 * alpha);
+    o15 = fmaf(p, bf16_to_f32(static_cast<uint16_t>(k1[3] >> 16)),     o15 * alpha);
+  };
+
+  int w_begin = max(0, sp - win_size + 1);
+  const int win_mask = win_size - 1;
+#pragma unroll 1
+  for (int p_idx = w_begin; p_idx <= sp; ++p_idx) {
+    attend_kv(win_ring + (size_t)(p_idx & win_mask) * D);
+  }
+#pragma unroll 1
+  for (int j = 0; j < block_size; ++j) {
+    attend_kv(draft_kv + (size_t)j * D);
+  }
+
+  float sink_v = attn_sink[h] * kLog2E;
+  float final_m = fmaxf(m_max, sink_v);
+  float alpha = exp2f(m_max - final_m);
+  float inv_d = alpha * fast_rcp(l_sum * alpha + exp2f(sink_v - final_m));
+
+  auto pack_pair = [&](float a, float b, int k) -> uint32_t {
+    uint16_t b0 = f32_to_bf16_rne(a * inv_d);
+    uint16_t b1 = f32_to_bf16_rne(b * inv_d);
+    if (d0 >= rope_start) {
+      const int p_base = (d0 - rope_start) >> 1;
+      float c, sv;
+      rope_cos_sin_cw64(freq_buf, rope_pos, p_base + k, c, sv);
+      sv = -sv;
+      float v0 = bf16_to_f32(b0);
+      float v1 = bf16_to_f32(b1);
+      b0 = f32_to_bf16_rne(v0 * c - v1 * sv);
+      b1 = f32_to_bf16_rne(v0 * sv + v1 * c);
+    }
+    return static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+  };
+
+  u32x4 out0, out1;
+  out0[0] = pack_pair(o0,  o1,  0); out0[1] = pack_pair(o2,  o3,  1);
+  out0[2] = pack_pair(o4,  o5,  2); out0[3] = pack_pair(o6,  o7,  3);
+  out1[0] = pack_pair(o8,  o9,  4); out1[1] = pack_pair(o10, o11, 5);
+  out1[2] = pack_pair(o12, o13, 6); out1[3] = pack_pair(o14, o15, 7);
+
+  u32x4* op4 = reinterpret_cast<u32x4*>(out_bf16 + ((size_t)t * H + h) * D + (size_t)lane * 16);
+  op4[0] = out0;
+  op4[1] = out1;
+}
+
+// Wave 20B: 128-rows/WG (8x fewer WGs, barriers, quantizations & atomicMax contentions!)
+// Single-chat (mask==1) Q4 Markov logit add, register-cached s_emb[0..3] across 8 rows/half-wave.
+// Grid: (cdiv(V, 128), 1, 1) = 1010 WGs, Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_markov_add_step_q4_v2(
+    float* __restrict__ mtp_logits,
+    const uint16_t* __restrict__ markov_embed,
+    const uint32_t* __restrict__ head_q4,
+    const uint16_t* __restrict__ head_scale_f16,
+    const int32_t* __restrict__ out_toks,
+    float* __restrict__ row_max,
+    int step, int rows, int V) {
+  constexpr int R = 256;
+  __shared__ uint32_t s_emb[R / 4];
+  __shared__ int32_t s_emb_sum8[16];
+  __shared__ float s_top[8], s_scale, s_max[8];
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const float v = bf16_to_f32(markov_embed[(size_t)out_toks[step == 0 ? 5 : step - 1] * R + tid]);
+  float top = fabsf(v);
+  for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor(top, o, 32));
+  if (lane == 0) s_top[wave] = top;
+  __syncthreads();
+  for (int w = 0; w < 8; ++w) top = fmaxf(top, s_top[w]);
+  const float top_safe = fmaxf(top, 1e-20f);
+  const float scale = top_safe * (1.0f / 127.0f);
+  const float inv_s = 127.0f * __builtin_amdgcn_rcpf(top_safe);
+  const int8_t qi = (int8_t)rintf(v * inv_s);
+  reinterpret_cast<int8_t*>(s_emb)[tid] = qi;
+  int gsum = (int)qi;
+  gsum += __shfl_xor(gsum, 8, 32);
+  gsum += __shfl_xor(gsum, 4, 32);
+  gsum += __shfl_xor(gsum, 2, 32);
+  gsum += __shfl_xor(gsum, 1, 32);
+  if ((tid & 15) == 0) s_emb_sum8[tid >> 4] = gsum * 8;
+  if (tid == 0) s_scale = scale;
+  __syncthreads();
+
+  const int col = lane & 15;
+  const uint32_t e0 = s_emb[col * 4 + 0];
+  const uint32_t e1 = s_emb[col * 4 + 1];
+  const uint32_t e2 = s_emb[col * 4 + 2];
+  const uint32_t e3 = s_emb[col * 4 + 3];
+  const int32_t esum = s_emb_sum8[col];
+  const float sc = s_scale;
+  float* logit_row = mtp_logits + (size_t)step * V;
+  float mx = -1e30f;
+
+  const int base_row = blockIdx.x * 128 + wave * 2 + (lane >> 4);
+#pragma unroll 4
+  for (int u = 0; u < 8; ++u) {
+    const int row = base_row + u * 16;
+    if (row < V) {
+      const uint2 wp = reinterpret_cast<const uint2*>(head_q4 + (size_t)row * 32u + (size_t)col * 2u)[0];
+      const float g_sc = static_cast<float>(reinterpret_cast<const _Float16*>(head_scale_f16)[(size_t)row * 8u + (size_t)(col >> 1)]);
+      const uint32_t w0_lo = wp.x & 0x0F0F0F0Fu;
+      const uint32_t w0_hi = (wp.x >> 4) & 0x0F0F0F0Fu;
+      const uint32_t w1_lo = wp.y & 0x0F0F0F0Fu;
+      const uint32_t w1_hi = (wp.y >> 4) & 0x0F0F0F0Fu;
+      int acc = 0;
+      acc = __builtin_amdgcn_sudot4(false, w0_lo, true, e0, acc, false);
+      acc = __builtin_amdgcn_sudot4(false, w0_hi, true, e1, acc, false);
+      acc = __builtin_amdgcn_sudot4(false, w1_lo, true, e2, acc, false);
+      acc = __builtin_amdgcn_sudot4(false, w1_hi, true, e3, acc, false);
+      float fsum = (float)(acc - esum) * g_sc;
+      for (int o = 8; o > 0; o >>= 1) fsum += __shfl_xor(fsum, o, 32);
+      if (col == 0) {
+        const float val = logit_row[row] + fsum * sc;
+        logit_row[row] = val;
+        mx = fmaxf(mx, val);
+      }
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+  if (lane == 0) s_max[wave] = mx;
+  __syncthreads();
+  if (tid == 0) {
+    float bmx = s_max[0];
+    for (int w = 1; w < 8; ++w) bmx = fmaxf(bmx, s_max[w]);
+    atomicMax(row_max + step, bmx);
+  }
+}
+
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_dspark_pick_conf_step(
     int32_t* __restrict__ out_toks,

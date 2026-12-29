@@ -260,6 +260,8 @@ class Dsv41DSpark {
   htr::HrxBuffer b_mkv_full_q4_;   // U32  [VOCAB_SIZE, 32] Full-vocab MALL-resident Q4 Markov head (16.55 MiB)
   htr::HrxBuffer b_mkv_full_q4s_;  // F16  [VOCAB_SIZE, 8]  g32 scales (2.07 MiB)
   bool use_markov_q4_ = false;
+  bool use_markov_q4_v2_ = false;
+  bool has_single_graph_ops_ = false;
   htr::HrxBuffer b_row_max_;       // F32  [5] highest logit after the Markov head, chat 0
   htr::HrxBuffer b_cand_;          // I32  [VOCAB_SIZE] tokens worth a look
   htr::HrxBuffer b_cand_count_;    // I32  [5]
@@ -285,6 +287,17 @@ class Dsv41DSpark {
     std::array<bool, Config::DSPARK_BLOCK_SIZE + 1> post_ready{};
   };
   std::array<DraftGraphs, kMaxDraftChats> graphs_;
+
+  // Wave 20B: Single-graph capture for n==1 (seed + all 3 layers + fused RoPE/Attn + lm_head in 1 launch).
+  struct SingleDraftGraph {
+    bool ready = false;
+    bool fused_mhc = false;
+    bool frspec_mode = false;
+    int active_layers = 0;
+    hrx_buffer_t cos0_handle = nullptr;
+    htr::HrxGraph g;
+  };
+  std::vector<std::array<std::array<SingleDraftGraph, Config::DSPARK_BLOCK_SIZE + 1>, 2>> single_graphs_;
 
   bool run_backbone_and_head(const htr::HrxContext& ctx,
                              const Dsv41OpsHrx& ops,
