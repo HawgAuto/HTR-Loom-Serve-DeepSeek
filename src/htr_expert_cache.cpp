@@ -102,7 +102,7 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
     }
     K3pIndexHeader hdr{};
     pread_exact_ec(ifd, &hdr, sizeof(hdr), 0, idx_path);
-    if (std::memcmp(hdr.magic, "HTRK3P01", 8) != 0 || (hdr.version != 1 && hdr.version != 2)) {
+    if (std::memcmp(hdr.magic, "HTRK3P01", 8) != 0 || (hdr.version != 1 && hdr.version != 2 && hdr.version != 3)) {
       ::close(ifd);
       throw std::runtime_error("HtrExpertCache: invalid k3p_index.bin header in " + idx_path);
     }
@@ -155,7 +155,7 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
         if (!rec.valid || rec.stripe >= hdr.num_stripes) continue;
         DiskLoc loc;
         loc.pool_id = rec.pool_id;
-        if (hdr.version == 2 && hdr.num_stripes >= 2) {
+        if ((hdr.version == 2 || hdr.version == 3) && hdr.num_stripes >= 2) {
           loc.intra_striped = true;
           loc.fd = (rec.pool_id == 0) ? fd_a[0] : fd_b[0];
           loc.fixed_idx = (rec.pool_id == 0) ? fidx_a[0] : fidx_b[0];
@@ -163,8 +163,22 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
           loc.fd2 = (rec.pool_id == 0) ? fd_a[1] : fd_b[1];
           loc.fixed_idx2 = (rec.pool_id == 0) ? fidx_a[1] : fidx_b[1];
           loc.drive_id2 = (rec.pool_id == 0) ? drv_a[1] : drv_b[1];
-          loc.w13_file_off = rec.file_off;
-          loc.w2_file_off = rec.file_off + (rec.w13_bytes / 2u);
+          const uint64_t w0 = (hdr.version == 3 && hdr.stripe_weights[0] > 0) ? hdr.stripe_weights[0] : 1u;
+          const uint64_t w1 = (hdr.version == 3 && hdr.stripe_weights[1] > 0) ? hdr.stripe_weights[1] : 1u;
+          const uint64_t wsum = w0 + w1;
+          const uint32_t w13_s0 = static_cast<uint32_t>((static_cast<uint64_t>(rec.w13_bytes) * w0 / wsum) & ~4095ull);
+          const uint32_t w2_s0  = static_cast<uint32_t>((static_cast<uint64_t>(rec.w2_bytes)  * w0 / wsum) & ~4095ull);
+          const uint32_t w13_s1 = rec.w13_bytes - w13_s0;
+          const uint32_t w2_s1  = rec.w2_bytes  - w2_s0;
+          const uint64_t stride0 = static_cast<uint64_t>(w13_s0) + static_cast<uint64_t>(w2_s0);
+          const uint64_t stride1 = static_cast<uint64_t>(w13_s1) + static_cast<uint64_t>(w2_s1);
+          const uint64_t slot_idx = stride0 ? (rec.file_off / stride0) : 0u;
+          loc.w13_s0_bytes = w13_s0;
+          loc.w2_s0_bytes  = w2_s0;
+          loc.w13_file_off  = rec.file_off;
+          loc.w2_file_off   = rec.file_off + w13_s0;
+          loc.w13_file_off2 = slot_idx * stride1;
+          loc.w2_file_off2  = loc.w13_file_off2 + w13_s1;
         } else {
           loc.fd = (rec.pool_id == 0) ? fd_a[rec.stripe] : fd_b[rec.stripe];
           loc.fixed_idx = (rec.pool_id == 0) ? fidx_a[rec.stripe] : fidx_b[rec.stripe];
@@ -620,10 +634,20 @@ void HtrExpertCache::build_pieces_locked(int slot_id, int expert_id, int /*layer
 
   if (!loc.is_raw_safetensors) {
     if (loc.intra_striped && loc.fd2 >= 0) {
-      // Intra-expert 2x NVMe RAID0 striping: split BOTH w13 and w2 50/50 across both NVMe drives simultaneously!
-      // Cuts single-miss wall-clock latency in half (~2.6 ms -> ~1.2-1.3 ms)!
-      const uint32_t h13 = loc.w13_bytes / 2u;
-      const uint32_t h2  = loc.w2_bytes / 2u;
+      // Intra-expert 2x NVMe RAID0 striping (50/50 v2 or weighted v3 e.g. 3:5):
+      // Sub-chunk into <=1 MiB SQEs (matches NVMe max_sectors_kb=512 parallelism) and interleave
+      // stripe 0 and stripe 1 pieces so both drives engage simultaneously on the first SQE!
+      static const uint32_t io_chunk_bytes = []() -> uint32_t {
+        const char* e = std::getenv("DSV41_IO_CHUNK_KB");
+        if (!e || !*e) return 1024u * 1024u;
+        int kb = std::atoi(e);
+        if (kb <= 0) return 0u;
+        return static_cast<uint32_t>(std::max(64, kb)) * 1024u;
+      }();
+      const uint32_t s0_13 = loc.w13_s0_bytes ? loc.w13_s0_bytes : (loc.w13_bytes / 2u);
+      const uint32_t s1_13 = loc.w13_bytes - s0_13;
+      const uint32_t s0_2  = loc.w2_s0_bytes ? loc.w2_s0_bytes : (loc.w2_bytes / 2u);
+      const uint32_t s1_2  = loc.w2_bytes - s0_2;
       auto push_pc = [&](int fd, int fidx, int drv, uint64_t foff, uint32_t len, uint8_t* dst, uint8_t mg) {
         Piece pc;
         pc.slot_id = slot_id;
@@ -638,12 +662,33 @@ void HtrExpertCache::build_pieces_locked(int slot_id, int expert_id, int /*layer
         pc.job = job;
         job->unsent.push_back(std::move(pc));
       };
-      push_pc(loc.fd,  loc.fixed_idx,  loc.drive_id,  loc.w13_file_off, h13, sb,       0);
-      push_pc(loc.fd2, loc.fixed_idx2, loc.drive_id2, loc.w13_file_off, h13, sb + h13, 0);
-      push_pc(loc.fd,  loc.fixed_idx,  loc.drive_id,  loc.w2_file_off,  h2,  sb + loc.w13_bytes,      1);
-      push_pc(loc.fd2, loc.fixed_idx2, loc.drive_id2, loc.w2_file_off,  h2,  sb + loc.w13_bytes + h2, 1);
-      job->gu_left.store(2, std::memory_order_relaxed);
-      job->total_left.store(4, std::memory_order_relaxed);
+      auto emit_interleaved = [&](uint64_t off0, uint32_t len0, uint8_t* dst0,
+                                  uint64_t off1, uint32_t len1, uint8_t* dst1, uint8_t mg) -> int {
+        const uint32_t step = (io_chunk_bytes > 0) ? ((io_chunk_bytes + 4095u) & ~4095u) : std::max(len0, len1);
+        uint32_t o0 = 0, o1 = 0;
+        int cnt = 0;
+        while (o0 < len0 || o1 < len1) {
+          if (o0 < len0) {
+            uint32_t l0 = std::min(step, len0 - o0);
+            push_pc(loc.fd, loc.fixed_idx, loc.drive_id, off0 + o0, l0, dst0 + o0, mg);
+            o0 += l0;
+            cnt++;
+          }
+          if (o1 < len1) {
+            uint32_t l1 = std::min(step, len1 - o1);
+            push_pc(loc.fd2, loc.fixed_idx2, loc.drive_id2, off1 + o1, l1, dst1 + o1, mg);
+            o1 += l1;
+            cnt++;
+          }
+        }
+        return cnt;
+      };
+      const int n_gu = emit_interleaved(loc.w13_file_off,  s0_13, sb,
+                                        loc.w13_file_off2, s1_13, sb + s0_13, 0);
+      const int n_w2 = emit_interleaved(loc.w2_file_off,   s0_2,  sb + loc.w13_bytes,
+                                        loc.w2_file_off2,  s1_2,  sb + loc.w13_bytes + s0_2, 1);
+      job->gu_left.store(n_gu, std::memory_order_relaxed);
+      job->total_left.store(n_gu + n_w2, std::memory_order_relaxed);
       return;
     }
     if (prio == 0) {
@@ -1142,7 +1187,9 @@ void HtrExpertCache::request_layer_into(int layer,
     preds.clear();
   }
 
-  // 2. Pin hits or enqueue demand misses
+  // 2. Pin hits or enqueue demand misses (stage w13 pieces ahead of w2 across all misses!)
+  std::vector<Piece> new_w13_pcs;
+  std::vector<Piece> new_w2_pcs;
   for (int ei = 0; ei < n_experts; ++ei) {
     const int eid = expert_ids[ei];
     const bool is_draft_only = (demote_new && demote_new[ei] != 0);
@@ -1231,8 +1278,10 @@ void HtrExpertCache::request_layer_into(int layer,
       build_pieces_locked(sid, eid, layer, 0, job);
       int np = static_cast<int>(job->unsent.size());
       while (!job->unsent.empty()) {
-        demand_q_.push_back(std::move(job->unsent.front()));
+        Piece pc = std::move(job->unsent.front());
         job->unsent.pop_front();
+        if (pc.mat_group == 0) new_w13_pcs.push_back(std::move(pc));
+        else new_w2_pcs.push_back(std::move(pc));
       }
       demand_pending_pieces_.fetch_add(np, std::memory_order_relaxed);
       queued_any = true;
@@ -1244,6 +1293,9 @@ void HtrExpertCache::request_layer_into(int layer,
     }
     out.push_back(res);
   }
+
+  for (auto& pc : new_w13_pcs) demand_q_.push_back(std::move(pc));
+  for (auto& pc : new_w2_pcs)  demand_q_.push_back(std::move(pc));
 
   // 3. Runner-up decayed credit
   float credit = 0.5f * decay_scale_;
@@ -2141,7 +2193,7 @@ void HtrExpertCache::io_thread_main() {
   unsigned* cq_mask = reinterpret_cast<unsigned*>(static_cast<char*>(cq_ptr) + p.cq_off.ring_mask);
   auto* cqes = reinterpret_cast<struct io_uring_cqe*>(static_cast<char*>(cq_ptr) + p.cq_off.cqes);
 
-  const int max_qd = std::min<int>(std::max(opts_.io_qd, 32), static_cast<int>(p.sq_entries));
+  const int max_qd = std::min<int>(std::max(opts_.io_qd, 128), static_cast<int>(p.sq_entries));
   std::vector<Piece> inflight_slots(static_cast<size_t>(max_qd));
   std::vector<int> free_ids;
   free_ids.reserve(static_cast<size_t>(max_qd));

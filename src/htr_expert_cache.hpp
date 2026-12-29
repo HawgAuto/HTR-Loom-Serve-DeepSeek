@@ -205,8 +205,12 @@ class HtrExpertCache {
     uint8_t w2_k4 = 12;
     uint64_t w13_file_off = 0;
     uint64_t w2_file_off = 0;
+    uint64_t w13_file_off2 = 0;
+    uint64_t w2_file_off2 = 0;
     uint32_t w13_bytes = 0;
     uint32_t w2_bytes = 0;
+    uint32_t w13_s0_bytes = 0;
+    uint32_t w2_s0_bytes = 0;
     uint64_t w13_info = 0;
     uint64_t w2_info = 0;
     bool is_raw_safetensors = false;

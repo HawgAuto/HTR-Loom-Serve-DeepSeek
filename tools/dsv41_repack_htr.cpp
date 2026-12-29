@@ -143,14 +143,20 @@ int main(int argc, char** argv) try {
   }
 
   constexpr int E = dsv41::Config::N_ROUTED_EXPERTS;
-  const bool intra_stripe = (intra_stripe_opt == 1) ||
-                            (intra_stripe_opt < 0 && n_stripes == 2 && weights[0] == weights[1]);
+  const bool intra_stripe = (intra_stripe_opt == 1) || (intra_stripe_opt < 0 && n_stripes == 2);
   if (intra_stripe && n_stripes != 2) {
     throw std::runtime_error("--intra-stripe requires exactly 2 --packed-dirs");
   }
+  const bool weighted_intra = intra_stripe && (weights[0] != weights[1]);
+  const uint64_t iw0 = weighted_intra ? weights[0] : 1u;
+  const uint64_t iw1 = weighted_intra ? weights[1] : 1u;
+  const uint64_t iwsum = iw0 + iw1;
+  auto split0 = [&](uint32_t bytes) -> uint32_t {
+    return static_cast<uint32_t>((static_cast<uint64_t>(bytes) * iw0 / iwsum) & ~4095ull);
+  };
   dsv41::K3pIndexHeader hdr{};
   std::memcpy(hdr.magic, "HTRK3P01", 8);
-  hdr.version = intra_stripe ? 2u : 1u;
+  hdr.version = !intra_stripe ? 1u : (weighted_intra ? 3u : 2u);
   hdr.num_stripes = static_cast<uint32_t>(n_stripes);
   hdr.num_layers = static_cast<uint32_t>(max_layers);
   hdr.experts_per_layer = static_cast<uint32_t>(E);
@@ -258,7 +264,9 @@ int main(int argc, char** argv) try {
       rec.pool_id = pool_id;
       rec.w13_k4 = static_cast<uint8_t>(k13);
       rec.w2_k4 = static_cast<uint8_t>(k2);
-      const size_t step_b = intra_stripe ? (slot_bytes / 2u) : slot_bytes;
+      const size_t step_b = intra_stripe
+          ? (static_cast<size_t>(split0(b13)) + static_cast<size_t>(split0(b2)))
+          : slot_bytes;
       rec.file_off = (pool_id == 0) ? off_a[rec.stripe] : off_b[rec.stripe];
       rec.w13_bytes = b13;
       rec.w2_bytes = b2;
@@ -293,21 +301,19 @@ int main(int argc, char** argv) try {
             if (intra_stripe) {
               const int fd0 = (rec.pool_id == 0) ? fd_a[0] : fd_b[0];
               const int fd1 = (rec.pool_id == 0) ? fd_a[1] : fd_b[1];
-              const size_t h13 = rec.w13_bytes / 2u;
-              const size_t h2  = rec.w2_bytes / 2u;
+              const size_t s0_13 = split0(rec.w13_bytes);
+              const size_t s1_13 = rec.w13_bytes - s0_13;
+              const size_t s0_2  = split0(rec.w2_bytes);
+              const size_t s1_2  = rec.w2_bytes - s0_2;
+              const uint64_t stride0 = s0_13 + s0_2;
+              const uint64_t stride1 = s1_13 + s1_2;
+              const uint64_t off1 = stride0 ? ((rec.file_off / stride0) * stride1) : 0u;
               const auto* b13p = reinterpret_cast<const uint8_t*>(p13);
               const auto* b2p  = reinterpret_cast<const uint8_t*>(p2);
-              pwrite_exact(fd0, b13p,       h13, rec.file_off,       "write w13_lo");
-              pwrite_exact(fd1, b13p + h13, h13, rec.file_off,       "write w13_hi");
-              pwrite_exact(fd0, b2p,        h2,  rec.file_off + h13, "write w2_lo");
-              pwrite_exact(fd1, b2p + h2,   h2,  rec.file_off + h13, "write w2_hi");
-              const size_t half_slot = slot_bytes / 2u;
-              if (h13 + h2 < half_slot) {
-                size_t pad = half_slot - (h13 + h2);
-                if (pad_zero.size() < pad) pad_zero.assign(pad, 0u);
-                pwrite_exact(fd0, pad_zero.data(), pad, rec.file_off + h13 + h2, "write pad0");
-                pwrite_exact(fd1, pad_zero.data(), pad, rec.file_off + h13 + h2, "write pad1");
-              }
+              pwrite_exact(fd0, b13p,         s0_13, rec.file_off,         "write w13_s0");
+              pwrite_exact(fd1, b13p + s0_13, s1_13, off1,                 "write w13_s1");
+              pwrite_exact(fd0, b2p,          s0_2,  rec.file_off + s0_13, "write w2_s0");
+              pwrite_exact(fd1, b2p + s0_2,   s1_2,  off1 + s1_13,         "write w2_s1");
             } else {
               const int out_fd = (rec.pool_id == 0) ? fd_a[rec.stripe] : fd_b[rec.stripe];
               pwrite_exact(out_fd, p13, rec.w13_bytes, rec.file_off, "write w13");
@@ -401,13 +407,18 @@ int main(int argc, char** argv) try {
         if (intra_stripe) {
           int fd0 = (rec.pool_id == 0) ? vfd_a[0] : vfd_b[0];
           int fd1 = (rec.pool_id == 0) ? vfd_a[1] : vfd_b[1];
-          size_t h13 = rec.w13_bytes / 2u;
-          size_t h2  = rec.w2_bytes / 2u;
+          size_t s0_13 = split0(rec.w13_bytes);
+          size_t s1_13 = rec.w13_bytes - s0_13;
+          size_t s0_2  = split0(rec.w2_bytes);
+          size_t s1_2  = rec.w2_bytes - s0_2;
+          uint64_t stride0 = s0_13 + s0_2;
+          uint64_t stride1 = s1_13 + s1_2;
+          uint64_t off1 = stride0 ? ((rec.file_off / stride0) * stride1) : 0u;
           auto* rb = static_cast<uint8_t*>(raw_buf);
-          pread_exact(fd0, rb,                     h13, rec.file_off,       "verify w13_lo");
-          pread_exact(fd1, rb + h13,               h13, rec.file_off,       "verify w13_hi");
-          pread_exact(fd0, rb + rec.w13_bytes,     h2,  rec.file_off + h13, "verify w2_lo");
-          pread_exact(fd1, rb + rec.w13_bytes + h2,h2,  rec.file_off + h13, "verify w2_hi");
+          pread_exact(fd0, rb,                         s0_13, rec.file_off,         "verify w13_s0");
+          pread_exact(fd1, rb + s0_13,                 s1_13, off1,                 "verify w13_s1");
+          pread_exact(fd0, rb + rec.w13_bytes,         s0_2,  rec.file_off + s0_13, "verify w2_s0");
+          pread_exact(fd1, rb + rec.w13_bytes + s0_2,  s1_2,  off1 + s1_13,         "verify w2_s1");
         } else {
           int fd = (rec.pool_id == 0) ? vfd_a[rec.stripe] : vfd_b[rec.stripe];
           size_t rd_bytes = rec.w13_bytes + rec.w2_bytes;
