@@ -100,7 +100,7 @@ void print_usage(const char* prog) {
       "       --save-hot-experts P   Save top hot experts on clean shutdown\n"
       "       --spec-shed            Dynamically throttle DSpark on cold MoE miss bursts (default: on)\n"
       "       --no-spec-shed         Disable DSpark miss-burst shedding\n"
-      "       --spec-miss-budget N   Avg misses/tok threshold for DSpark shedding (default: 14)\n"
+      "       --spec-miss-budget N   Avg misses/tok threshold for DSpark shedding (default: 24)\n"
       "       --crystal-moe-prefetch P Optional CMP2 Crystal C_moe_prefetch binary (async staging prefetch)\n"
       "       --ced-tail N           CED L20..L39 decoder tail tokens (default: 128; 0=full 40L)\n"
       "\nSpeculation, Vision & Misc:\n"

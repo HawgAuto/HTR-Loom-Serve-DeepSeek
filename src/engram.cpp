@@ -2407,6 +2407,14 @@ void EngramReader::set_direct_outputs(uint16_t* l1_dst, size_t l1_cap_elems,
   if (l14_dst && stage_bf16_[1].capacity() > 0) std::vector<uint16_t>().swap(stage_bf16_[1]);
 }
 
+void EngramReader::wait_idle() {
+  if (!ready_) return;
+  std::unique_lock<std::mutex> lk(mu_);
+  cv_done_.wait(lk, [&]() {
+    return done_gen_[0] == req_gen_[0] && done_gen_[1] == req_gen_[1];
+  });
+}
+
 const std::vector<uint16_t>& EngramReader::wait_and_get(int li) {
   if (li < 0 || li > 1) {
     throw std::invalid_argument("Engram wait_and_get: invalid layer index");

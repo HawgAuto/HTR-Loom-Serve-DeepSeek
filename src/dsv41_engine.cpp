@@ -6931,7 +6931,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
   // Pipeline misses through borrowed prefill_ring (long chunks) or direct S3-FIFO slots (short prompts)
   if (!miss_gids.empty()) {
     if (ring_n > 0) {
-      const int half = std::max(1, ring_n / 2);
+      const int half = std::max(1, ring_n / 4);
       size_t done_miss = 0;
       int head = 0;
       while (done_miss < miss_gids.size()) {
@@ -7150,7 +7150,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     int cached_cids_pos = -1, cached_cids_tc = -1;
     static const bool no_lf_eng_ovl = env_flag_enabled("DSV41_NO_LF_ENGRAM_OVERLAP");
     int l14_pf_mc = 0;
-    const int l14_pf_slice = std::max(512, (S + 11) / 12);
+    const int l14_pf_slice = std::min(1024, std::max(512, (S + 11) / 12));
     // Pre-build micro-chunk schedule for this super-block (respecting inline enc_checkpoint_pos split)
     struct McStep { int mc; int tc; bool hit_ckpt; };
     std::vector<McStep> mc_steps;
@@ -7183,8 +7183,9 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
       // - During L2..L13 sub1_attn_sh (12 NVMe-idle windows): warm all S tokens of L14 into lru_[1] (~54 MiB LM4)
       if (!no_lf_eng_ovl && engram_.ready() && !comp_ids.empty()) {
         if (l == 0 && weights_.layer(1).has_engram && !mc_steps.empty()) {
-          build_tails(sb_pos, mc_steps[0].tc, tails_mc);
-          engram_.prefetch_layer_hint(0, tails_mc.data(), mc_steps[0].tc);
+          const int l0_pf_n = std::min(1024, mc_steps[0].tc);
+          build_tails(sb_pos, l0_pf_n, tails_mc);
+          engram_.prefetch_layer_hint(0, tails_mc.data(), l0_pf_n);
         } else if (l >= 2 && l <= 13 && weights_.layer(14).has_engram && l14_pf_mc < S) {
           const int slen = std::min(l14_pf_slice, S - l14_pf_mc);
           build_tails(sb_pos + l14_pf_mc, slen, tails_mc);
@@ -7446,6 +7447,11 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
       };
 
       expert_cache_.interleave_by_drive(miss_gids);
+      // Drain any background Engram prefetch BEFORE starting MoE prefill ring O_DIRECT reads!
+      // Prevents concurrent 8-thread 4 KiB random Engram + 128-QD 1 MiB MoE livelock on DRAMless NVMe.
+      if (!miss_gids.empty() && engram_.ready()) {
+        engram_.wait_idle();
+      }
       // Submit initial misses to 2x NVMe while GPU computes cached hits!
       std::vector<HtrExpertReq> ring_inflight;
       size_t next_miss = 0;
@@ -7523,9 +7529,9 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
 
       // During encoder layers (L6..L19) when NVMe has idle headroom, prewarm hot L20..L39 experts
       // so the 128-token YOCO CED tail hits cache instead of blocking on Pool B SSD misses!
-      if (sb_pos + S == T && ((l >= 6 && miss_gids.size() <= 8) || l >= 15)) {
+      if (sb_pos + S == T && ((l >= 6 && miss_gids.size() <= 32) || l >= 15)) {
         expert_cache_.set_prefill_bg_mode(true);
-        const int batch_n = (miss_gids.empty() && l >= 6) ? 64 : 24;
+        const int batch_n = (miss_gids.size() <= 32 && l >= 6) ? 64 : 24;
         expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, batch_n, 64);
       }
 

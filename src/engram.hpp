@@ -97,6 +97,8 @@ class EngramReader {
   void prefetch_hint(const std::array<int64_t, 4>* tails, int B);
   // Non-blocking single-layer (li in {0=L1, 1=L14}) LRU warm hint. Returns true if dispatched.
   bool prefetch_layer_hint(int li, const std::array<int64_t, 4>* tails, int B);
+  // Wait until all in-flight Engram demand and prefetch worker jobs complete (prevents NVMe contention with MoE ring).
+  void wait_idle();
 
   // Step 9D: Queue next chunk's LRU prefetch to auto-chain immediately when the current
   // chunk's L1+L14 data reads finish (overlapping through L14..L19 + L20comp).
