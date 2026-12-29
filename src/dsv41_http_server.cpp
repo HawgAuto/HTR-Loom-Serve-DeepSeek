@@ -1890,6 +1890,15 @@ void Dsv41HttpServer::handle_health(int fd, bool head_only, bool keep_alive) {
     root.set("dspark_ready", Json::make_bool(h.dspark_ready));
     root.set("graph_enabled", Json::make_bool(h.graph_enabled));
     root.set("engram_ready", Json::make_bool(h.engram_ready));
+    root.set("engram_lru_hits", Json::make_int(static_cast<int64_t>(h.engram_lru_hits)));
+    root.set("engram_lru_misses", Json::make_int(static_cast<int64_t>(h.engram_lru_misses)));
+    root.set("engram_draft_prefetches", Json::make_int(static_cast<int64_t>(h.engram_draft_prefetches)));
+    root.set("crystal_draft_ready", Json::make_bool(h.crystal_draft_ready));
+    root.set("crystal_draft_calls", Json::make_int(static_cast<int64_t>(h.crystal_draft_calls)));
+    root.set("crystal_draft_mean_us", Json::make_int(static_cast<int64_t>(h.crystal_draft_mean_us)));
+    root.set("crystal_mode_b1_extensions", Json::make_int(static_cast<int64_t>(h.crystal_mode_b1_extensions)));
+    root.set("crystal_mode_b2_grafts", Json::make_int(static_cast<int64_t>(h.crystal_mode_b2_grafts)));
+    root.set("crystal_mode_b2_nodes_added", Json::make_int(static_cast<int64_t>(h.crystal_mode_b2_nodes_added)));
     root.set("vision_ready", Json::make_bool(h.vision_ready));
     root.set("vision_resident", Json::make_bool(h.vision_resident));
     root.set("prefix_cache_mib", Json::make_int(static_cast<int64_t>(h.prefix_cache_mib)));

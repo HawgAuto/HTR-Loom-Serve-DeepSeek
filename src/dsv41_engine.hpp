@@ -52,7 +52,7 @@ struct Dsv41EngineOptions {
   std::string save_hot_experts;            // optional save hot-expert list on shutdown
   bool spec_shed = true;                   // dynamic DSpark shedding on cold MoE miss bursts
   int spec_miss_budget = 14;               // avg misses/tok threshold for DSpark shedding
-  int super_chunk_t = 16384;               // Layer-First super-block size (tokens)
+  int super_chunk_t = 32768;               // Layer-First super-block size (tokens)
   int vision_max_tokens = 1024;            // runtime --vision-max-tokens (default 1024)
   std::string crystal_moe_prefetch_bin;    // optional CMP2 Crystal C_moe_prefetch binary
 };
@@ -225,6 +225,9 @@ class Dsv41Engine {
   int max_seqs() const { return max_seqs_; }
   int max_seq_len() const { return opts_.max_seq_len; }
   bool engram_ready() const { return engram_.ready(); }
+  uint64_t engram_lru_hits() const { return engram_.lru_hits(); }
+  uint64_t engram_lru_misses() const { return engram_.lru_misses(); }
+  void prefetch_engram_drafts(int slot, int32_t cur_tok, const int32_t* drafts, int n_drafts);
   bool vision_ready() const { return vision_ && vision_->ready(); }
   bool vision_resident() const { return vision_ && vision_->is_resident(); }
   bool dspark_ready() const;

@@ -130,6 +130,7 @@ class HtrExpertCache {
   int prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve = 32);
   void cancel_pending_bg();
   int pending_bg_pieces() const;
+  bool demand_nvme_idle() const { return demand_pending_pieces_.load(std::memory_order_relaxed) == 0; }
   int pending_demand_pieces() const;
   void set_prefill_bg_mode(bool on) { prefill_bg_mode_.store(on, std::memory_order_release); }
 
@@ -164,6 +165,8 @@ class HtrExpertCache {
   // Publishes ring_slot into layer meta for GPU execution of the current miss batch, and clears after!
   void prefill_ring_publish_meta(int ring_idx, int expert_id);
   void prefill_ring_clear_meta(int ring_idx, int expert_id);
+  // Reorder expert IDs to strictly alternate across NVMe drives (stripe 0 / 1 / ...) and ascending offset.
+  void interleave_by_drive(std::vector<int>& gids) const;
   bool promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility);
 
   // Force eviction of a specific unpinned expert (for coherence unit testing!)
@@ -192,6 +195,10 @@ class HtrExpertCache {
     int fd = -1;
     int fixed_idx = -1;
     int drive_id = 0;
+    int fd2 = -1;
+    int fixed_idx2 = -1;
+    int drive_id2 = 0;
+    bool intra_striped = false;
     uint8_t pool_id = 0;       // 0 = Pool A (K3/K3), 1 = Pool B (K3/K4)
     uint8_t w13_k4 = 12;
     uint8_t w2_k4 = 12;

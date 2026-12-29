@@ -248,7 +248,7 @@ class CrystalMoePrefetcher {
 
   // Called on decode main thread (~1 us!): updates layer `l` EMA state and triggers
   // non-blocking background crystal prediction for `target_layer = l + lookahead`!
-  void observe_and_trigger_async(int l, const int32_t* local_eids, int top_k, int lookahead = 4, int max_experts = 6) {
+  void observe_and_trigger_async(int l, const int32_t* local_eids, int top_k, int lookahead = 4, int max_experts = 6, bool allow_trigger = true) {
     if (!loaded_ || l < 0 || l >= Config::NUM_LAYERS || !local_eids) return;
     {
       std::lock_guard<std::mutex> lk(state_mu_);
@@ -276,7 +276,7 @@ class CrystalMoePrefetcher {
       }
     }
     const int target = l + lookahead;
-    if (target < Config::NUM_LAYERS && emit_cb_) {
+    if (allow_trigger && target < Config::NUM_LAYERS && emit_cb_) {
       // Latest-wins overwrite so worker never falls behind the GPU!
       pending_target_layer_.store(target, std::memory_order_relaxed);
       pending_max_experts_.store(max_experts, std::memory_order_relaxed);

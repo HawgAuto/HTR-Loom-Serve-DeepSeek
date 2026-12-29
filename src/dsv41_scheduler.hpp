@@ -111,6 +111,15 @@ struct HealthSnapshot {
   size_t kv_cache_entries = 0;
   uint64_t kv_cache_disk_hits = 0;
   uint64_t kv_cache_disk_saves = 0;
+  uint64_t engram_lru_hits = 0;
+  uint64_t engram_lru_misses = 0;
+  uint64_t engram_draft_prefetches = 0;
+  uint64_t crystal_draft_calls = 0;
+  double crystal_draft_mean_us = 0.0;
+  uint64_t crystal_mode_b1_extensions = 0;
+  uint64_t crystal_mode_b2_grafts = 0;
+  uint64_t crystal_mode_b2_nodes_added = 0;
+  bool crystal_draft_ready = false;
 };
 
 // Continuous-batching scheduler (B = 1..48) targeting dsv41::Dsv41Engine Phase 2+ API:
@@ -176,6 +185,16 @@ class Dsv41Scheduler {
     int cur_pos = 0;
     int32_t next_tok = 0;
     bool has_next_tok = false;
+    std::array<int32_t, 8> recent_toks{};
+    int recent_len = 0;
+    void push_recent(int32_t tok) {
+      if (recent_len < 8) {
+        recent_toks[static_cast<size_t>(recent_len++)] = tok;
+      } else {
+        for (int i = 0; i < 7; ++i) recent_toks[static_cast<size_t>(i)] = recent_toks[static_cast<size_t>(i + 1)];
+        recent_toks[7] = tok;
+      }
+    }
 
     htr::SamplingParams sp;
     htr::SamplerRng rng{0};

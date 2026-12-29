@@ -305,7 +305,8 @@ class HtrW11Kernels {
                               const htr::HrxBuffer& num_grp,
                               uint32_t max_groups,
                               int max_cnt_in_batch,
-                              float swiglu_limit = 10.0f) const;
+                              float swiglu_limit = 10.0f,
+                              int min_cnt_in_batch = 1) const;
   void moe_combine_bf16_to_f32(const htr::HrxContext& ctx,
                                const htr::HrxBuffer& scratch_out_bf16,
                                const htr::HrxBuffer& topk_wts_f32,

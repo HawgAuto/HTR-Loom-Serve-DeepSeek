@@ -2261,6 +2261,34 @@ void EngramReader::start_read_batch_tails_async(const std::array<int64_t, 4>* ta
   if (notify1) cv_req_[1].notify_one();
 }
 
+void EngramReader::start_read_batch_layer_async(int li, const std::array<int64_t, 4>* tails, int B) {
+  if (!ready_ || B <= 0 || li < 0 || li > 1) return;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&]() {
+      return done_gen_[0] == req_gen_[0] && done_gen_[1] == req_gen_[1];
+    });
+    if (!worker_err_[0].empty() || !worker_err_[1].empty()) {
+      std::string err = !worker_err_[0].empty() ? worker_err_[0] : worker_err_[1];
+      worker_err_[0].clear();
+      worker_err_[1].clear();
+      throw std::runtime_error(err);
+    }
+    snap_batch_tails_.assign(tails, tails + B);
+    req_n_ = B;
+    req_hist_len_ = B;
+    req_batch_mode_ = true;
+    req_solo_ = true;
+    req_prefetch_only_ = false;
+    has_queued_pf_ = false;
+    queued_pf_n_ = 0;
+    l14_deferred_ = false;
+    req_gen_[li]++;
+    data_req_gen_[li] = req_gen_[li];
+  }
+  cv_req_[li].notify_one();
+}
+
 void EngramReader::prefetch_hint(const std::array<int64_t, 4>* tails, int B) {
   if (!ready_ || !tails || B <= 0) return;
   bool notify1 = false;

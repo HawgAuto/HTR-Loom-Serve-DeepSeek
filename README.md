@@ -111,7 +111,7 @@ build/dsv41-loom-serve \
   --host 127.0.0.1 --port 8000
 ```
 
-Measured on Strix Halo (2× Gen4 NVMe): **20.3 tok/s** unseen C++ / **18.3 tok/s** unseen Python (`DSpark-5`, `~96%` cache hit), **20.8 tok/s** warm undrafted ceiling, and **424 / 604 / 775 tok/s** Layer-First prefill at 4K / 8K / 16K. NVMe KV prefix disk caching is now opt-in (`--cache-disk-gb 0` default) to avoid unsolicited SSD wear, and requests can be inspected or cancelled via `GET /v1/requests` and `POST /v1/requests/{id}/cancel`.
+Measured on Strix Halo (2× Gen4 NVMe, `K3P v2` intra-expert 2× NVMe striping at **12.71 GB/s** `O_DIRECT` + fused partial `HrxGraph` decode + streaming-native Tree Speculation + Layer-First Super-Block prefill + live Engram draft prefetch): **24.0 tok/s** unseen C++ (**23.0 tok/s** live HTTP Tree) / **21.4 tok/s** unseen Python / **14.9 tok/s** unseen Prose (`DSpark-5`, `~96%` cache hit), **22.6 tok/s** warm `T=1` ceiling, and **1,268 / 1,216 / 1,296 / 1,325 tok/s** warm Layer-First prefill at 4K / 8K / 16K / 32K. NVMe KV prefix disk caching is opt-in (`--cache-disk-gb 0` default) to avoid unsolicited SSD wear, and requests can be inspected or cancelled via `GET /v1/requests` and `POST /v1/requests/{id}/cancel`.
 
 ## Build from source
 

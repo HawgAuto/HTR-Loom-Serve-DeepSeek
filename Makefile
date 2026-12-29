@@ -125,6 +125,18 @@ $(BUILD)/htr_w11_moe_k3p_f16.hsaco: kernels/htr_w11_moe_k3p_f16.loom | $(BUILD)
 	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
+# EXP-14 AlphaEvolve schedule (opt-in): dsv41_prefill (104 -> 80 VGPRs, 0 spills)
+EXP14_PREFILL ?= 0
+ifeq ($(EXP14_PREFILL),1)
+DSV41_PREFILL_LOOM_ENV := LOOM_TARGET_VGPR_CEILING=64 LOOM_RA_WIDE_FIRST=1
+else
+DSV41_PREFILL_LOOM_ENV :=
+endif
+$(BUILD)/dsv41_prefill.hsaco: kernels/dsv41_prefill.loom | $(BUILD)
+	$(loom_prepare)
+	$(DSV41_PREFILL_LOOM_ENV) $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
+
 $(BUILD)/%.hsaco: kernels/%.loom | $(BUILD)
 	$(loom_prepare)
 	$(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
@@ -283,3 +295,6 @@ $(BUILD)/test_phase3b_hardening: tests/test_phase3b_hardening.cpp $(BUILD)/dsv41
 
 $(BUILD)/test_e2e_3125bpw: tests/test_e2e_3125bpw.cpp $(BUILD)/dsv41_tokenizer.o $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_dsv41_crystal_wiring: tests/test_dsv41_crystal_wiring.cpp src/dsv41_mode_b1_ext.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_dsv41_crystal_wiring.cpp -lpthread -lm -o $@

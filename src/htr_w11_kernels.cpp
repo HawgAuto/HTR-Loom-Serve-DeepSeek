@@ -3600,7 +3600,8 @@ void HtrW11Kernels::moe_k3p_prefill_groups(const htr::HrxContext& ctx,
                                            const htr::HrxBuffer& num_grp,
                                            uint32_t max_groups,
                                            int max_cnt_in_batch,
-                                           float swiglu_limit) const {
+                                           float swiglu_limit,
+                                           int min_cnt_in_batch) const {
   if (!has_moe_k3p_f16_) throw std::runtime_error("moe_k3p_prefill_groups: k3p_f16 module not loaded");
   if (max_groups == 0 || max_cnt_in_batch <= 0) return;
   const HtrW11MoePool& w13 = layer.w13;
@@ -3615,9 +3616,11 @@ void HtrW11Kernels::moe_k3p_prefill_groups(const htr::HrxContext& ctx,
   };
   struct __attribute__((packed)) FusedConsts { int32_t M, N, per_slot; uint32_t limit; } fc{w13.M, w13.N, 0, limit_bits};
   const auto r1 = refs(w13, scratch_x_rot, scratch_h);
-  ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_fused64_k12",
-               static_cast<uint32_t>(w13.M / 256), max_groups, 1u,
-               r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+  if (min_cnt_in_batch <= 64) {
+    ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_fused64_k12",
+                 static_cast<uint32_t>(w13.M / 256), max_groups, 1u,
+                 r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+  }
   if (max_cnt_in_batch > 64) {
     ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_fused256_k12",
                  static_cast<uint32_t>(w13.M / 256), max_groups, 1u,
@@ -3626,9 +3629,11 @@ void HtrW11Kernels::moe_k3p_prefill_groups(const htr::HrxContext& ctx,
   const auto r2 = refs(w2, scratch_h, scratch_out);
   MoeDedupConsts dc{w2.M, w2.N, 1};
   const bool is_k16 = ((w2.k4_mask >> 16) & 1u) != 0u;
-  ctx.dispatch(mod_moe_k3p_f16_, is_k16 ? "k3p_moe_f16_s64_k16" : "k3p_moe_f16_s64_k12",
-               static_cast<uint32_t>(w2.M / 128), max_groups, 1u,
-               r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  if (min_cnt_in_batch <= 64) {
+    ctx.dispatch(mod_moe_k3p_f16_, is_k16 ? "k3p_moe_f16_s64_k16" : "k3p_moe_f16_s64_k12",
+                 static_cast<uint32_t>(w2.M / 128), max_groups, 1u,
+                 r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  }
   if (max_cnt_in_batch > 64) {
     ctx.dispatch(mod_moe_k3p_f16_, is_k16 ? "k3p_moe_f16_g256_k16" : "k3p_moe_f16_g256_k12",
                  static_cast<uint32_t>(w2.M / 256), max_groups, 1u,
