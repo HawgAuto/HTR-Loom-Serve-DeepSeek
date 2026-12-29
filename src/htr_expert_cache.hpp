@@ -194,6 +194,10 @@ class HtrExpertCache {
     int fd = -1;
     int fixed_idx = -1;
     int drive_id = 0;
+    int fd2 = -1;
+    int fixed_idx2 = -1;
+    int drive_id2 = 0;
+    bool intra_striped = false;
     uint8_t pool_id = 0;       // 0 = Pool A (K3/K3), 1 = Pool B (K3/K4)
     uint8_t w13_k4 = 12;
     uint8_t w2_k4 = 12;
