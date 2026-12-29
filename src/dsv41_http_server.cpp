@@ -1893,6 +1893,11 @@ void Dsv41HttpServer::handle_health(int fd, bool head_only, bool keep_alive) {
     root.set("engram_lru_hits", Json::make_int(static_cast<int64_t>(h.engram_lru_hits)));
     root.set("engram_lru_misses", Json::make_int(static_cast<int64_t>(h.engram_lru_misses)));
     root.set("engram_draft_prefetches", Json::make_int(static_cast<int64_t>(h.engram_draft_prefetches)));
+    if (h.moe_streaming) {
+      root.set("expert_cache_hits", Json::make_int(static_cast<int64_t>(h.expert_cache_hits)));
+      root.set("expert_cache_misses", Json::make_int(static_cast<int64_t>(h.expert_cache_misses)));
+      root.set("expert_cache_blocked_ms", Json::make_double(h.expert_cache_blocked_ms));
+    }
     root.set("crystal_draft_ready", Json::make_bool(h.crystal_draft_ready));
     root.set("crystal_draft_calls", Json::make_int(static_cast<int64_t>(h.crystal_draft_calls)));
     root.set("crystal_draft_mean_us", Json::make_int(static_cast<int64_t>(h.crystal_draft_mean_us)));

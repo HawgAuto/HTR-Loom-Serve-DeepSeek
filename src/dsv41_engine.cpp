@@ -2384,7 +2384,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       sh_w2_bf16 = want_mhc_comb6 && !no_sh_w2_bf16 && ops_.has_mhc_post_comb6_bf16();
       static const int pf_demote_t = []() {
         const char* e = std::getenv("DSV41_PREFILL_DEMOTE_T");
-        return (e && *e) ? std::max(1, std::atoi(e)) : 128;
+        return (e && *e) ? std::max(1, std::atoi(e)) : 96;
       }();
       if (moe_streaming_ && !stop_before_moe && T <= 48) {
         prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/(T > pf_demote_t));
@@ -3769,7 +3769,7 @@ void Dsv41Engine::forward_shared(const std::vector<SharedSeq>& seqs, int total_T
       if (moe_streaming_) {
         static const int pf_demote_t_b = []() {
           const char* e = std::getenv("DSV41_PREFILL_DEMOTE_T");
-          return (e && *e) ? std::max(1, std::atoi(e)) : 128;
+          return (e && *e) ? std::max(1, std::atoi(e)) : 96;
         }();
         dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/false, /*is_prefill_chunk=*/(total_T > pf_demote_t_b),
                                /*overwrite_y=*/false, /*use_prefill_groups=*/(total_T > 48));

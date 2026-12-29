@@ -114,6 +114,10 @@ struct HealthSnapshot {
   uint64_t engram_lru_hits = 0;
   uint64_t engram_lru_misses = 0;
   uint64_t engram_draft_prefetches = 0;
+  bool moe_streaming = false;
+  uint64_t expert_cache_hits = 0;
+  uint64_t expert_cache_misses = 0;
+  double expert_cache_blocked_ms = 0.0;
   uint64_t crystal_draft_calls = 0;
   double crystal_draft_mean_us = 0.0;
   uint64_t crystal_mode_b1_extensions = 0;

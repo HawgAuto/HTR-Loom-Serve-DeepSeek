@@ -240,6 +240,7 @@ class Dsv41Engine {
   HtrExpertCache* expert_cache() { return moe_streaming_ ? &expert_cache_ : nullptr; }
   const HtrExpertCache* expert_cache() const { return moe_streaming_ ? &expert_cache_ : nullptr; }
   int recommended_dspark_k(int base_k) const;
+  float ema_moe_misses_per_tok() const { return ema_moe_misses_per_tok_; }
   void save_hot_experts_now() const;
 
   // Image input. Patches come from Dsv41Vision::preprocess_source().

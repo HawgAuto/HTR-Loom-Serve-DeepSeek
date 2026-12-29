@@ -493,6 +493,13 @@ HealthSnapshot Dsv41Scheduler::health() const {
   h.engram_ready = eng_.engram_ready();
   h.engram_lru_hits = eng_.engram_lru_hits();
   h.engram_lru_misses = eng_.engram_lru_misses();
+  h.moe_streaming = eng_.moe_streaming();
+  if (const auto* ec = eng_.expert_cache()) {
+    const auto st = ec->stats();
+    h.expert_cache_hits = st.demand_hits;
+    h.expert_cache_misses = st.demand_misses;
+    h.expert_cache_blocked_ms = st.blocked_ms;
+  }
   {
     auto& tel = CrystalDraftTelemetry::get();
     h.engram_draft_prefetches = tel.engram_draft_prefetches.load(std::memory_order_relaxed);
@@ -1647,7 +1654,7 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   const bool shrink_on = tree_shrink_enabled();
   const int shrink_min = std::min(eff_budget, tree_shrink_min_t());
   const float shrink_sc = (eng_.moe_streaming() && !std::getenv("DSV41_TREE_SHRINK_SCALE"))
-                              ? 0.50f
+                              ? 0.28f
                               : tree_shrink_scale();
 
   if (!shrink_on && adaptive_tree_enabled()) {
@@ -2452,7 +2459,7 @@ void Dsv41Scheduler::worker_loop() {
       const int tree_bud = [&]() {
         const int b = configured_tree_budget();
         if (eng_.moe_streaming() && !std::getenv("DSV41_TREE_BUDGET") && !std::getenv("DSV41_SPEC_TREE_BUDGET")) {
-          return 8; // ABBA-optimal for SSD-streamed 3.125 bpw (+5.2-7.9% unseen avg with scale=0.50)
+          return 8; // ABBA-optimal for SSD-streamed 3.125 bpw (dedup8 T=8 sweet spot + scale=0.28)
         }
         return b;
       }();
