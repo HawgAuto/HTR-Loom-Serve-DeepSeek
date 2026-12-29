@@ -977,8 +977,13 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
     const int ng = (w.N / 16) / 8;
     const int nps = (ng + 3) / 4;
     const size_t sk1_tok_b = size_t(w.M) * 4u;
-    const bool use_soa_t16 = soa_t16_ok && (w.M % 128) == 0 && T >= 4 && (T < 128 || force_f16_dense_) &&
-                             ((w.k4 == 16) || (w.N < 8192) || (T >= 16));
+    static const bool no_wob_t16 = []() {
+      const char* e = std::getenv("DSV41_NO_WOB_T16");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    const bool wob_t16_ok = !no_wob_t16 && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= 4 && T < 128);
+    const bool use_soa_t16 = soa_t16_ok && (w.M % 128) == 0 &&
+                             (wob_t16_ok || (T >= 4 && (T < 128 || force_f16_dense_) && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
     if (use_soa_t16) {
       const char* t16_k = (w.k4 == 16) ? "htr_w11_qraw_wmma_t16_soa_k16" : "htr_w11_qraw_wmma_t16_soa_k20";
       for (int t0 = 0; t0 < T; t0 += 16) {
@@ -2437,8 +2442,13 @@ void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
     const int ng = (w.N / 16) / 8;
     const int nps = (ng + 3) / 4;
     const size_t sk1_tok_b = size_t(w.M) * 4u;
-    const bool use_pq_t16 = pq_t16_ok && (w.M % 128) == 0 && T >= 4 && T < 128 &&
-                            ((w.k4 == 16) || (w.N < 8192) || (T >= 16));
+    static const bool no_wob_t16_pq = []() {
+      const char* e = std::getenv("DSV41_NO_WOB_T16");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    const bool wob_t16_pq = !no_wob_t16_pq && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= 4 && T < 128);
+    const bool use_pq_t16 = pq_t16_ok && (w.M % 128) == 0 &&
+                            (wob_t16_pq || (T >= 4 && T < 128 && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
     if (use_pq_t16) {
       const char* t16_k = (w.k4 == 16) ? "htr_w11_qraw_wmma_t16_soa_k16" : "htr_w11_qraw_wmma_t16_soa_k20";
       for (int t0 = 0; t0 < T; t0 += 16) {

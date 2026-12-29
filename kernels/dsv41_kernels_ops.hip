@@ -6202,7 +6202,7 @@ void k_dspark_candidates(
     const float* __restrict__ row_max,
     int step, int V, float inv_t) {
   const int tid = threadIdx.x, lane = tid & 31;
-  const float cut = row_max[step] - (inv_t == 0.0f ? 18.0f : 18.0f / inv_t);
+  const float cut = row_max[step] - (inv_t == 0.0f ? 11.5f : 18.0f * __builtin_amdgcn_rcpf(inv_t));
   uint32_t keep = 0;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
