@@ -551,6 +551,18 @@ int main(int argc, char** argv) {
     // Low-confidence branches stop early
     check(dsv41::tree_shrink_dp_should_stop(3, 2, 2.30f, 0.10f), "tree_shrink_prunes_low_conf_t3");
     check(dsv41::tree_shrink_dp_should_stop(2, 2, 1.30f, 0.05f), "tree_shrink_prunes_low_conf_t2");
+    // 3.125 bpw streaming miss-adaptive latency curve & shrink DP
+    for (int t = 1; t < 10; ++t) {
+      check(dsv41::streaming_verify_latency_ms(t + 1, 5.0f) > dsv41::streaming_verify_latency_ms(t, 5.0f),
+            "stream_tree_lat_monotonic");
+    }
+    check(dsv41::streaming_tree_shrink_scale(2.0f) > 0.60f, "stream_shrink_scale_warm");
+    check(dsv41::streaming_tree_shrink_scale(20.0f) < 0.35f, "stream_shrink_scale_cold");
+    // Warm cache (3 m/t) expands medium-high confidence branch at T=3; cold burst (24 m/t) prunes low-medium branch
+    check(!dsv41::streaming_tree_shrink_dp_should_stop(3, 2, 2.10f, 0.35f, 3.0f),
+          "stream_tree_expands_warm_cache");
+    check(dsv41::streaming_tree_shrink_dp_should_stop(2, 2, 1.40f, 0.15f, 24.0f),
+          "stream_tree_prunes_cold_miss_burst");
   }
   // The top_p filter sorts only as far as it needs to. A full sort must give the same answer.
   {

@@ -1532,6 +1532,44 @@ float tree_shrink_scale() {
   return v;
 }
 
+bool stream_adaptive_tree_enabled() {
+  static const bool v = []() {
+    const char* e = std::getenv("DSV41_NO_ADAPTIVE_STREAM_TREE");
+    return !(e && *e && std::atoi(e) != 0);
+  }();
+  return v;
+}
+
+float stream_miss_ms_cfg() {
+  static const float v = []() {
+    const char* e = std::getenv("DSV41_STREAM_MISS_MS");
+    if (!e || !*e) return 0.85f;
+    float x = std::strtof(e, nullptr);
+    return (x >= 0.0f && x <= 10.0f) ? x : 0.85f;
+  }();
+  return v;
+}
+
+float stream_shrink_hi_cfg() {
+  static const float v = []() {
+    const char* e = std::getenv("DSV41_STREAM_SHRINK_HI");
+    if (!e || !*e) return 0.62f;
+    float x = std::strtof(e, nullptr);
+    return (x >= 0.10f && x <= 1.20f) ? x : 0.62f;
+  }();
+  return v;
+}
+
+float stream_shrink_lo_cfg() {
+  static const float v = []() {
+    const char* e = std::getenv("DSV41_STREAM_SHRINK_LO");
+    if (!e || !*e) return 0.32f;
+    float x = std::strtof(e, nullptr);
+    return (x >= 0.10f && x <= 1.20f) ? x : 0.32f;
+  }();
+  return v;
+}
+
 // Adaptive tree budget (legacy fallback when DSV41_TREE_SHRINK=0): expands T=8 on low-confidence
 // depth-0 forks (p0 < DSV41_ADAPTIVE_LOW_P, default 0.55).
 // Set DSV41_ADAPTIVE_TREE=0 to disable.
@@ -1653,9 +1691,15 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
 
   const bool shrink_on = tree_shrink_enabled();
   const int shrink_min = std::min(eff_budget, tree_shrink_min_t());
-  const float shrink_sc = (eng_.moe_streaming() && !std::getenv("DSV41_TREE_SHRINK_SCALE"))
-                              ? 0.28f
-                              : tree_shrink_scale();
+  const bool use_stream_adapt = eng_.moe_streaming() && stream_adaptive_tree_enabled();
+  const float ema_mpt = use_stream_adapt ? eng_.ema_moe_misses_per_tok() : 0.0f;
+  const float stream_miss_ms = use_stream_adapt ? stream_miss_ms_cfg() : 0.0f;
+  const float shrink_sc =
+      (eng_.moe_streaming() && !std::getenv("DSV41_TREE_SHRINK_SCALE"))
+          ? (use_stream_adapt
+                 ? streaming_tree_shrink_scale(ema_mpt, stream_shrink_hi_cfg(), stream_shrink_lo_cfg())
+                 : 0.28f)
+          : tree_shrink_scale();
 
   if (!shrink_on && adaptive_tree_enabled()) {
     const float p0 = std::exp(chain[0].lp[0]);
@@ -1682,7 +1726,11 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
 
     const float cand_raw_p = static_cast<float>(std::exp(std::clamp(best_sc, -30.0, 0.0)));
     const float cand_p_hat = std::clamp(cand_raw_p * shrink_sc, 0.01f, 0.99f);
-    if (shrink_on && tree_shrink_dp_should_stop(T, shrink_min, expected_tokens, cand_p_hat)) {
+    if (shrink_on &&
+        (use_stream_adapt
+             ? streaming_tree_shrink_dp_should_stop(T, shrink_min, expected_tokens, cand_p_hat,
+                                                    ema_mpt, stream_miss_ms)
+             : tree_shrink_dp_should_stop(T, shrink_min, expected_tokens, cand_p_hat))) {
       break;
     }
 

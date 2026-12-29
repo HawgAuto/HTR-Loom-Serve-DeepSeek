@@ -337,6 +337,40 @@ inline bool tree_shrink_dp_should_stop(int rows, int min_t, float expected_token
   return next_rate <= cur_rate;
 }
 
+// Measured all-hit GPU+host latency (ms) for 3.125 bpw SSD-streamed verify (`rows` tokens)
+// plus marginal NVMe miss stall driven by live EMA misses/tok (`ema_mpt`).
+inline float streaming_verify_latency_ms(int rows, float ema_mpt, float ms_per_miss = 0.85f) {
+  static constexpr float kStreamLatMs[17] = {
+      41.1f, 41.1f, 54.0f, 65.1f, 71.6f, 78.0f, 84.3f, 92.6f, 101.0f,
+      109.5f, 117.5f, 125.0f, 132.5f, 140.0f, 147.5f, 155.0f, 162.5f};
+  // Empirical expert-dedup growth factor u(T) from real routing traces (6.0 -> 9.8 -> 13.2 -> 16.1 -> 18.7 -> 21.4):
+  static constexpr float kDedupScale[17] = {
+      1.00f, 1.00f, 1.63f, 2.20f, 2.69f, 3.12f, 3.56f, 3.95f, 4.30f,
+      4.63f, 4.94f, 5.24f, 5.53f, 5.81f, 6.08f, 6.34f, 6.60f};
+  const int r = std::max(rows, 1);
+  const float gpu_ms = (r <= 16) ? kStreamLatMs[r] : kStreamLatMs[16] + 7.5f * static_cast<float>(r - 16);
+  const float u = (r <= 16) ? kDedupScale[r] : kDedupScale[16] + 0.25f * static_cast<float>(r - 16);
+  const float m1 = std::max(0.0f, ema_mpt) * 1.50f;
+  const float nvme_ms = std::max(0.0f, u * m1 * ms_per_miss - 1.5f);
+  return gpu_ms + nvme_ms;
+}
+
+inline float streaming_tree_shrink_scale(float ema_mpt, float hi_sc = 0.62f, float lo_sc = 0.32f) {
+  const float t = std::clamp((ema_mpt - 4.0f) / 14.0f, 0.0f, 1.0f);
+  return hi_sc + t * (lo_sc - hi_sc);
+}
+
+inline bool streaming_tree_shrink_dp_should_stop(int rows, int min_t, float expected_tokens,
+                                                 float cand_p_hat, float ema_mpt,
+                                                 float ms_per_miss = 0.85f) {
+  if (rows < min_t) return false;
+  constexpr float kDraftMs = 6.1f;
+  const float cur_rate = expected_tokens / (kDraftMs + streaming_verify_latency_ms(rows, ema_mpt, ms_per_miss));
+  const float next_rate = (expected_tokens + cand_p_hat) /
+                          (kDraftMs + streaming_verify_latency_ms(rows + 1, ema_mpt, ms_per_miss));
+  return next_rate <= cur_rate;
+}
+
 // Shortens each chat's drafts to the ones worth checking. Adds the likeliest next draft of any chat, one at a time, and
 // keeps the number that gives the most expected tokens per second. conf[b][i] is the chance that draft i is right when
 // those before it are. lens[b] counts the chat's own next token too. Returns the new total.
