@@ -328,7 +328,8 @@ class Dsv41Engine {
   void prefetch_streaming_moe_after_router(int l, int T, bool is_prefill_chunk, hrx_event_t route_ev = nullptr);
   void dispatch_streaming_moe(int l, int T, bool skip_rht_x,
                               bool is_prefill_chunk, bool overwrite_y,
-                              bool use_prefill_groups);
+                              bool use_prefill_groups,
+                              bool skip_combine = false);
   void finish_streaming_step(bool is_decode_step, int n_toks);
   bool prefill_slot_streaming_layer_first(
       int slot, const int32_t* tokens, int T, int prefix_len,
@@ -451,6 +452,8 @@ class Dsv41Engine {
   htr::HrxBuffer b_k3p_ssl_;
   htr::HrxBuffer b_k3p_stk_;
   htr::HrxBuffer b_k3p_ngrp_;
+  htr::HrxBuffer b_k3p_d8_lsl_;
+  htr::HrxBuffer b_k3p_d8_topk_;
   // 16 KiB host-mapped Hit/Miss split decode plan buffer (Wave 5B HBM overlap)
   htr::HrxBuffer b_dec_hbm_plan_;
   // 1.77 MiB device-only scratch_mid for Wave 5B HBM Pass B (avoids b_moe_mid_[22..23] vs b_moe_out_[24..25] arena alias!)

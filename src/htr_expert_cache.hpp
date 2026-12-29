@@ -129,7 +129,8 @@ class HtrExpertCache {
   void prefetch_layer(int next_layer, const std::vector<int>& expert_ids);
   int prune_layer_preds(int next_layer, const std::vector<int>& keep_ids);
   void prefetch_background(const std::vector<int>& expert_ids, int free_reserve = -1);
-  int prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve = 32);
+  int prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve = 64, bool pool_b_only = false);
+  int free_slots_b() const;
   void cancel_pending_bg();
   int pending_bg_pieces() const;
   bool demand_nvme_idle() const { return demand_pending_pieces_.load(std::memory_order_relaxed) == 0; }
@@ -162,7 +163,7 @@ class HtrExpertCache {
                                const std::vector<float>* utilities = nullptr,
                                bool count_misses = true);
   void sort_by_disk_offset(std::vector<int>& expert_ids) const;
-  int acquire_prefill_ring(int want_slots = 80);
+  int acquire_prefill_ring(int want_slots = 32, int prefer_pool = 1);
   void release_prefill_ring();
   HtrExpertReq prefill_ring_submit(int ring_idx, int layer, int expert_id);
   // Publishes ring_slot into layer meta for GPU execution of the current miss batch, and clears after!

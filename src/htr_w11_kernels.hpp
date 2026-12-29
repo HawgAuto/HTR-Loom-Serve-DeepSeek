@@ -110,6 +110,8 @@ class HtrW11Kernels {
   bool has_iu8_wmma() const { return iu8_ready_; }
   bool has_gumbel_argmax() const { return has_gumbel_argmax_; }
   bool has_moe_k3p() const { return has_moe_k3p_; }
+  bool has_moe_k3p_d8_bf16() const { return has_moe_k3p_d8_bf16_; }
+  bool can_dense_f16_prequant(const HtrW11Linear& w, int T) const;
   bool has_moe_k3p_f16() const { return has_moe_k3p_f16_; }
   bool is_k3p_layer(const HtrW11MoeLayer& layer) const {
     return has_moe_k3p_ && layer.w13.is_k3p_w13() && layer.w2.is_k3p_w2();
@@ -306,7 +308,8 @@ class HtrW11Kernels {
                                 const htr::HrxBuffer& scratch_h,
                                 const htr::HrxBuffer& scratch_out,
                                 int T, int top_k,
-                                float route_scale = 1.5f) const;
+                                float route_scale = 1.5f,
+                                bool skip_combine = false) const;
 
   // Plan-driven subset K3P decode/verify primitives for Hits-Before-Misses GPU/NVMe overlap:
   // Run cached hit experts (Pass A) on GPU in parallel with 2x NVMe DMA for missed experts (Pass B),
@@ -343,6 +346,17 @@ class HtrW11Kernels {
                                      const htr::HrxBuffer& plan_sorted_sl,
                                      const htr::HrxBuffer& plan_num_grp,
                                      uint32_t ng_host, int max_cnt) const;
+  void moe_routed_decode_k3p_plan_w2_bf16(const htr::HrxContext& ctx,
+                                          const HtrW11MoeLayer& layer,
+                                          const htr::HrxBuffer& scratch_h,
+                                          const htr::HrxBuffer& scratch_out_bf16,
+                                          const htr::HrxBuffer& plan_grp_e,
+                                          const htr::HrxBuffer& plan_grp_off,
+                                          const htr::HrxBuffer& plan_grp_cnt,
+                                          const htr::HrxBuffer& plan_sorted_sl,
+                                          const htr::HrxBuffer& plan_sorted_tk,
+                                          const htr::HrxBuffer& plan_num_grp,
+                                          uint32_t ng_host) const;
   void moe_routed_decode_k3p_combine(const htr::HrxContext& ctx,
                                      const htr::HrxBuffer& y_acc_f32,
                                      const HtrW11MoeLayer& layer,
@@ -478,12 +492,16 @@ class HtrW11Kernels {
   htr::HrxModule mod_moe_k3p_f16_;
   htr::HrxModule mod_moe_k3p_d8_;
   bool has_moe_k3p_d8_ = false;
+  bool has_moe_k3p_d8_bf16_ = false;
   htr::HrxModule mod_moe_few_;
   htr::HrxModule mod_dense_f16_;
   // FP16 prefill multiply, 32 to 256 tokens per workgroup. Return false when the matrix or T needs another path.
   bool dense_f16_blocks(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
                       const htr::HrxBuffer& x_bf16, size_t x_off, const HtrW11Linear& w,
                       const htr::HrxBuffer& scratch_x, int T, bool out_bf16, int x_stride) const;
+  bool dense_f16_blocks_prequant(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
+                                 const htr::HrxBuffer& x_f16, size_t x_off, const HtrW11Linear& w,
+                                 int T, bool out_bf16) const;
   bool woa8_f16_blocks(const htr::HrxContext& ctx, const htr::HrxBuffer& y_bf16, const htr::HrxBuffer& x_bf16,
                        const HtrW11Woa8Packed& wp, const htr::HrxBuffer& scratch_x, int T, int x_stride, int y_stride,
                        const htr::HrxBuffer* rope_cos = nullptr, const htr::HrxBuffer* rope_sin = nullptr,

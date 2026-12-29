@@ -2407,6 +2407,12 @@ void EngramReader::set_direct_outputs(uint16_t* l1_dst, size_t l1_cap_elems,
   if (l14_dst && stage_bf16_[1].capacity() > 0) std::vector<uint16_t>().swap(stage_bf16_[1]);
 }
 
+bool EngramReader::is_idle() const {
+  if (!ready_) return true;
+  std::lock_guard<std::mutex> lk(mu_);
+  return done_gen_[0] == req_gen_[0] && done_gen_[1] == req_gen_[1];
+}
+
 void EngramReader::wait_idle() {
   if (!ready_) return;
   std::unique_lock<std::mutex> lk(mu_);

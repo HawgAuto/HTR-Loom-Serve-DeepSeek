@@ -99,6 +99,7 @@ class EngramReader {
   bool prefetch_layer_hint(int li, const std::array<int64_t, 4>* tails, int B);
   // Wait until all in-flight Engram demand and prefetch worker jobs complete (prevents NVMe contention with MoE ring).
   void wait_idle();
+  bool is_idle() const;
 
   // Step 9D: Queue next chunk's LRU prefetch to auto-chain immediately when the current
   // chunk's L1+L14 data reads finish (overlapping through L14..L19 + L20comp).
@@ -269,7 +270,7 @@ class EngramReader {
   bool used_direct_[2] = {false, false};
 
   // Two dedicated per-layer worker threads with independent completion signaling
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::condition_variable cv_req_[2];
   std::condition_variable cv_done_;
   std::thread worker_[2];

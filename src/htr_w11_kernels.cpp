@@ -524,6 +524,13 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
     (void)mod_moe_k3p_d8_.get_export("k3p_soa_moe_dedup8_k12");
     (void)mod_moe_k3p_d8_.get_export("k3p_soa_moe_dedup8_k16");
     has_moe_k3p_d8_ = true;
+    try {
+      (void)mod_moe_k3p_d8_.get_export("k3p_soa_moe_dedup8_bf16_k12");
+      (void)mod_moe_k3p_d8_.get_export("k3p_soa_moe_dedup8_bf16_k16");
+      has_moe_k3p_d8_bf16_ = true;
+    } catch (...) {
+      has_moe_k3p_d8_bf16_ = false;
+    }
   } catch (...) {
     has_moe_k3p_d8_ = false;
   }
@@ -920,6 +927,32 @@ bool HtrW11Kernels::dense_f16_blocks(const htr::HrxContext& ctx, const htr::HrxB
     hrx_buffer_ref_t r[5] = {w.qweight.ref(), scratch_x.ref(), w.scales.ref(), w.sv.ref(), y.ref(y_off + size_t(t0) * row_y)};
     struct __attribute__((packed)) { int32_t T, M, N, x_stride, out_stride; } c{tc, w.M, w.N, w.N, w.M};
     ctx.dispatch(mod_dense_f16_, name, static_cast<uint32_t>(w.M / 256 * 2), static_cast<uint32_t>((tc + 2 * blk - 1) / (2 * blk)), 1u,
+                 r, 5, &c, sizeof(c), 512u, 1u, 1u);
+  }
+  return true;
+}
+
+bool HtrW11Kernels::can_dense_f16_prequant(const HtrW11Linear& w, int T) const {
+  const bool have = w.k4 == 20 || (w.k4 == 16 && w.is_soa);
+  return !iu8_dense_enabled() && !force_f16_dense_ && (prefill_kernels_ || T >= f16_dense_min_t()) &&
+         have && (w.M % 256) == 0 && (w.N % 128) == 0;
+}
+
+bool HtrW11Kernels::dense_f16_blocks_prequant(const htr::HrxContext& ctx, const htr::HrxBuffer& y, size_t y_off,
+                                              const htr::HrxBuffer& x_f16, size_t x_off, const HtrW11Linear& w,
+                                              int T, bool out_bf16) const {
+  if (!can_dense_f16_prequant(w, T)) return false;
+  const size_t row_x = size_t(w.N) * 2u, row_y = size_t(w.M) * (out_bf16 ? 2u : 4u);
+  const int blk = f16_dense_block(w.M / 256, T, w.is_soa);
+  const std::string name = "htr_w11_f16_dense_t" + std::to_string(blk) + "_" + (w.is_soa ? "soa_" : "") + "k" +
+                           std::to_string(w.k4) + (out_bf16 ? "" : "_f32");
+  for (int t0 = 0; t0 < T; t0 += 16384) {
+    const int tc = std::min(T - t0, 16384);
+    hrx_buffer_ref_t r[5] = {w.qweight.ref(), x_f16.ref(x_off + size_t(t0) * row_x),
+                             w.scales.ref(), w.sv.ref(), y.ref(y_off + size_t(t0) * row_y)};
+    struct __attribute__((packed)) { int32_t T, M, N, x_stride, out_stride; } c{tc, w.M, w.N, w.N, w.M};
+    ctx.dispatch(mod_dense_f16_, name, static_cast<uint32_t>(w.M / 256 * 2),
+                 static_cast<uint32_t>((tc + 2 * blk - 1) / (2 * blk)), 1u,
                  r, 5, &c, sizeof(c), 512u, 1u, 1u);
   }
   return true;
@@ -2543,6 +2576,7 @@ void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
   if (!ready_ || T <= 0 || !sk_partial_f32_) {
     throw std::runtime_error("HtrW11Kernels::dense_linear_prequant_f16: unsupported state");
   }
+  if (dense_f16_blocks_prequant(ctx, y, y_off, x_f16, x_off, w, T, out_bf16)) return;
   const size_t elem_bytes = out_bf16 ? 2u : 4u;
   const bool pq_gv_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_) || (w.k4 == 16 && has_soa_k16_));
   const bool pq_t16_ok = w.is_soa && ((w.k4 == 20 && has_soa_k20_t16_) || (w.k4 == 16 && has_soa_k16_t16_));
@@ -3693,7 +3727,8 @@ void HtrW11Kernels::moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
                                              const htr::HrxBuffer& scratch_h,
                                              const htr::HrxBuffer& scratch_out,
                                              int T, int top_k,
-                                             float route_scale) const {
+                                             float route_scale,
+                                             bool skip_combine) const {
   if (!has_moe_k3p_) throw std::runtime_error("moe_routed_decode_k3p_w2: k3p module not loaded");
   if (T <= 0 || top_k <= 0) return;
   const HtrW11MoePool& w2 = layer.w2;
@@ -3769,6 +3804,7 @@ void HtrW11Kernels::moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
                    refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
     }
   }
+  if (skip_combine) return;
   hrx_buffer_ref_t crefs[3] = {
       scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
   };
@@ -3901,6 +3937,34 @@ void HtrW11Kernels::moe_routed_decode_k3p_plan_w2(const htr::HrxContext& ctx,
                  static_cast<uint32_t>(w2.M / 128), ng_host, 1u,
                  refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
   }
+}
+
+void HtrW11Kernels::moe_routed_decode_k3p_plan_w2_bf16(const htr::HrxContext& ctx,
+                                                       const HtrW11MoeLayer& layer,
+                                                       const htr::HrxBuffer& scratch_h,
+                                                       const htr::HrxBuffer& scratch_out_bf16,
+                                                       const htr::HrxBuffer& plan_grp_e,
+                                                       const htr::HrxBuffer& plan_grp_off,
+                                                       const htr::HrxBuffer& plan_grp_cnt,
+                                                       const htr::HrxBuffer& plan_sorted_sl,
+                                                       const htr::HrxBuffer& plan_sorted_tk,
+                                                       const htr::HrxBuffer& plan_num_grp,
+                                                       uint32_t ng_host) const {
+  if (!has_moe_k3p_d8_bf16_) throw std::runtime_error("moe_routed_decode_k3p_plan_w2_bf16: module not loaded");
+  if (ng_host == 0) return;
+  const HtrW11MoePool& w2 = layer.w2;
+  const bool is_k16 = ((w2.k4_mask >> 16) & 1u) != 0u;
+  hrx_buffer_ref_t refs[12] = {
+      w2.qweight_pool.ref(), w2.meta.ref(), scratch_h.ref(),
+      plan_grp_e.ref(), plan_grp_off.ref(), plan_grp_cnt.ref(),
+      plan_sorted_sl.ref(), plan_sorted_tk.ref(), plan_num_grp.ref(),
+      w2.scales.ref(), w2.sv.ref(), scratch_out_bf16.ref(),
+  };
+  // x_per_slot = 0: read scratch_h via plan_sorted_tk (local 0..nsl-1), write scratch_out_bf16 via plan_sorted_sl (global slot)!
+  MoeDedupConsts dc{w2.M, w2.N, 0};
+  ctx.dispatch(mod_moe_k3p_d8_, is_k16 ? "k3p_soa_moe_dedup8_bf16_k16" : "k3p_soa_moe_dedup8_bf16_k12",
+               static_cast<uint32_t>(w2.M / 128), ng_host, 1u,
+               refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
 }
 
 void HtrW11Kernels::moe_routed_decode_k3p_combine(const htr::HrxContext& ctx,

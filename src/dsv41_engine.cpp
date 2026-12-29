@@ -352,6 +352,9 @@ struct EngineAux {
   const htr::HrxBuffer* prefill_eng_in_override = nullptr;
   bool lf_attn_mhc_pre_ready = false;
   const htr::HrxBuffer* lf_attn_x_override = nullptr;
+  const htr::HrxBuffer* lf_moe_xrot_dst = nullptr;
+  size_t lf_moe_xrot_off = 0;
+  bool lf_moe_xrot_done = false;
   htr::HrxBuffer b_argmax_batch;
   htr::HrxBuffer b_gumbel_params;
   htr::HrxBuffer comp_iota;
@@ -1118,6 +1121,8 @@ void Dsv41Engine::alloc_runtime_buffers() {
     b_k3p_ssl_        = alloc(max_pairs * sizeof(int32_t));
     b_k3p_stk_        = alloc(max_pairs * sizeof(int32_t));
     b_k3p_ngrp_       = alloc(64);
+    b_k3p_d8_lsl_     = alloc(288u * sizeof(int32_t));
+    b_k3p_d8_topk_    = alloc(288u * sizeof(int32_t));
     b_k3p_sc_tok_ids_ = alloc(max_pairs * sizeof(int32_t));
     b_k3p_sc_tok_off_ = alloc(max_pairs * sizeof(int32_t));
     b_k3p_sc_tok_cnt_ = alloc(max_pairs * sizeof(int32_t));
@@ -1686,6 +1691,11 @@ void Dsv41Engine::ensure_graphs_slot0() {
         g.begin(ctx_->gpu());
         {
           CaptureGuard cg(*ctx_, &g);
+          static const bool no_graph_comb = env_flag_enabled("DSV41_NO_GRAPH_K3P_COMBINE");
+          if (!no_graph_comb) {
+            htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
+                                               T, K, Config::ROUTED_SCALING_FACTOR);
+          }
           if (fuse_next_attn) {
             const auto& nlw = weights_.layer(l + 1);
             ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
@@ -1984,8 +1994,19 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     emit_hook("mhc_pre", ax_in, D, false);
     if (do_prof) pr.mhc += prof_ms(*ctx_, pt0);
 
-    htr_.dense_linear(*ctx_, b_qr_, 0, ax_in, 0, lw.wq_a, b_htr_sx_, b_logits_, T, true);
-    htr_.dense_linear(*ctx_, b_kv_, 0, ax_in, 0, lw.wkv, b_htr_sx_, b_logits_, T, true);
+    static const bool no_pf_fused_rht = env_flag_enabled("DSV41_NO_PF_FUSED_RHT");
+    const size_t x_f16_qkv_str = static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(uint16_t);
+    if (!no_pf_fused_rht && T >= 49 && htr_.has_multi_su_f16() &&
+        htr_.can_dense_f16_prequant(lw.wq_a, T) && htr_.can_dense_f16_prequant(lw.wkv, T) &&
+        b_htr_sx_.size() >= 2u * x_f16_qkv_str) {
+      htr_.rht128_multi_su_2_f16(*ctx_, ax_in, 0, lw.wq_a.su, b_htr_sx_, 0,
+                                 lw.wkv.su, b_htr_sx_, x_f16_qkv_str, T, D);
+      htr_.dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, lw.wq_a, T, true);
+      htr_.dense_linear_prequant_f16(*ctx_, b_kv_, 0, b_htr_sx_, x_f16_qkv_str, lw.wkv, T, true);
+    } else {
+      htr_.dense_linear(*ctx_, b_qr_, 0, ax_in, 0, lw.wq_a, b_htr_sx_, b_logits_, T, true);
+      htr_.dense_linear(*ctx_, b_kv_, 0, ax_in, 0, lw.wkv, b_htr_sx_, b_logits_, T, true);
+    }
     ops_.rmsnorm(*ctx_, b_qr_, 0, b_qr_, 0, lw.q_norm, T, QLR, Config::RMS_EPS);
     htr_.dense_linear(*ctx_, b_q_, 0, b_qr_, 0, lw.wq_b, b_htr_sx_, b_logits_, T, true);
     // wkv moved right after wq_a to keep b_x_ L0/GL1-hot
@@ -2383,7 +2404,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       }
       dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
-                             /*use_prefill_groups=*/false);
+                             /*use_prefill_groups=*/false, /*skip_combine=*/!env_flag_enabled("DSV41_NO_GRAPH_K3P_COMBINE"));
       (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
     } else {
       gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
@@ -2526,10 +2547,36 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       if (moe_streaming_ && !stop_before_moe && T <= 48) {
         prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/(T > pf_demote_t));
       }
-      htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
-      htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
-      ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
-      htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, sh_w2_bf16);
+      static const bool no_pf_fused_rht_sh = env_flag_enabled("DSV41_NO_PF_FUSED_RHT");
+      const size_t x_f16_sh_str = static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(uint16_t);
+      if (!no_pf_fused_rht_sh && T >= 49 && htr_.has_multi_su_f16() &&
+          htr_.can_dense_f16_prequant(lw.sh_w1, T) && htr_.can_dense_f16_prequant(lw.sh_w3, T) &&
+          b_htr_sx_.size() >= 2u * x_f16_sh_str) {
+        if (aux.lf_moe_xrot_dst && lw.moe.w13.shared_layer_su) {
+          htr_.rht128_multi_su_3_f16(*ctx_, b_x_, 0,
+                                     lw.sh_w1.su, b_htr_sx_, 0,
+                                     lw.sh_w3.su, b_htr_sx_, x_f16_sh_str,
+                                     lw.moe.w13.su, *aux.lf_moe_xrot_dst, aux.lf_moe_xrot_off, T, D);
+          aux.lf_moe_xrot_done = true;
+        } else {
+          htr_.rht128_multi_su_2_f16(*ctx_, b_x_, 0,
+                                     lw.sh_w1.su, b_htr_sx_, 0,
+                                     lw.sh_w3.su, b_htr_sx_, x_f16_sh_str, T, D);
+        }
+        htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
+        htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_sh_str, lw.sh_w3, T, false);
+      } else {
+        htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
+        htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
+      }
+      if (!no_pf_fused_rht_sh && T >= 49 && htr_.has_swiglu_rht128_f16() &&
+          htr_.can_dense_f16_prequant(lw.sh_w2, T)) {
+        htr_.swiglu_rht128_f16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, lw.sh_w2.su, T, INTER, Config::SWIGLU_LIMIT);
+        htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, T, sh_w2_bf16);
+      } else {
+        ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
+        htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, sh_w2_bf16);
+      }
 
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
       if (stop_before_moe) return;
@@ -5767,7 +5814,7 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
         }
         dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                                /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
-                               /*use_prefill_groups=*/false);
+                               /*use_prefill_groups=*/false, /*skip_combine=*/!env_flag_enabled("DSV41_NO_GRAPH_K3P_COMBINE"));
         (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
       } else {
         gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
@@ -6524,7 +6571,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
       }
       dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
-                             /*use_prefill_groups=*/false);
+                             /*use_prefill_groups=*/false, /*skip_combine=*/!env_flag_enabled("DSV41_NO_GRAPH_K3P_COMBINE"));
       (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
     } else {
       gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
@@ -6814,7 +6861,8 @@ void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_pref
 
 void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
                                          bool is_prefill_chunk, bool overwrite_y,
-                                         bool use_prefill_groups) {
+                                         bool use_prefill_groups,
+                                         bool skip_combine) {
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int E = Config::N_ROUTED_EXPERTS;
   constexpr int K = Config::TOP_K;
@@ -6924,8 +6972,10 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
         htr_.moe_routed_decode_k3p_plan_w2(*ctx_, lw.moe, b_moe_h_, b_moe_out_,
                                            p_ge, p_goff, p_gcnt, p_ssl, p_ng,
                                            static_cast<uint32_t>(ng), max_c);
-        htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
-                                           T, K, Config::ROUTED_SCALING_FACTOR);
+        if (!skip_combine) {
+          htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
+                                             T, K, Config::ROUTED_SCALING_FACTOR);
+        }
         return;
       }
       htr_.moe_routed_decode_k3p_w13(*ctx_, b_x_, lw.moe, b_topk_idx_,
@@ -6933,7 +6983,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
                                      T, K, Config::SWIGLU_LIMIT, skip_rht_x);
       htr_.moe_routed_decode_k3p_w2(*ctx_, b_ffn_acc_, lw.moe, b_topk_idx_, b_topk_w_,
                                     b_moe_h_, b_moe_out_,
-                                    T, K, Config::ROUTED_SCALING_FACTOR);
+                                    T, K, Config::ROUTED_SCALING_FACTOR, skip_combine);
     };
 
     if (all_hit) {
@@ -7087,8 +7137,10 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
                                          ng_miss, max_c_miss);
 
       // Single bit-exact k=0..top_k-1 combine into b_ffn_acc_
-      htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
-                                         T, K, Config::ROUTED_SCALING_FACTOR);
+      if (!skip_combine) {
+        htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
+                                           T, K, Config::ROUTED_SCALING_FACTOR);
+      }
       streaming_pinned_prev_.swap(streaming_pinned_cur_);
       streaming_pinned_cur_.clear();
       return;
@@ -7104,7 +7156,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     for (const auto& r : streaming_pinned_cur_) expert_cache_.wait_all_ready(r.slot_id);
     htr_.moe_routed_decode_k3p_w2(*ctx_, b_ffn_acc_, lw.moe, b_topk_idx_, b_topk_w_,
                                   b_moe_h_, b_moe_out_,
-                                  T, K, Config::ROUTED_SCALING_FACTOR);
+                                  T, K, Config::ROUTED_SCALING_FACTOR, skip_combine);
     streaming_pinned_prev_.swap(streaming_pinned_cur_);
     streaming_pinned_cur_.clear();
     return;
@@ -7146,6 +7198,15 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
   expert_cache_.partition_prefill_layer(l, active_gids, hit_reqs, miss_gids, &active_utils,
                                         /*count_misses=*/use_ring_for_chunk);
 
+  static const bool no_d8_pf = env_flag_enabled("DSV41_NO_K3P_D8_PREFILL");
+  static const int d8_pf_max = []() {
+    const char* e = std::getenv("DSV41_K3P_D8_PF_MAX");
+    return (e && *e) ? std::clamp(std::atoi(e), 0, 8) : 8;
+  }();
+  const bool can_d8_pf = !no_d8_pf && d8_pf_max > 0 && htr_.has_moe_k3p_d8_bf16() &&
+                         ops_.has_k3p_ssl_swiglu() && lw.moe.w13.shared_layer_su &&
+                         b_k3p_d8_lsl_.host_ptr() != nullptr && b_k3p_d8_topk_.host_ptr() != nullptr;
+
   auto run_group_subset = [&](const std::vector<int>& local_eids) {
     if (local_eids.empty()) return;
     auto* ge   = static_cast<int32_t*>(b_k3p_grp_e_.host_ptr());
@@ -7154,48 +7215,117 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     auto* ssl  = static_cast<int32_t*>(b_k3p_ssl_.host_ptr());
     auto* stk  = static_cast<int32_t*>(b_k3p_stk_.host_ptr());
     auto* ngrp = static_cast<int32_t*>(b_k3p_ngrp_.host_ptr());
-    int cur = 0;
-    int min_c = 1000000;
-    int max_c = 0;
-    int ng = 0;
     const int max_grps = static_cast<int>(b_k3p_grp_e_.size() / sizeof(int32_t));
-    for (int le : local_eids) {
-      const auto& vec = exp_slots[static_cast<size_t>(le)];
-      for (size_t off = 0; off < vec.size(); off += 256u) {
-        const int chunk = static_cast<int>(std::min<size_t>(256u, vec.size() - off));
-        if (ng >= max_grps) {
-          *ngrp = ng;
-          htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
-                                      b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
-                                      b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
-                                      static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT, min_c);
-          ctx_->sync();
-          ng = 0; cur = 0; min_c = 1000000; max_c = 0;
+
+    std::vector<int> small_eids, big_eids;
+    if (can_d8_pf) {
+      small_eids.reserve(local_eids.size());
+      big_eids.reserve(local_eids.size());
+      for (int le : local_eids) {
+        const size_t sz = exp_slots[static_cast<size_t>(le)].size();
+        if (sz > 0 && static_cast<int>(sz) <= d8_pf_max) small_eids.push_back(le);
+        else if (sz > 0) big_eids.push_back(le);
+      }
+    } else {
+      big_eids = local_eids;
+    }
+
+    // 1. Small groups (cnt <= 8): 1.25-1.35x faster branchless dedup8 + ssl_swiglu + dedup8_bf16!
+    if (!small_eids.empty()) {
+      auto* lsl  = static_cast<int32_t*>(b_k3p_d8_lsl_.host_ptr());
+      auto* d8tk = static_cast<int32_t*>(b_k3p_d8_topk_.host_ptr());
+      constexpr int kMaxD8Slots = 288; // matches b_dec_hbm_mid_ (48 * 6 rows, zero extra UMA!)
+      auto flush_d8 = [&](int ng, int cur, int max_c, bool need_sync) {
+        if (ng <= 0) return;
+        *ngrp = ng;
+        htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_k3p_d8_topk_, b_moe_xrot_,
+                                            b_dec_hbm_mid_, b_moe_h_,
+                                            b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
+                                            b_k3p_d8_lsl_, b_k3p_stk_, b_k3p_ngrp_,
+                                            static_cast<uint32_t>(ng), max_c, T, K,
+                                            Config::SWIGLU_LIMIT, /*run_swiglu=*/false);
+        ops_.k3p_swiglu_rht128_ssl_f16(*ctx_, b_dec_hbm_mid_, b_k3p_d8_topk_, b_k3p_d8_lsl_,
+                                       lw.moe.w2.su, b_moe_h_, cur, lw.moe.w2.N, Config::SWIGLU_LIMIT);
+        htr_.moe_routed_decode_k3p_plan_w2_bf16(*ctx_, lw.moe, b_moe_h_, b_moe_out_,
+                                                b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
+                                                b_k3p_ssl_, b_k3p_d8_lsl_, b_k3p_ngrp_,
+                                                static_cast<uint32_t>(ng));
+        if (need_sync) ctx_->sync();
+      };
+      int ng = 0, cur = 0, max_c = 0;
+      for (int le : small_eids) {
+        const auto& vec = exp_slots[static_cast<size_t>(le)];
+        const int c = static_cast<int>(vec.size());
+        if (ng >= max_grps || cur + c > kMaxD8Slots) {
+          flush_d8(ng, cur, max_c, /*need_sync=*/true);
+          ng = 0; cur = 0; max_c = 0;
         }
         ge[ng] = le;
         goff[ng] = cur;
-        gcnt[ng] = chunk;
-        if (chunk < min_c) min_c = chunk;
-        if (chunk > max_c) max_c = chunk;
-        for (int j = 0; j < chunk; ++j) {
-          const int32_t sl = vec[off + static_cast<size_t>(j)];
-          ssl[cur] = sl;
-          stk[cur] = sl / K;
+        gcnt[ng] = c;
+        if (c > max_c) max_c = c;
+        for (int j = 0; j < c; ++j) {
+          const int32_t sl = vec[static_cast<size_t>(j)];
+          lsl[cur]  = cur;
+          d8tk[cur] = le;
+          ssl[cur]  = sl;
+          stk[cur]  = sl / K;
           cur++;
         }
         ng++;
       }
+      flush_d8(ng, cur, max_c, /*need_sync=*/!big_eids.empty());
     }
-    if (ng == 0) return;
-    *ngrp = ng;
-    htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
-                                b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
-                                b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
-                                static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT, min_c);
+
+    // 2. Large groups (cnt > 8): fused64/256 + s64/g256 WMMA into the exact same BF16 b_moe_out_!
+    if (!big_eids.empty()) {
+      int cur = 0;
+      int min_c = 1000000;
+      int max_c = 0;
+      int ng = 0;
+      for (int le : big_eids) {
+        const auto& vec = exp_slots[static_cast<size_t>(le)];
+        for (size_t off = 0; off < vec.size(); off += 256u) {
+          const int chunk = static_cast<int>(std::min<size_t>(256u, vec.size() - off));
+          if (ng >= max_grps) {
+            *ngrp = ng;
+            htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
+                                        b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
+                                        b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
+                                        static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT, min_c);
+            ctx_->sync();
+            ng = 0; cur = 0; min_c = 1000000; max_c = 0;
+          }
+          ge[ng] = le;
+          goff[ng] = cur;
+          gcnt[ng] = chunk;
+          if (chunk < min_c) min_c = chunk;
+          if (chunk > max_c) max_c = chunk;
+          for (int j = 0; j < chunk; ++j) {
+            const int32_t sl = vec[off + static_cast<size_t>(j)];
+            ssl[cur] = sl;
+            stk[cur] = sl / K;
+            cur++;
+          }
+          ng++;
+        }
+      }
+      if (ng > 0) {
+        *ngrp = ng;
+        htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
+                                    b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
+                                    b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
+                                    static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT, min_c);
+      }
+    }
   };
 
+  static const int ced_ring_want = []() {
+    const char* e = std::getenv("DSV41_CED_RING_N");
+    return (e && *e) ? std::clamp(std::atoi(e), 16, 96) : 32;
+  }();
   int ring_n = 0;
-  if (use_ring_for_chunk && !miss_gids.empty()) ring_n = expert_cache_.acquire_prefill_ring(32);
+  if (use_ring_for_chunk && !miss_gids.empty()) ring_n = expert_cache_.acquire_prefill_ring(ced_ring_want);
 
   expert_cache_.interleave_by_drive(miss_gids);
   // Submit initial misses to saturate 2x NVMe while GPU computes hits!
@@ -7227,7 +7357,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
   // Pipeline misses through borrowed prefill_ring (long chunks) or direct S3-FIFO slots (short prompts)
   if (!miss_gids.empty()) {
     if (ring_n > 0) {
-      const int half = std::max(1, ring_n / 4);
+      const int half = (ring_n >= 48) ? std::max(1, ring_n / 3) : std::max(1, ring_n / 4);
       size_t done_miss = 0;
       int head = 0;
       while (done_miss < miss_gids.size()) {
@@ -7388,7 +7518,11 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     }
   };
 
-  const int ring_n = expert_cache_.acquire_prefill_ring(32);
+  static const int lf_ring_want = []() {
+    const char* e = std::getenv("DSV41_LF_RING_N");
+    return (e && *e) ? std::clamp(std::atoi(e), 16, 192) : 32;
+  }();
+  const int ring_n = expert_cache_.acquire_prefill_ring(lf_ring_want, /*prefer_pool=*/1);
   htr::HrxBuffer sb_moe_h_slice, sb_moe_out_slice;
   if (use_big_moe) {
     sb_moe_h_slice   = arena.alias_slice(off_sb_mh,   kBigMoeHBytes);
@@ -7403,6 +7537,8 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
       b_k3p_ssl_.size() / sizeof(int32_t),
   });
   int yoco_prewarm_cursor = 0;
+  int yoco_prewarm_b_cursor = 0;
+  static const bool no_early_yoco_pw = !env_flag_enabled("DSV41_EARLY_YOCO_PW");
 
   std::fprintf(stderr, "[LayerFirstPrefill] slot=%d rem=%d super_block=%d ub=%d ring=%d scratch=%.1f MiB\n",
                slot, rem_total, sb_max, ub, ring_n, static_cast<double>(need_bytes) / (1024.0 * 1024.0));
@@ -7480,6 +7616,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     std::vector<std::array<int64_t, 4>> tails_mc;
 
     const bool lf_prof = env_flag_enabled("DSV41_LF_PROF");
+    if (LayerProf::get().enabled) LayerProf::get().reset(S);
     double p_sub1_ms = 0, p_hits_ms = 0, p_miss_wait_ms = 0, p_miss_gpu_ms = 0, p_sub3_ms = 0, p_l20_ms = 0;
     uint64_t p_tot_hits = 0, p_tot_misses = 0;
     auto lf_now = []() { return std::chrono::steady_clock::now(); };
@@ -7568,10 +7705,18 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
                                              mc_steps[static_cast<size_t>(step_i)].tc);
       };
 
+      // Overlap Pool B (L25..L39, 100% disjoint from Pool A L0..L19!) prewarm with NVMe-idle sub1_attn_sh GPU windows!
+      if (!no_early_yoco_pw && sb_pos + S == T && l >= 2 && !has_eng && expert_cache_.free_slots_b() > 512) {
+        expert_cache_.set_prefill_bg_mode(true);
+        expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_b_cursor, 256, 512, /*pool_b_only=*/true);
+      }
       auto t_s1_0 = lf_now();
       if (use_eng_pingpong && !mc_steps.empty()) {
         start_eng_step(0, 0);
       }
+      std::vector<HtrExpertReq> early_ring_inflight;
+      std::array<uint8_t, E> early_ring_le{};
+      int n_early_ring = 0;
       // Sub-pass 1: Attention + Shared Expert + Router TopK across micro-chunks mc = 0..S
       for (size_t si = 0; si < mc_steps.size(); ++si) {
         const int mc = mc_steps[si].mc;
@@ -7659,13 +7804,19 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
             aux.lf_attn_mhc_pre_ready = true;
             aux.lf_attn_x_override = &sl_ax;
           }
+          aux.lf_moe_xrot_dst = &arena;
+          aux.lf_moe_xrot_off = off_x + static_cast<size_t>(mc) * kXBytes;
+          aux.lf_moe_xrot_done = false;
           forward_layer_slot(slot, l, tc, pos_mc, /*use_engram_stage=*/false, {},
                              /*skip_l20_comp_write=*/false, /*stop_before_moe=*/true);
           aux.lf_attn_mhc_pre_ready = false;
           aux.lf_attn_x_override = nullptr;
           aux.prefill_eng_in_override = nullptr;
-          htr_.rht128_bf16(*ctx_, arena, off_x + static_cast<size_t>(mc) * kXBytes,
-                           b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
+          aux.lf_moe_xrot_dst = nullptr;
+          if (!aux.lf_moe_xrot_done) {
+            htr_.rht128_bf16(*ctx_, arena, off_x + static_cast<size_t>(mc) * kXBytes,
+                             b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
+          }
         } else {
           ctx_->copy_d2d(arena, off_h + static_cast<size_t>(mc) * kRowBytes,
                          b_h_, 0, static_cast<size_t>(tc) * kRowBytes);
@@ -7711,6 +7862,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         } else if (has_eng && !use_eng_pingpong) {
           ctx_->sync(); // Engram direct output buffer b_eng_in_ is reused by next mc!
         }
+
       }
       if (!has_eng || use_eng_pingpong) ctx_->sync();
       if (has_eng) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
@@ -7856,23 +8008,33 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         }
       };
 
+      // Filter out experts already streaming in early_ring_inflight[0..n_early_ring-1]
+      if (n_early_ring > 0) {
+        std::vector<int> rem_miss;
+        rem_miss.reserve(miss_gids.size());
+        for (int gid : miss_gids) {
+          if (!early_ring_le[static_cast<size_t>(gid % E)]) rem_miss.push_back(gid);
+        }
+        miss_gids.swap(rem_miss);
+      }
       expert_cache_.interleave_by_drive(miss_gids);
       // Drain any background Engram prefetch BEFORE starting MoE prefill ring O_DIRECT reads!
       // Prevents concurrent 8-thread 4 KiB random Engram + 128-QD 1 MiB MoE livelock on DRAMless NVMe.
       if (!miss_gids.empty() && engram_.ready()) {
         engram_.wait_idle();
       }
-      // Submit initial misses to 2x NVMe while GPU computes cached hits!
-      std::vector<HtrExpertReq> ring_inflight;
+      // Submit remaining initial misses to 2x NVMe while GPU computes cached hits!
+      std::vector<HtrExpertReq> ring_inflight = std::move(early_ring_inflight);
       size_t next_miss = 0;
-      if (ring_n > 0 && !miss_gids.empty()) {
-        ring_inflight.resize(static_cast<size_t>(ring_n));
-        for (int r = 0; r < ring_n && next_miss < miss_gids.size(); ++r) {
+      const size_t total_ring_misses = static_cast<size_t>(n_early_ring) + miss_gids.size();
+      if (ring_n > 0 && total_ring_misses > 0) {
+        if (static_cast<int>(ring_inflight.size()) < ring_n) ring_inflight.resize(static_cast<size_t>(ring_n));
+        for (int r = n_early_ring; r < ring_n && next_miss < miss_gids.size(); ++r) {
           ring_inflight[static_cast<size_t>(r)] = expert_cache_.prefill_ring_submit(r, l, miss_gids[next_miss++]);
         }
       }
 
-      if (lf_prof) { p_tot_hits += hit_reqs.size(); p_tot_misses += miss_gids.size(); }
+      if (lf_prof) { p_tot_hits += hit_reqs.size(); p_tot_misses += total_ring_misses; }
       if (!hit_reqs.empty()) {
         auto th0 = lf_now();
         std::vector<int> hit_locals;
@@ -7886,14 +8048,14 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         if (lf_prof) p_hits_ms += lf_ms(th0, lf_now());
       }
 
-      if (!miss_gids.empty()) {
+      if (total_ring_misses > 0) {
         if (ring_n > 0) {
-          const int half = std::max(1, ring_n / 4); // 8-expert GPU batch while 24 experts stay in-flight on 2x NVMe!
+          const int half = (ring_n >= 64) ? std::max(1, ring_n / 3) : std::max(1, ring_n / 4);
           size_t done_miss = 0;
           int head = 0;
-          while (done_miss < miss_gids.size()) {
+          while (done_miss < total_ring_misses) {
             auto tw0 = lf_now();
-            const int batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(half), miss_gids.size() - done_miss));
+            const int batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(half), total_ring_misses - done_miss));
             std::vector<int> b_locals;
             b_locals.reserve(static_cast<size_t>(batch));
             for (int i = 0; i < batch; ++i) {
@@ -7939,10 +8101,22 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
 
       // During encoder layers (L6..L19) when NVMe has idle headroom, prewarm hot L20..L39 experts
       // so the 128-token YOCO CED tail hits cache instead of blocking on Pool B SSD misses!
-      if (sb_pos + S == T && ((l >= 6 && miss_gids.size() <= 32) || l >= 15)) {
-        expert_cache_.set_prefill_bg_mode(true);
-        const int batch_n = (miss_gids.size() <= 32 && l >= 6) ? 64 : 24;
-        expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, batch_n, 64);
+      if (sb_pos + S == T) {
+        if (!no_early_yoco_pw) {
+          if (total_ring_misses <= 32 && expert_cache_.free_slots_b() > 512) {
+            expert_cache_.set_prefill_bg_mode(true);
+            expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_b_cursor, 256, 512, /*pool_b_only=*/true);
+          }
+          if ((l >= 14 && total_ring_misses <= 32) || l >= 16) {
+            expert_cache_.set_prefill_bg_mode(true);
+            const int batch_n = (total_ring_misses <= 32) ? 64 : 24;
+            expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, batch_n, 64, /*pool_b_only=*/false);
+          }
+        } else if ((l >= 6 && total_ring_misses <= 32) || l >= 15) {
+          expert_cache_.set_prefill_bg_mode(true);
+          const int batch_n = (total_ring_misses <= 32 && l >= 6) ? 64 : 24;
+          expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, batch_n, 64, /*pool_b_only=*/false);
+        }
       }
 
       auto ts3_0 = lf_now();

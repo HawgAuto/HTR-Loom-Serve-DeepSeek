@@ -1651,7 +1651,12 @@ void HtrExpertCache::prefetch_background(const std::vector<int>& expert_ids, int
   if (queued_any) cv_io_.notify_one();
 }
 
-int HtrExpertCache::prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve) {
+int HtrExpertCache::free_slots_b() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return static_cast<int>(free_list_b_.size());
+}
+
+int HtrExpertCache::prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve, bool pool_b_only) {
   if (max_experts <= 0) return 0;
   constexpr int kTotalScan = 20 * Config::N_ROUTED_EXPERTS;
   std::vector<int> cands;
@@ -1659,6 +1664,7 @@ int HtrExpertCache::prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, i
   while (cursor_idx < static_cast<int>(hot_l20_l39_order_.size()) &&
          static_cast<int>(cands.size()) < max_experts) {
     int eid = hot_l20_l39_order_[static_cast<size_t>(cursor_idx++)];
+    if (pool_b_only && disk_locs_[eid].pool_id != 1) continue;
     if (has_expert_on_disk(eid) && !is_cached_or_loading(eid)) cands.push_back(eid);
   }
   const int hot_n = static_cast<int>(hot_l20_l39_order_.size());
@@ -1666,8 +1672,10 @@ int HtrExpertCache::prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, i
     int off = cursor_idx - hot_n;
     cursor_idx++;
     int l = 20 + (off / Config::N_ROUTED_EXPERTS);
+    if (pool_b_only && l < 25) continue;
     int e = off % Config::N_ROUTED_EXPERTS;
     int eid = l * Config::N_ROUTED_EXPERTS + e;
+    if (pool_b_only && disk_locs_[eid].pool_id != 1) continue;
     if (has_expert_on_disk(eid) && !is_cached_or_loading(eid)) cands.push_back(eid);
   }
   if (cands.empty()) return 0;
@@ -2068,24 +2076,27 @@ void HtrExpertCache::sort_by_disk_offset(std::vector<int>& expert_ids) const {
   }
 }
 
-int HtrExpertCache::acquire_prefill_ring(int want_slots) {
+int HtrExpertCache::acquire_prefill_ring(int want_slots, int prefer_pool) {
   std::lock_guard<std::mutex> lk(mu_);
   if (!borrowed_ring_sids_.empty()) return static_cast<int>(borrowed_ring_sids_.size());
-  // Borrow from Pool B (14.06 MiB) because Pool B slots fit BOTH Pool A and Pool B experts!
-  int avail_b = std::max(0, num_slots_b_ - 32);
-  int take = std::min(want_slots, avail_b);
+  const bool use_a = (prefer_pool == 0 && num_slots_a_ > 64);
+  const int avail = use_a ? std::max(0, num_slots_a_ - 32) : std::max(0, num_slots_b_ - 32);
+  int take = std::min(want_slots, avail);
   if (take <= 0) return 0;
 
   std::vector<int> picked;
   picked.reserve(static_cast<size_t>(take));
-  while (static_cast<int>(picked.size()) < take && !free_list_b_.empty()) {
-    picked.push_back(free_list_b_.back());
-    free_list_b_.pop_back();
+  auto& fl = use_a ? free_list_a_ : free_list_b_;
+  while (static_cast<int>(picked.size()) < take && !fl.empty()) {
+    picked.push_back(fl.back());
+    fl.pop_back();
   }
   if (static_cast<int>(picked.size()) < take) {
     struct Cand { int sid; int tier; uint64_t tick; };
     std::vector<Cand> cands;
-    for (int i = num_slots_a_; i < num_slots_; ++i) {
+    const int i0 = use_a ? 0 : num_slots_a_;
+    const int i1 = use_a ? num_slots_a_ : num_slots_;
+    for (int i = i0; i < i1; ++i) {
       const auto& sl = slots_[i];
       if (sl.state == SlotState::Landed && sl.pin_count == 0) {
         int tier = sl.demoted ? 0 : (!sl.promoted ? 1 : 2);
