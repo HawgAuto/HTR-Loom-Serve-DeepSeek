@@ -7126,6 +7126,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
                                         b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
                                         b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
                                         static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT);
+            ctx_->flush(); // overlap GPU k3p_moe_f16 with CPU scatter-add table packing!
             auto* stids = static_cast<int32_t*>(b_k3p_sc_tok_ids_.host_ptr());
             auto* stoff = static_cast<int32_t*>(b_k3p_sc_tok_off_.host_ptr());
             auto* stcnt = static_cast<int32_t*>(b_k3p_sc_tok_cnt_.host_ptr());
@@ -7226,22 +7227,22 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         }
       }
 
-      // During late encoder layers (L15..L19), prewarm hot L20..L39 experts in idle SSD headroom!
-      if (l >= 15 && sb_pos + S == T) {
+      // During encoder layers (L6..L19) when NVMe has idle headroom, prewarm hot L20..L39 experts
+      // so the 128-token YOCO CED tail hits cache instead of blocking on Pool B SSD misses!
+      if (sb_pos + S == T && ((l >= 6 && miss_gids.size() <= 8) || l >= 15)) {
         expert_cache_.set_prefill_bg_mode(true);
-        expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, 24, 128);
+        const int batch_n = (miss_gids.empty() && l >= 6) ? 64 : 24;
+        expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, batch_n, 64);
       }
 
       auto ts3_0 = lf_now();
-      // Sub-pass 3: Post-FFN mHC across micro-chunks mc = 0..S
-      for (int mc = 0; mc < S; mc += ub) {
-        const int tc = std::min(ub, S - mc);
-        ctx_->copy_d2d(arena, off_h    + static_cast<size_t>(mc) * kRowBytes,  b_h_,        0, static_cast<size_t>(tc) * kRowBytes);
-        ctx_->copy_d2d(arena, off_acc  + static_cast<size_t>(mc) * kAccBytes,  b_ffn_acc_,  0, static_cast<size_t>(tc) * kAccBytes);
-        ctx_->copy_d2d(arena, off_post + static_cast<size_t>(mc) * kPostBytes, b_mhc_post_, 0, static_cast<size_t>(tc) * kPostBytes);
-        ctx_->copy_d2d(arena, off_comb + static_cast<size_t>(mc) * kCombBytes, b_mhc_comb_, 0, static_cast<size_t>(tc) * kCombBytes);
-        ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, tc, D);
-        ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes, static_cast<size_t>(tc) * kRowBytes);
+      // Sub-pass 3: Zero-copy in-place Post-FFN mHC directly on arena slices (saves 33 GiB D2D at 16K!)
+      {
+        auto sl_h    = arena.alias_slice(off_h,    static_cast<size_t>(S) * kRowBytes);
+        auto sl_acc  = arena.alias_slice(off_acc,  static_cast<size_t>(S) * kAccBytes);
+        auto sl_post = arena.alias_slice(off_post, static_cast<size_t>(S) * kPostBytes);
+        auto sl_comb = arena.alias_slice(off_comb, static_cast<size_t>(S) * kCombBytes);
+        ops_.mhc_post_f32(*ctx_, sl_h, sl_acc, sl_h, sl_post, sl_comb, S, D);
       }
       ctx_->sync();
       if (lf_prof) p_sub3_ms += lf_ms(ts3_0, lf_now());
