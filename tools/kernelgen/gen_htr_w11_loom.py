@@ -1035,10 +1035,10 @@ class Emitter:
 
     def issue_row_state_loads_saddr(self, qw_ptr, base_ads, nt=False, use_b64_k16=False, use_k20_off=False):
         """Issue global_load_b32_saddr (or b64 for 8B-aligned k4=16, or 3x imm-off for k4=20) burst."""
-        nt_attr = " {slc = 1, dlc = 1}" if nt else ""
+        nt_attr = " {dlc = 1}" if nt == "dlc" else (" {slc = 1, dlc = 1}" if nt else "")
         if use_k20_off and len(base_ads) == 1:
             ad0 = base_ads[0]
-            nt_comma = ", slc = 1" if nt == "slc" else (", slc = 1, dlc = 1" if nt else "")
+            nt_comma = ", dlc = 1" if nt == "dlc" else (", slc = 1" if nt == "slc" else (", slc = 1, dlc = 1" if nt else ""))
             v0 = self.tmp("pw20_0"); v1 = self.tmp("pw20_1"); v2 = self.tmp("pw20_2")
             self.insn(f"{v0} = global_load_b32_saddr {ad0}, {qw_ptr}{nt_attr}")
             self.insn(f"{v1} = global_load_b32_saddr {ad0}, {qw_ptr} {{offset = 4{nt_comma}}}")
@@ -7641,14 +7641,18 @@ def emit_dense_module(out_path):
     e.label("^skf_f32")
     orb = e.tmp("orb"); otb = e.tmp("otb"); obs = e.tmp("obs"); obv = e.tmp("obv"); oad = e.tmp("oad")
     e.insn(f"{orb} = s_lshl_b32 %out_stride, {s2}\n  {otb} = s_mul_i32 %tok, {orb}\n  {obs} = s_add_u32 {otb}, {bx_b4}\n  {obv} = v_mov_b32_copy {obs}\n  {oad} = v_add_u32 {obv}, {lx16}")
-    for j in range(4): e.insn(f"global_store_b32_saddr {oad}, {yf[j]}, %out" + (f" {{offset = {j*4}}}" if j else ""))
+    y4 = e.tmp("skfy4")
+    e.insn(f"{y4} = concat({yf[0]}, {yf[1]}, {yf[2]}, {yf[3]}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>")
+    e.insn(f"global_store_b128_saddr {oad}, {y4}, %out")
     e.insn("low.br ^skf_exit")
     e.label("^skf_bf16")
     orbb = e.tmp("orbb"); otbb = e.tmp("otbb"); obsb = e.tmp("obsb"); obvb = e.tmp("obvb"); oadb = e.tmp("oadb")
     e.insn(f"{orbb} = s_lshl_b32 %out_stride, {s1}\n  {otbb} = s_mul_i32 %tok, {orbb}\n  {obsb} = s_add_u32 {otbb}, {bx_x256}\n  {obvb} = v_mov_b32_copy {obsb}\n  {oadb} = v_add_u32 {obvb}, {lx8}")
     c7f = e.v_mov(U32_7FFF, "c7f"); sel = e.v_mov(SEL_BF16_PK, "sbf")
     pk0 = e.pack_bf16x2_rne(yf[0], yf[1], c7f, sel); pk1 = e.pack_bf16x2_rne(yf[2], yf[3], c7f, sel)
-    e.insn(f"global_store_b32_saddr {oadb}, {pk0}, %out\n  global_store_b32_saddr {oadb}, {pk1}, %out {{offset = 4}}\n  low.br ^skf_exit")
+    pk64 = e.tmp("skfpk64")
+    e.insn(f"{pk64} = concat({pk0}, {pk1}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>")
+    e.insn(f"global_store_b64_saddr {oadb}, {pk64}, %out\n  low.br ^skf_exit")
     e.label("^skf_exit")
     e.insn("return")
     e.emit("}")
@@ -8485,7 +8489,7 @@ def emit_qraw_wmma_t16_k4(e, k4):
     z8 = e.tmp("t16z8")
     e.insn(f"{z8} = concat({c_zero}, {c_zero}, {c_zero}, {c_zero}, {c_zero}, {c_zero}, {c_zero}, {c_zero}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>")
 
-    rw_init = e.issue_row_state_loads_saddr(qw_row_ptr, base_ads, nt=True, use_b64_k16=(k4 == 16), use_k20_off=(k4 == 20))
+    rw_init = e.issue_row_state_loads_saddr(qw_row_ptr, base_ads, nt="dlc", use_b64_k16=(k4 == 16), use_k20_off=(k4 == 20))
     phi_i = [f"{s0}: reg<amdgpu.sgpr>", f"{qw_row_ptr}: reg<amdgpu.sgpr x2>",
              f"{z8}: reg<amdgpu.vgpr x8>"] + [f"{r_i}: reg<amdgpu.vgpr>" for r_i in rw_init]
     e.insn(f"low.br ^qt16l_{k4}({', '.join(phi_i)})")
@@ -8508,7 +8512,7 @@ def emit_qraw_wmma_t16_k4(e, k4):
         qwp_n = None; rw_n = None
         if do_prefetch:
             qwp_n = e.ptr_add_s_u64("%qwp", s_tb2)
-            rw_n = e.issue_row_state_loads_saddr(qwp_n, base_ads, nt=True, use_b64_k16=(k4 == 16), use_k20_off=(k4 == 20))
+            rw_n = e.issue_row_state_loads_saddr(qwp_n, base_ads, nt="dlc", use_b64_k16=(k4 == 16), use_k20_off=(k4 == 20))
         sts = e.finish_row_states_k4(rw_a, boff, k4, c_mask16, c_zero, c_32)
         wfs = e.emit_rdna24_decode_wf8(sts, c_gen_a, c_gen_b, c_zero, c_bias, c_m1534_s)
         wf_lo4 = e.tmp(f"t16wfl4_{tag}"); wf_hi4 = e.tmp(f"t16wfh4_{tag}")

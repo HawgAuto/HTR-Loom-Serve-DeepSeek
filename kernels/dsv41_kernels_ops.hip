@@ -6701,6 +6701,267 @@ void k_dspark_top8_step(
   }
 }
 
+// Wave 21C: Zero-copy DSpark tree-chain kernels for single-HrxGraph execution (zero copy_d2d, zero host writes).
+extern "C" __global__ __launch_bounds__(32, 1)
+void k_dspark_tree_init_meta(
+    float* __restrict__ row_max,
+    int32_t* __restrict__ cand_count,
+    int K) {
+  const int i = threadIdx.x;
+  if (i < K) {
+    row_max[i] = -1e30f;
+    cand_count[i] = 0;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_markov_add_step_q4_v2_oop(
+    float* __restrict__ dst_logits,
+    const float* __restrict__ src_logits,
+    const uint16_t* __restrict__ markov_embed,
+    const uint32_t* __restrict__ head_q4,
+    const uint16_t* __restrict__ head_scale_f16,
+    const int32_t* __restrict__ out_toks,
+    float* __restrict__ row_max,
+    int step, int rows, int V) {
+  (void)rows;
+  constexpr int R = 256;
+  __shared__ uint32_t s_emb[R / 4];
+  __shared__ int32_t s_emb_sum8[16];
+  __shared__ float s_top[8], s_scale, s_max[8];
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const float v = bf16_to_f32(markov_embed[(size_t)out_toks[step == 0 ? 5 : step - 1] * R + tid]);
+  float top = fabsf(v);
+  for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor(top, o, 32));
+  if (lane == 0) s_top[wave] = top;
+  __syncthreads();
+  for (int w = 0; w < 8; ++w) top = fmaxf(top, s_top[w]);
+  const float top_safe = fmaxf(top, 1e-20f);
+  const float scale = top_safe * (1.0f / 127.0f);
+  const float inv_s = 127.0f * __builtin_amdgcn_rcpf(top_safe);
+  const int8_t qi = (int8_t)rintf(v * inv_s);
+  reinterpret_cast<int8_t*>(s_emb)[tid] = qi;
+  int gsum = (int)qi;
+  gsum += __shfl_xor(gsum, 8, 32);
+  gsum += __shfl_xor(gsum, 4, 32);
+  gsum += __shfl_xor(gsum, 2, 32);
+  gsum += __shfl_xor(gsum, 1, 32);
+  if ((tid & 15) == 0) s_emb_sum8[tid >> 4] = gsum * 8;
+  if (tid == 0) s_scale = scale;
+  __syncthreads();
+
+  const int col = lane & 15;
+  const uint32_t e0 = s_emb[col * 4 + 0];
+  const uint32_t e1 = s_emb[col * 4 + 1];
+  const uint32_t e2 = s_emb[col * 4 + 2];
+  const uint32_t e3 = s_emb[col * 4 + 3];
+  const int32_t esum = s_emb_sum8[col];
+  const float sc = s_scale;
+  const float* src_row = src_logits + (size_t)step * V;
+  float* dst_row = dst_logits + (size_t)step * V;
+  float mx = -1e30f;
+
+  const int base_row = blockIdx.x * 128 + wave * 2 + (lane >> 4);
+#pragma unroll 4
+  for (int u = 0; u < 8; ++u) {
+    const int row = base_row + u * 16;
+    if (row < V) {
+      const uint2 wp = reinterpret_cast<const uint2*>(head_q4 + (size_t)row * 32u + (size_t)col * 2u)[0];
+      const float g_sc = static_cast<float>(reinterpret_cast<const _Float16*>(head_scale_f16)[(size_t)row * 8u + (size_t)(col >> 1)]);
+      const uint32_t w0_lo = wp.x & 0x0F0F0F0Fu;
+      const uint32_t w0_hi = (wp.x >> 4) & 0x0F0F0F0Fu;
+      const uint32_t w1_lo = wp.y & 0x0F0F0F0Fu;
+      const uint32_t w1_hi = (wp.y >> 4) & 0x0F0F0F0Fu;
+      int acc = 0;
+      acc = __builtin_amdgcn_sudot4(false, w0_lo, true, e0, acc, false);
+      acc = __builtin_amdgcn_sudot4(false, w0_hi, true, e1, acc, false);
+      acc = __builtin_amdgcn_sudot4(false, w1_lo, true, e2, acc, false);
+      acc = __builtin_amdgcn_sudot4(false, w1_hi, true, e3, acc, false);
+      float fsum = (float)(acc - esum) * g_sc;
+      for (int o = 8; o > 0; o >>= 1) fsum += __shfl_xor(fsum, o, 32);
+      if (col == 0) {
+        const float val = src_row[row] + fsum * sc;
+        dst_row[row] = val;
+        mx = fmaxf(mx, val);
+      }
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+  if (lane == 0) s_max[wave] = mx;
+  __syncthreads();
+  if (tid == 0) {
+    float bmx = s_max[0];
+    for (int w = 1; w < 8; ++w) bmx = fmaxf(bmx, s_max[w]);
+    atomicMax(row_max + step, bmx);
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_candidates_meta(
+    int32_t* __restrict__ list,
+    int32_t* __restrict__ count,
+    const float* __restrict__ lg,
+    const float* __restrict__ row_max,
+    const uint32_t* __restrict__ draft_meta,
+    int step, int V) {
+  const int tid = threadIdx.x, lane = tid & 31;
+  const float inv_t = __uint_as_float(draft_meta[7]);
+  const float cut = row_max[step] - (inv_t == 0.0f ? 11.5f : 18.0f * __builtin_amdgcn_rcpf(inv_t));
+  uint32_t keep = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = blockIdx.x * 1024 + j * 256 + tid;
+    if (i < V && lg[i] >= cut) keep |= 1u << j;
+  }
+  const int mine = __builtin_popcount(keep);
+  int before = 0, total = mine;
+  for (int o = 1; o < 32; o <<= 1) {
+    const int other = __shfl_xor(total, o, 32);
+    if (lane & o) before += other;
+    total += other;
+  }
+  if (total == 0) return;
+  int base = 0;
+  if (lane == 0) base = atomicAdd(count, total);
+  base = __shfl(base, 0, 32) + before;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if ((keep >> j) & 1) list[base++] = blockIdx.x * 1024 + j * 256 + tid;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 1)
+void k_dspark_top8_step_meta(
+    int32_t* __restrict__ out_toks,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_scores,
+    const float* __restrict__ lg,
+    const float* __restrict__ row_max,
+    const int32_t* __restrict__ list,
+    const int32_t* __restrict__ count,
+    const uint32_t* __restrict__ draft_meta,
+    int step) {
+  constexpr int kBins = 512;
+  constexpr float kFixed = 4294967296.0f;
+  __shared__ float s_wave[8];
+  __shared__ unsigned long long s_mass[kBins], s_sum;
+  __shared__ int32_t s_id[8];
+  __shared__ uint32_t s_count[kBins];
+  __shared__ float s_cut;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+
+  const uint32_t seed_lo = draft_meta[3];
+  const uint32_t seed_hi = draft_meta[4];
+  const uint32_t branch  = draft_meta[5];
+  const float inv_t      = __uint_as_float(draft_meta[7]);
+  const float top_p      = __uint_as_float(draft_meta[8]);
+  const float min_p      = __uint_as_float(draft_meta[9]);
+  const int top_k        = static_cast<int32_t>(draft_meta[10]);
+  const uint32_t pos     = draft_meta[11] + static_cast<uint32_t>(step);
+
+  const float mx = row_max[step];
+  const int n = count[0];
+
+  float cut = -1e30f;
+  if (inv_t != 0.0f && (top_p < 0.9999f || top_k > 0 || min_p > 0.0f)) {
+    for (int i = tid; i < kBins; i += 256) { s_mass[i] = 0ull; s_count[i] = 0u; }
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+      const float z = (mx - lg[list[i]]) * inv_t;
+      if (z >= 16.0f) continue;
+      const int bin = (int)(z * 32.0f);
+      atomicAdd(&s_mass[bin], (unsigned long long)(__expf(-z) * kFixed));
+      atomicAdd(&s_count[bin], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      unsigned long long total = 0ull, mass = 0ull;
+      for (int b = 0; b < kBins; ++b) total += s_mass[b];
+      const uint32_t want = top_k > 0 ? (uint32_t)top_k : 0xFFFFFFFFu;
+      uint32_t cnt = 0u;
+      int b = 0;
+      for (; b < kBins - 1; ++b) {
+        mass += s_mass[b];
+        cnt += s_count[b];
+        if ((top_p < 0.9999f && (float)mass >= top_p * (float)total) || cnt >= want) break;
+      }
+      float z = (float)(b + 1) * (1.0f / 32.0f);
+      if (min_p > 0.0f) z = fminf(z, -logf(min_p));
+      s_cut = mx - z * __builtin_amdgcn_rcpf(inv_t);
+    }
+    __syncthreads();
+    cut = s_cut;
+    __syncthreads();
+  }
+
+  float v8[8];
+  int32_t i8[8];
+  for (int j = 0; j < 8; ++j) { v8[j] = -1e30f; i8[j] = 0; }
+  unsigned long long sum = 0ull;
+  for (int k = tid; k < n; k += 256) {
+    const int32_t i = list[k];
+    float v = lg[i];
+    if (inv_t == 0.0f) {
+      sum += (unsigned long long)(__expf(v - mx) * kFixed);
+    } else {
+      if (v < cut) continue;
+      v *= inv_t;
+      if (v + dsv41::kMaxPhiloxGumbel <= v8[7]) continue;
+      v += dsv41::philox_gumbel_f32(seed_lo, seed_hi, pos, branch, (uint32_t)i);
+    }
+    if (v < v8[7] || (v == v8[7] && i > i8[7])) continue;
+    int32_t id = i;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (v > v8[j] || (v == v8[j] && id < i8[j])) {
+        const float tv = v8[j]; const int32_t ti = i8[j];
+        v8[j] = v; i8[j] = id;
+        v = tv; id = ti;
+      }
+    }
+  }
+  float hv = v8[0];
+  int32_t hi = i8[0];
+  int head = 0;
+  for (int j = 0; j < 8; ++j) {
+    float bv = hv;
+    int32_t bi = hi;
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(bv, o, 32);
+      const int32_t oi = __shfl_xor(bi, o, 32);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { s_wave[wave] = bv; s_id[wave] = bi; }
+    __syncthreads();
+    bv = s_wave[0];
+    bi = s_id[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_wave[w] > bv || (s_wave[w] == bv && s_id[w] < bi)) { bv = s_wave[w]; bi = s_id[w]; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      out_ids[j] = bi;
+      out_scores[j] = bv;
+      if (j == 0) out_toks[step] = bi;
+    }
+    if (hi == bi && hv == bv && hv > -1e30f) {
+      ++head;
+      hv = -1e30f;
+      hi = 0;
+#pragma unroll
+      for (int q = 1; q < 8; ++q) if (q == head) { hv = v8[q]; hi = i8[q]; }
+    }
+  }
+  if (tid == 0) s_sum = 0ull;
+  __syncthreads();
+  atomicAdd(&s_sum, sum);
+  __syncthreads();
+  if (tid == 0) {
+    out_scores[8] = inv_t == 0.0f ? mx + logf((float)((double)s_sum / kFixed)) : 0.0f;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+  }
+}
+
 // Coalesced split [M, 2*INTER] FP32 -> g_dst[M, INTER] + u_dst[M, INTER] (for NPU sh_w1+w3 prefill)
 extern "C" __global__ void k_split_gu_f32(
     float* __restrict__ g_dst,

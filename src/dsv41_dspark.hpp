@@ -23,9 +23,15 @@ struct alignas(8) DSparkDraftMeta {
   uint32_t seed_lo = 0;
   uint32_t seed_hi = 0;
   uint32_t branch_id = 0;
-  float inv_t = 0.0f;  // 1 / draft temperature, 0 = greedy
+  float inv_t = 0.0f;       // offset 24 (u32[6]): 1 / draft temperature, 0 = greedy
+  float tree_inv_t = 0.0f;  // offset 28 (u32[7]): 1 / tree sampling temperature, 0 = greedy
+  float tree_top_p = 1.0f;  // offset 32 (u32[8])
+  float tree_min_p = 0.0f;  // offset 36 (u32[9])
+  int32_t tree_top_k = 0;   // offset 40 (u32[10])
+  uint32_t tree_pos0 = 0;   // offset 44 (u32[11])
 };
 static_assert(offsetof(DSparkDraftMeta, inv_t) == 24, "the kernels read DSparkDraftMeta by offset");
+static_assert(offsetof(DSparkDraftMeta, tree_inv_t) == 28 && sizeof(DSparkDraftMeta) <= 64, "DSparkDraftMeta tree offsets");
 
 // One chat's request in a draft batch.
 struct DSparkDraftJob {
@@ -176,7 +182,7 @@ class Dsv41DSpark {
   void init_frspec_markov_q4(const htr::HrxContext& ctx, const Dsv41Weights& weights);
   void init_markov_q8(const Dsv41DSparkWeights& ds);
   void init_markov_q4(const Dsv41DSparkWeights& ds);
-  void dispatch_top8(const htr::HrxContext& ctx, int step, const DraftSampling& how);
+  void dispatch_top8(const htr::HrxContext& ctx, int step, const DraftSampling& how, const htr::HrxBuffer* logits_buf = nullptr);
   DraftTop8 read_top8(int step, bool greedy) const;
   void dispatch_zero_win_kv(const htr::HrxContext& ctx, int slot, int start_row, int clear_cnt);
 
@@ -262,6 +268,7 @@ class Dsv41DSpark {
   bool use_markov_q4_ = false;
   bool use_markov_q4_v2_ = false;
   bool has_single_graph_ops_ = false;
+  bool has_tree_graph_ops_ = false;
   htr::HrxBuffer b_row_max_;       // F32  [5] highest logit after the Markov head, chat 0
   htr::HrxBuffer b_cand_;          // I32  [VOCAB_SIZE] tokens worth a look
   htr::HrxBuffer b_cand_count_;    // I32  [5]
@@ -298,6 +305,11 @@ class Dsv41DSpark {
     htr::HrxGraph g;
   };
   std::vector<std::array<std::array<SingleDraftGraph, Config::DSPARK_BLOCK_SIZE + 1>, 2>> single_graphs_;
+  struct TreeTailGraph {
+    bool ready = false;
+    htr::HrxGraph g;
+  };
+  std::array<std::array<TreeTailGraph, Config::DSPARK_BLOCK_SIZE + 1>, 2> tree_tail_graphs_;
 
   bool run_backbone_and_head(const htr::HrxContext& ctx,
                              const Dsv41OpsHrx& ops,

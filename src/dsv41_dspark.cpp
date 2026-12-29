@@ -34,6 +34,10 @@ inline constexpr const char* kSymDsparkAttnRopeBf16 = "k_dspark_attn_rope_bf16";
 inline constexpr const char* kSymPickConfStep = "k_dspark_pick_conf_step";
 inline constexpr const char* kSymCandidates = "k_dspark_candidates";
 inline constexpr const char* kSymTop8Step = "k_dspark_top8_step";
+inline constexpr const char* kSymTreeInitMeta = "k_dspark_tree_init_meta";
+inline constexpr const char* kSymMarkovAddStepQ4V2Oop = "k_dspark_markov_add_step_q4_v2_oop";
+inline constexpr const char* kSymCandidatesMeta = "k_dspark_candidates_meta";
+inline constexpr const char* kSymTop8StepMeta = "k_dspark_top8_step_meta";
 
 // Pure-Loom fast DSpark kernels (dsv41_dspark_fast.hsaco)
 inline constexpr const char* kSymSeedMtpH = "dspark_seed_mtp_h";
@@ -253,6 +257,17 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   (void)mod_ops_.get_export(kSymPickConfStep);
   (void)mod_ops_.get_export(kSymCandidates);
   (void)mod_ops_.get_export(kSymTop8Step);
+  has_tree_graph_ops_ = use_markov_q4_v2_ && !env_flag("DSV41_NO_DSPARK_TREE_GRAPH");
+  if (has_tree_graph_ops_) {
+    try {
+      (void)mod_ops_.get_export(kSymTreeInitMeta);
+      (void)mod_ops_.get_export(kSymMarkovAddStepQ4V2Oop);
+      (void)mod_ops_.get_export(kSymCandidatesMeta);
+      (void)mod_ops_.get_export(kSymTop8StepMeta);
+    } catch (...) {
+      has_tree_graph_ops_ = false;
+    }
+  }
 
   // Load pure-Loom fast DSpark kernels if present alongside ops hsaco (or override env).
   mod_fast_loaded_ = false;
@@ -1301,7 +1316,9 @@ bool Dsv41DSpark::can_draft(const Dsv41Weights& weights, int slot, int K) const 
   return true;
 }
 
-void Dsv41DSpark::dispatch_top8(const htr::HrxContext& ctx, int step, const DraftSampling& how) {
+void Dsv41DSpark::dispatch_top8(const htr::HrxContext& ctx, int step, const DraftSampling& how,
+                                const htr::HrxBuffer* logits_buf) {
+  const auto& lg = logits_buf ? *logits_buf : b_mtp_logits_;
   const size_t row = static_cast<size_t>(step);
   const size_t logits = row * Config::VOCAB_SIZE * sizeof(float);
   struct __attribute__((packed)) C {
@@ -1317,14 +1334,14 @@ void Dsv41DSpark::dispatch_top8(const htr::HrxContext& ctx, int step, const Draf
     c.min_p = how.sp->min_p;
     c.top_k = how.sp->top_k;
   }
-  hrx_buffer_ref_t lrefs[4] = {b_cand_.ref(), b_cand_count_.ref(row * 4), b_mtp_logits_.ref(logits), b_row_max_.ref()};
+  hrx_buffer_ref_t lrefs[4] = {b_cand_.ref(), b_cand_count_.ref(row * 4), lg.ref(logits), b_row_max_.ref()};
   struct __attribute__((packed)) L {
     int32_t step, V;
     float inv_t;
   } l{step, Config::VOCAB_SIZE, c.inv_t};
   ctx.dispatch(mod_ops_, kSymCandidates, cdiv(Config::VOCAB_SIZE, 1024), 1, 1, lrefs, 4, &l, sizeof(l), 256, 1, 1);
   hrx_buffer_ref_t refs[7] = {b_mtp_toks_.ref(), b_top_ids_.ref(row * 64), b_top_scores_.ref(row * 64),
-                              b_mtp_logits_.ref(logits), b_row_max_.ref(), b_cand_.ref(), b_cand_count_.ref(row * 4)};
+                              lg.ref(logits), b_row_max_.ref(), b_cand_.ref(), b_cand_count_.ref(row * 4)};
   ctx.dispatch(mod_ops_, kSymTop8Step, 1, 1, 1, refs, 7, &c, sizeof(c), 256, 1, 1);
 }
 
@@ -1355,10 +1372,74 @@ bool Dsv41DSpark::draft_tree_chain(const htr::HrxContext& ctx,
   if (!can_draft(weights, slot, K)) return false;
   DSparkDraftJob job{slot, last_tok, main_pos, std::min(K, Config::DSPARK_BLOCK_SIZE)};
   job.pos0 = static_cast<uint32_t>(main_pos + 1);
+  job.seed_lo = how.seed_lo;
+  job.seed_hi = how.seed_hi;
+  job.branch_id = how.branch_id;
   const bool no_frspec = std::exchange(frspec_disabled_, true);  // the tree needs logits for every token
   int mslot = 0;
   run_backbone_and_head(ctx, ops, htr, weights, &job, 1, job.K, cos0, mslot);
   frspec_disabled_ = no_frspec;
+
+  static const bool use_graph = !env_flag("DSV41_NO_DSPARK_GRAPH");
+  if (has_tree_graph_ops_ && use_graph) {
+    auto* dm = reinterpret_cast<DSparkDraftMeta*>(b_draft_meta_[static_cast<size_t>(mslot)].host_ptr());
+    dm->tree_inv_t = how.sp ? (1.0f / std::max(1e-4f, how.sp->temperature)) : 0.0f;
+    dm->tree_top_p = how.sp ? how.sp->top_p : 1.0f;
+    dm->tree_min_p = how.sp ? how.sp->min_p : 0.0f;
+    dm->tree_top_k = how.sp ? how.sp->top_k : 0;
+    dm->tree_pos0  = how.pos0;
+
+    auto& tg = tree_tail_graphs_[static_cast<size_t>(mslot)][static_cast<size_t>(job.K)];
+    if (!tg.ready) {
+      const auto& meta_buf = b_draft_meta_[static_cast<size_t>(mslot)];
+      const auto& ds = weights.dspark();
+      tg.g.begin(ctx.gpu());
+      {
+        DsparkCaptureGuard cg(ctx, &tg.g);
+        {
+          hrx_buffer_ref_t irefs[2] = {b_row_max_.ref(), b_cand_count_.ref()};
+          int32_t ki = job.K;
+          ctx.dispatch(mod_ops_, kSymTreeInitMeta, 1u, 1u, 1u, irefs, 2, &ki, sizeof(ki), 32u, 1u, 1u);
+        }
+        for (int step = 0; step < job.K; ++step) {
+          const size_t row = static_cast<size_t>(step);
+          const size_t loff = row * Config::VOCAB_SIZE * sizeof(float);
+          {
+            hrx_buffer_ref_t mrefs[7] = {
+                b_tree_base_.ref(), b_mtp_logits_.ref(), ds.markov_embed.ref(),
+                b_mkv_full_q4_.ref(), b_mkv_full_q4s_.ref(), b_mtp_toks_.ref(), b_row_max_.ref()};
+            struct __attribute__((packed)) C2 { int32_t step, rows, V; } c2{step, job.K, Config::VOCAB_SIZE};
+            ctx.dispatch(mod_ops_, kSymMarkovAddStepQ4V2Oop, cdiv(Config::VOCAB_SIZE, 128), 1u, 1u,
+                         mrefs, 7, &c2, sizeof(c2), 256u, 1u, 1u);
+          }
+          {
+            hrx_buffer_ref_t lrefs[5] = {
+                b_cand_.ref(), b_cand_count_.ref(row * 4), b_tree_base_.ref(loff),
+                b_row_max_.ref(), meta_buf.ref()};
+            struct __attribute__((packed)) LM { int32_t step, V; } lm{step, Config::VOCAB_SIZE};
+            ctx.dispatch(mod_ops_, kSymCandidatesMeta, cdiv(Config::VOCAB_SIZE, 1024), 1u, 1u,
+                         lrefs, 5, &lm, sizeof(lm), 256u, 1u, 1u);
+          }
+          {
+            hrx_buffer_ref_t trefs[8] = {
+                b_mtp_toks_.ref(), b_top_ids_.ref(row * 64), b_top_scores_.ref(row * 64),
+                b_tree_base_.ref(loff), b_row_max_.ref(), b_cand_.ref(),
+                b_cand_count_.ref(row * 4), meta_buf.ref()};
+            int32_t st_i = step;
+            ctx.dispatch(mod_ops_, kSymTop8StepMeta, 1u, 1u, 1u,
+                         trefs, 8, &st_i, sizeof(st_i), 256u, 1u, 1u);
+          }
+        }
+      }
+      tg.g.instantiate(ctx.compute_queue());
+      tg.ready = true;
+    }
+    tg.g.launch(ctx.stream());
+    ctx.sync();
+    for (int step = 0; step < job.K; ++step) out[step] = read_top8(step, how.sp == nullptr);
+    return true;
+  }
+
   for (int step = 0; step < job.K; ++step) {
     static_cast<float*>(b_row_max_.host_ptr())[step] = -1e30f;
     static_cast<int32_t*>(b_cand_count_.host_ptr())[step] = 0;
@@ -1375,10 +1456,24 @@ bool Dsv41DSpark::draft_tree_chain(const htr::HrxContext& ctx,
 
 DraftTop8 Dsv41DSpark::draft_tree_branch(const htr::HrxContext& ctx, const Dsv41Weights& weights,
                                          int step, int32_t prev_tok, const DraftSampling& how) {
-  const size_t bytes = static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(float), off = static_cast<size_t>(step) * bytes;
   static_cast<int32_t*>(b_mtp_toks_.host_ptr())[step > 0 ? step - 1 : Config::DSPARK_BLOCK_SIZE] = prev_tok;
   static_cast<float*>(b_row_max_.host_ptr())[step] = -1e30f;
   static_cast<int32_t*>(b_cand_count_.host_ptr())[step] = 0;
+  static const bool use_graph = !env_flag("DSV41_NO_DSPARK_GRAPH");
+  if (has_tree_graph_ops_ && use_graph) {
+    // b_mtp_logits_ holds pristine pre-Markov logits; write post-Markov directly into b_tree_base_ (zero copy_d2d!).
+    const auto& ds = weights.dspark();
+    hrx_buffer_ref_t mrefs[7] = {
+        b_tree_base_.ref(), b_mtp_logits_.ref(), ds.markov_embed.ref(),
+        b_mkv_full_q4_.ref(), b_mkv_full_q4s_.ref(), b_mtp_toks_.ref(), b_row_max_.ref()};
+    struct __attribute__((packed)) C2 { int32_t step, rows, V; } c2{step, 0, Config::VOCAB_SIZE};
+    ctx.dispatch(mod_ops_, kSymMarkovAddStepQ4V2Oop, cdiv(Config::VOCAB_SIZE, 128), 1u, 1u,
+                 mrefs, 7, &c2, sizeof(c2), 256u, 1u, 1u);
+    dispatch_top8(ctx, step, how, &b_tree_base_);
+    ctx.sync();
+    return read_top8(step, how.sp == nullptr);
+  }
+  const size_t bytes = static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(float), off = static_cast<size_t>(step) * bytes;
   ctx.copy_d2d(b_tree_base_, off, b_mtp_logits_, off, bytes);
   dispatch_markov_add(ctx, weights.dspark(), step, /*mask=*/1, /*rows=*/0);
   dispatch_top8(ctx, step, how);
