@@ -170,6 +170,9 @@ class Dsv41HttpServer {
   void set_think_budget(int budget) { default_think_budget_ = budget; }
   // Longest silence during a request before the server sends a keep-alive. 0 turns them off.
   void set_keepalive_ms(int ms) { keepalive_ms_ = ms; }
+  void set_request_timeout_ms(int ms) { request_timeout_ms_ = ms; }
+  void set_list_requests_fn(std::function<std::string()> fn) { list_requests_fn_ = std::move(fn); }
+  void set_cancel_request_fn(std::function<bool(const std::string&)> fn) { cancel_request_fn_ = std::move(fn); }
   void set_max_connections(size_t max_conns) { max_conns_ = (max_conns > 0) ? max_conns : 1; }
 
   bool start(const std::string& host, int port);
@@ -183,7 +186,8 @@ class Dsv41HttpServer {
   class ClientLink {
    public:
     enum class Kind : uint8_t { Json, OpenAiSse, AnthropicSse };
-    ClientLink(Dsv41HttpServer& srv, int fd, std::atomic<bool>& cancelled, Kind kind);
+    ClientLink(Dsv41HttpServer& srv, int fd, std::atomic<bool>& cancelled, Kind kind,
+               std::atomic<int>* cancel_reason = nullptr);
     ~ClientLink() { close(); }
     ClientLink(const ClientLink&) = delete;
     ClientLink& operator=(const ClientLink&) = delete;
@@ -201,8 +205,10 @@ class Dsv41HttpServer {
     Dsv41HttpServer& srv_;
     const int fd_;
     std::atomic<bool>& cancelled_;
+    std::atomic<int>* cancel_reason_ = nullptr;
     const Kind kind_;
     std::mutex send_mu_;
+    std::chrono::steady_clock::time_point started_;
     std::chrono::steady_clock::time_point last_send_;
     bool json_started_ = false;
     bool open_ = true;
@@ -212,10 +218,12 @@ class Dsv41HttpServer {
   void worker_loop();
   void disconnect_watch_loop();
   void handle_client(int fd);
-  void handle_openai_chat(int fd, const std::string& body, bool keep_alive, bool& sse_started);
-  void handle_openai_completions(int fd, const std::string& body, bool keep_alive, bool& sse_started);
-  void handle_openai_responses(int fd, const std::string& body, bool keep_alive, bool& sse_started);
-  void handle_anthropic_messages(int fd, const std::string& body, bool keep_alive, bool& sse_started);
+  void handle_openai_chat(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id);
+  void handle_openai_completions(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id);
+  void handle_openai_responses(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id);
+  void handle_anthropic_messages(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id);
+  void handle_list_requests(int fd, bool keep_alive);
+  void handle_cancel_request(int fd, const std::string& req_id, bool keep_alive);
   bool prepare_images(GenerationRequest& gen, std::string& err) const;
   void handle_anthropic_count_tokens(int fd, const std::string& body, bool keep_alive);
   void handle_tokenize(int fd, const std::string& body, bool keep_alive);
@@ -235,6 +243,9 @@ class Dsv41HttpServer {
   int default_think_budget_ = 0;
   size_t max_conns_ = kMaxActiveConns;
   int keepalive_ms_ = 10000;
+  int request_timeout_ms_ = 0;
+  std::function<std::string()> list_requests_fn_;
+  std::function<bool(const std::string&)> cancel_request_fn_;
 
   std::atomic<int> listen_fd_{-1};
   int bound_port_ = 0;

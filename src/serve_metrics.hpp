@@ -16,6 +16,10 @@ struct ServeMetrics {
   std::atomic<uint64_t> requests_finished_stop{0};
   std::atomic<uint64_t> requests_finished_length{0};
   std::atomic<uint64_t> requests_finished_abort{0};
+  std::atomic<uint64_t> requests_cancelled_disconnect{0};
+  std::atomic<uint64_t> requests_cancelled_explicit{0};
+  std::atomic<uint64_t> requests_cancelled_timeout{0};
+  std::atomic<uint64_t> requests_cancelled_queued{0};
   std::atomic<uint64_t> input_tokens{0};        // all prompt tokens, including prefix-cache hits
   std::atomic<uint64_t> prefill_computed{0};    // prompt tokens actually prefilled (excludes cache hits)
   std::atomic<uint64_t> prefix_cached{0};       // prompt tokens restored from the prefix cache
@@ -63,6 +67,11 @@ struct ServeMetrics {
     out += "loom_serve_server_finished_requests_total{model=\"" + model_id + "\",reason=\"stop\"} " + ull(u(requests_finished_stop)) + "\n";
     out += "loom_serve_server_finished_requests_total{model=\"" + model_id + "\",reason=\"length\"} " + ull(u(requests_finished_length)) + "\n";
     out += "loom_serve_server_finished_requests_total{model=\"" + model_id + "\",reason=\"abort\"} " + ull(u(requests_finished_abort)) + "\n";
+    out += "# HELP loom_serve_server_cancelled_requests_total Cancelled/aborted requests by cause.\n# TYPE loom_serve_server_cancelled_requests_total counter\n";
+    out += "loom_serve_server_cancelled_requests_total{model=\"" + model_id + "\",reason=\"disconnect\"} " + ull(u(requests_cancelled_disconnect)) + "\n";
+    out += "loom_serve_server_cancelled_requests_total{model=\"" + model_id + "\",reason=\"explicit\"} " + ull(u(requests_cancelled_explicit)) + "\n";
+    out += "loom_serve_server_cancelled_requests_total{model=\"" + model_id + "\",reason=\"timeout\"} " + ull(u(requests_cancelled_timeout)) + "\n";
+    out += "loom_serve_server_cancelled_requests_total{model=\"" + model_id + "\",reason=\"queued\"} " + ull(u(requests_cancelled_queued)) + "\n";
     out += "# HELP loom_serve_draft_tokens_total DSpark speculative draft tokens.\n# TYPE loom_serve_draft_tokens_total counter\n";
     out += "loom_serve_draft_tokens_total{model=\"" + model_id + "\",field=\"draft_proposed_tokens\"} " + ull(u(draft_proposed)) + "\n";
     out += "loom_serve_draft_tokens_total{model=\"" + model_id + "\",field=\"draft_accepted_inputs\"} " + ull(u(draft_accepted)) + "\n";

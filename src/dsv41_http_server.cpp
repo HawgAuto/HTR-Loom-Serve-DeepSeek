@@ -626,7 +626,9 @@ ReadReqStatus read_http_request(int fd,
                                 std::string& method,
                                 std::string& path,
                                 std::string& body,
-                                bool& keep_alive) {
+                                bool& keep_alive,
+                                std::string* out_req_id = nullptr) {
+  if (out_req_id) out_req_id->clear();
   keep_alive = false;
   constexpr size_t kMaxReqBytes = ChunkedBodyDecoder::kDefaultMaxBytes;
   constexpr size_t kMaxHeaderBytes = 256 * 1024;
@@ -689,6 +691,10 @@ ReadReqStatus read_http_request(int fd,
       } else if (ascii_iequals(k, "connection")) {
         if (ascii_contains_ci(v, "close")) keep_alive = false;
         else if (ascii_contains_ci(v, "keep-alive")) keep_alive = true;
+      } else if (out_req_id && ascii_iequals(k, "x-request-id")) {
+        size_t ve = v.size();
+        while (ve > 0 && (v[ve - 1] == ' ' || v[ve - 1] == '\t')) --ve;
+        if (ve > 0 && ve <= 128) out_req_id->assign(v.data(), ve);
       }
     }
     if (next == std::string_view::npos) break;
@@ -1669,8 +1675,10 @@ void Dsv41HttpServer::worker_loop() {
   }
 }
 
-Dsv41HttpServer::ClientLink::ClientLink(Dsv41HttpServer& srv, int fd, std::atomic<bool>& cancelled, Kind kind)
-    : srv_(srv), fd_(fd), cancelled_(cancelled), kind_(kind), last_send_(std::chrono::steady_clock::now()) {
+Dsv41HttpServer::ClientLink::ClientLink(Dsv41HttpServer& srv, int fd, std::atomic<bool>& cancelled, Kind kind,
+                                        std::atomic<int>* cancel_reason)
+    : srv_(srv), fd_(fd), cancelled_(cancelled), cancel_reason_(cancel_reason), kind_(kind),
+      started_(std::chrono::steady_clock::now()), last_send_(started_) {
   {
     std::lock_guard<std::mutex> lk(srv_.watch_mu_);
     srv_.links_.push_back(this);
@@ -1742,8 +1750,18 @@ void Dsv41HttpServer::disconnect_watch_loop() {
     const auto now = std::chrono::steady_clock::now();
     for (ClientLink* link : links_) {
       if (link->cancelled_.load(std::memory_order_relaxed)) continue;
-      if (client_socket_disconnected(link->fd_)) link->cancelled_.store(true, std::memory_order_release);
-      else if (keepalive_ms_ > 0) link->send_keepalive(now);
+      if (client_socket_disconnected(link->fd_)) {
+        if (link->cancel_reason_) {
+          int exp = 0; link->cancel_reason_->compare_exchange_strong(exp, 1, std::memory_order_acq_rel);
+        }
+        link->cancelled_.store(true, std::memory_order_release);
+      } else if (request_timeout_ms_ > 0 &&
+                 std::chrono::duration_cast<std::chrono::milliseconds>(now - link->started_).count() >= request_timeout_ms_) {
+        if (link->cancel_reason_) {
+          int exp = 0; link->cancel_reason_->compare_exchange_strong(exp, 3, std::memory_order_acq_rel);
+        }
+        link->cancelled_.store(true, std::memory_order_release);
+      } else if (keepalive_ms_ > 0) link->send_keepalive(now);
     }
   }
 }
@@ -1751,9 +1769,9 @@ void Dsv41HttpServer::disconnect_watch_loop() {
 void Dsv41HttpServer::handle_client(int fd) {
   constexpr int kMaxKeepAliveReqs = 100;
   for (int req_i = 0; req_i < kMaxKeepAliveReqs && running_.load(std::memory_order_acquire); ++req_i) {
-    std::string method, path, body;
+    std::string method, path, body, hdr_req_id;
     bool keep_alive = false;
-    const ReadReqStatus rs = read_http_request(fd, method, path, body, keep_alive);
+    const ReadReqStatus rs = read_http_request(fd, method, path, body, keep_alive, &hdr_req_id);
     if (rs == ReadReqStatus::PayloadTooLarge) {
       send_json_error(fd, 413, "Payload Too Large", "request body exceeds maximum allowed size");
       return;
@@ -1774,6 +1792,14 @@ void Dsv41HttpServer::handle_client(int fd) {
         handle_ready(fd, is_head, keep_alive);
       } else if (method == "GET" && path == "/metrics") {
         handle_metrics(fd, keep_alive);
+      } else if (method == "GET" && (path == "/v1/requests" || path == "/requests")) {
+        handle_list_requests(fd, keep_alive);
+      } else if (method == "POST" &&
+                 ((path.rfind("/v1/requests/", 0) == 0 || path.rfind("/requests/", 0) == 0) &&
+                  path.size() > 7 && path.compare(path.size() - 7, 7, "/cancel") == 0)) {
+        const size_t pfx = (path.rfind("/v1/requests/", 0) == 0) ? 13 : 10;
+        const std::string cid = path.substr(pfx, path.size() - pfx - 7);
+        handle_cancel_request(fd, cid, keep_alive);
       } else if (method == "GET" && (path == "/v1/models" || path == "/models")) {
         handle_models(fd, keep_alive);
       } else if (method == "GET" &&
@@ -1788,13 +1814,13 @@ void Dsv41HttpServer::handle_client(int fd) {
                  (path == "/v1/messages/count_tokens" || path == "/messages/count_tokens")) {
         handle_anthropic_count_tokens(fd, body, keep_alive);
       } else if (method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
-        handle_openai_chat(fd, body, keep_alive, did_sse);
+        handle_openai_chat(fd, body, keep_alive, did_sse, hdr_req_id);
       } else if (method == "POST" && (path == "/v1/completions" || path == "/completions")) {
-        handle_openai_completions(fd, body, keep_alive, did_sse);
+        handle_openai_completions(fd, body, keep_alive, did_sse, hdr_req_id);
       } else if (method == "POST" && (path == "/v1/responses" || path == "/responses")) {
-        handle_openai_responses(fd, body, keep_alive, did_sse);
+        handle_openai_responses(fd, body, keep_alive, did_sse, hdr_req_id);
       } else if (method == "POST" && (path == "/v1/messages" || path == "/messages")) {
-        handle_anthropic_messages(fd, body, keep_alive, did_sse);
+        handle_anthropic_messages(fd, body, keep_alive, did_sse, hdr_req_id);
       } else {
         send_json_error(fd, 404, "Not Found", "unknown endpoint: " + path,
                         "not_found_error", anthropic_path, nullptr, keep_alive);
@@ -1998,7 +2024,7 @@ void Dsv41HttpServer::handle_anthropic_count_tokens(int fd, const std::string& b
   send_http_response(fd, 200, "OK", "application/json", json_dump(resp), keep_alive);
 }
 
-void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool keep_alive, bool& sse_started) {
+void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id) {
   OpenAiChatRequest req;
   std::string err;
   if (!parse_openai_chat_request(tok_, body, model_id_, default_think_budget_, context_limit_, req, &err)) {
@@ -2013,14 +2039,17 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
                     /*anthropic_style=*/false, nullptr, keep_alive);
     return;
   }
-  const std::string id = "chatcmpl-" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed));
+  const std::string id = !hdr_req_id.empty() ? hdr_req_id : ("chatcmpl-" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed)));
   const int64_t created = now_unix_sec();
   std::atomic<bool> cancelled{false};
+  std::atomic<int> cancel_reason{0};
   attach_cancel_flag(req.gen, &cancelled);
+  req.gen.request_id = id;
+  req.gen.cancel_reason = &cancel_reason;
 
 
   if (!req.gen.stream) {
-    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json, &cancel_reason);
     std::string raw_out;
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2053,7 +2082,7 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
   std::string sse_prefix;
   sse_prefix.reserve(128 + id.size() + req.model.size());
   append_openai_sse_prefix(sse_prefix, id, created, req.model);
-  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse);
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse, &cancel_reason);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + sse_prefix.size() + 256);
   auto append_delta_kv = [&](const char* key_json, size_t key_len, std::string_view val) {
@@ -2155,7 +2184,7 @@ void Dsv41HttpServer::handle_openai_chat(int fd, const std::string& body, bool k
   (void)link.send(sse_buf);
 }
 
-void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body, bool keep_alive, bool& sse_started) {
+void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id) {
   OpenAiCompletionRequest req;
   std::string err;
   if (!parse_openai_completion_request(tok_, body, model_id_, context_limit_, req, &err)) {
@@ -2163,14 +2192,17 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
                     false, req.context_overflow ? "context_length_exceeded" : nullptr, keep_alive);
     return;
   }
-  const std::string id = "cmpl-" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed));
+  const std::string id = !hdr_req_id.empty() ? hdr_req_id : ("cmpl-" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed)));
   const int64_t created = now_unix_sec();
   std::atomic<bool> cancelled{false};
+  std::atomic<int> cancel_reason{0};
   attach_cancel_flag(req.gen, &cancelled);
+  req.gen.request_id = id;
+  req.gen.cancel_reason = &cancel_reason;
 
 
   if (!req.gen.stream) {
-    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json, &cancel_reason);
     std::string raw_out = req.echo ? req.prompt_text : std::string{};
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2200,7 +2232,7 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
     return;
   }
 
-  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse);
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse, &cancel_reason);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + 256);
   sse_started = true;
@@ -2276,7 +2308,7 @@ void Dsv41HttpServer::handle_openai_completions(int fd, const std::string& body,
   (void)link.send(sse_buf);
 }
 
-void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, bool keep_alive, bool& sse_started) {
+void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id) {
   Json root;
   std::string err;
   if (!json_parse(body, root, &err) || !root.is_object()) {
@@ -2363,10 +2395,13 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
                     /*anthropic_style=*/false, nullptr, keep_alive);
     return;
   }
-  const std::string id = "resp_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed));
+  const std::string id = !hdr_req_id.empty() ? hdr_req_id : ("resp_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed)));
   const int64_t created = now_unix_sec();
   std::atomic<bool> cancelled{false};
+  std::atomic<int> cancel_reason{0};
   attach_cancel_flag(req.gen, &cancelled);
+  req.gen.request_id = id;
+  req.gen.cancel_reason = &cancel_reason;
 
 
   auto build_usage = [](const GenerationStats& st) {
@@ -2384,7 +2419,7 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
   };
 
   if (!want_stream) {
-    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json, &cancel_reason);
     std::string raw_out;
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2446,7 +2481,7 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
     return;
   }
 
-  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse);
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::OpenAiSse, &cancel_reason);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + 256);
   sse_started = true;
@@ -2596,7 +2631,7 @@ void Dsv41HttpServer::handle_openai_responses(int fd, const std::string& body, b
   (void)link.send(sse_buf);
 }
 
-void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body, bool keep_alive, bool& sse_started) {
+void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body, bool keep_alive, bool& sse_started, const std::string& hdr_req_id) {
   AnthropicMessagesRequest req;
   std::string err;
   if (!parse_anthropic_messages_request(tok_, body, model_id_, default_think_budget_, context_limit_, req, &err)) {
@@ -2609,13 +2644,16 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
                     /*anthropic_style=*/true, nullptr, keep_alive);
     return;
   }
-  const std::string id = "msg_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed));
+  const std::string id = !hdr_req_id.empty() ? hdr_req_id : ("msg_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed)));
   std::atomic<bool> cancelled{false};
+  std::atomic<int> cancel_reason{0};
   attach_cancel_flag(req.gen, &cancelled);
+  req.gen.request_id = id;
+  req.gen.cancel_reason = &cancel_reason;
 
 
   if (!req.gen.stream) {
-    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json);
+    ClientLink link(*this, fd, cancelled, ClientLink::Kind::Json, &cancel_reason);
     std::string raw_out;
     size_t last_tok_len = 0;
     GenerationStats stats;
@@ -2645,7 +2683,7 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
                        keep_alive, sse_started);
     return;
   }
-  ClientLink link(*this, fd, cancelled, ClientLink::Kind::AnthropicSse);
+  ClientLink link(*this, fd, cancelled, ClientLink::Kind::AnthropicSse, &cancel_reason);
   std::string sse_buf;
   sse_buf.reserve(kSseHeaders.size() + 360 + id.size() + req.model.size());
   {
@@ -2767,6 +2805,26 @@ void Dsv41HttpServer::handle_anthropic_messages(int fd, const std::string& body,
   append_i64_into(sse_buf, get_cached_tokens(stats));
   append_lit(sse_buf, "}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
   (void)link.send(sse_buf);
+}
+
+
+void Dsv41HttpServer::handle_list_requests(int fd, bool keep_alive) {
+  std::string body = list_requests_fn_ ? list_requests_fn_() : std::string("{\"object\":\"list\",\"data\":[]}");
+  send_http_response(fd, 200, "OK", "application/json", body, keep_alive);
+}
+
+void Dsv41HttpServer::handle_cancel_request(int fd, const std::string& req_id, bool keep_alive) {
+  if (req_id.empty() || !cancel_request_fn_) {
+    send_json_error(fd, 404, "Not Found", "request cancellation not available");
+    return;
+  }
+  const bool found = cancel_request_fn_(req_id);
+  if (!found) {
+    send_json_error(fd, 404, "Not Found", "request not found");
+    return;
+  }
+  std::string body = "{\"id\":"; append_json_quoted_into(body, req_id); body += ",\"status\":\"cancelling\"}";
+  send_http_response(fd, 200, "OK", "application/json", body, keep_alive);
 }
 
 }  // namespace dsv41

@@ -2396,8 +2396,23 @@ std::string Dsv41Tokenizer::render_chat_impl(
             const bool is_err = ie && ie->as_bool(false);
             emit_text(is_err ? "<tool_result is_error=\"true\">" : "<tool_result>");
             const Json* tc = b.find("content");
-            if (tc && tc->is_array()) emit_text(joined_text_blocks(*tc));
-            else if (tc && tc->is_string()) emit_text(tc->s);
+            if (tc && tc->is_array()) {
+              bool first_tr = true;
+              for (const Json& tb : tc->arr) {
+                if (!tb.is_object()) continue;
+                const Json* tty = tb.find("type");
+                if (!tty || !tty->is_string()) continue;
+                if (tty->s == "text" || tty->s == "input_text") {
+                  if (!first_tr) emit_text("\n\n");
+                  first_tr = false;
+                  if (const Json* tx = tb.find("text"); tx && tx->is_string()) emit_text(tx->s);
+                } else if (tty->s == "image" || tty->s == "image_url") {
+                  if (!first_tr) emit_text("\n\n");
+                  first_tr = false;
+                  emit_ctrl(kImgTok);
+                }
+              }
+            } else if (tc && tc->is_string()) emit_text(tc->s);
             else if (tc && !tc->is_null()) emit_text(json_dump(*tc, /*spaced=*/false));
             emit_text("</tool_result>");
           } else if (!t.empty()) {

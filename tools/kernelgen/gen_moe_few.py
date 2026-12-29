@@ -8,7 +8,7 @@ One wave per workgroup covers 256 rows. It reads weights a stripe (8 or 16 tile 
 one stripe ahead, and hands them to the lanes through LDS."""
 from gen_htr_w11_loom import *
 
-K_SCHED = {4: [1, 1, 1, 1], 5: [1, 1, 1, 2], 6: [1, 2, 1, 2], 7: [1, 2, 2, 2], 8: [2, 2, 2, 2], 10: [2, 3, 2, 3], 12: [3, 3, 3, 3]}
+K_SCHED = {4: [1, 1, 1, 1], 5: [1, 1, 1, 2], 6: [1, 2, 1, 2], 7: [1, 2, 2, 2], 8: [2, 2, 2, 2], 10: [2, 3, 2, 3], 12: [3, 3, 3, 3], 16: [4, 4, 4, 4]}
 FEW_K4 = (4, 5, 6, 8, 10)   # the matrix kernels keep the other rates at every group size
 FEW_MAX = 6                 # most tokens per group
 FEW_N = (1, 2, 3, 4, 6)     # one loop per token count, rounded up

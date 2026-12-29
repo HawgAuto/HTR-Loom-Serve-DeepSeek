@@ -8,7 +8,10 @@
 #include "dsv41_weights.hpp"
 #include "engram.hpp"
 #include "hrx_ctx.hpp"
+#include "crystal_moe_prefetch.hpp"
+#include "htr_expert_cache.hpp"
 #include "htr_w11_kernels.hpp"
+#include "nvme_io_arbiter.hpp"
 
 #include <array>
 #include <atomic>
@@ -37,9 +40,25 @@ struct Dsv41EngineOptions {
   int dspark_k = 0; // 0 = disabled (saves ~3.55 GiB); 1..5 = load draft/mtp_00..02
   int ced_tail = -1; // -1 = read DSV41_CED_TAIL env (default 256); 0 = full-40L exact
   bool vision_resident = false; // false = load the vision tower per request; true = keep its 926 MiB loaded
+
+  // Phase 3A: SSD-streamed K3Plus (3.125 bpw) expert cache + Layer-First prefill options
+  std::string moe_streaming_mode = "auto"; // "auto" | "on" | "off"
+  double expert_cache_gb = 0.0;            // 0 = auto (MemAvailable - headroom_gb)
+  double headroom_gb = 6.0;                // host OS + scratch safety headroom (GiB)
+  float pool_a_frac = 0.60f;               // Pool A (K3/K3, 25 layers) fraction of expert cache bytes
+  std::vector<std::string> packed_dirs;    // --packed-dirs (1..8 stripe dirs containing k3p_index.bin)
+  int io_qd = 64;                          // io_uring queue depth for HtrExpertCache
+  std::string load_hot_experts;            // optional preload hot-expert list on boot
+  std::string save_hot_experts;            // optional save hot-expert list on shutdown
+  bool spec_shed = true;                   // dynamic DSpark shedding on cold MoE miss bursts
+  int spec_miss_budget = 14;               // avg misses/tok threshold for DSpark shedding
+  int super_chunk_t = 16384;               // Layer-First super-block size (tokens)
+  int vision_max_tokens = 1024;            // runtime --vision-max-tokens (default 1024)
+  std::string crystal_moe_prefetch_bin;    // optional CMP2 Crystal C_moe_prefetch binary
 };
 
 // Optional per-stage FP64 verification dump callback.
+using RoutingTraceCb = std::function<void(int layer, int T, const int32_t* topk_idx)>;
 using StageDumpHook = std::function<void(
     int layer, const char* stage, const void* host_ptr, int T, int dim, bool is_f32)>;
 
@@ -198,6 +217,8 @@ class Dsv41Engine {
 
   static constexpr int kMaxCedTail = 256;
   void set_ced_tail(int n);
+  void set_super_chunk_t(int n) { opts_.super_chunk_t = n; }
+  void set_routing_trace_cb(RoutingTraceCb cb) { routing_trace_cb_ = std::move(cb); }
   int ced_tail() const { return ced_tail_; }
 
   int current_pos() const { return slot_pos(0); }
@@ -212,9 +233,16 @@ class Dsv41Engine {
   bool npu_shared_ready() const;
   void npu_touch() const;  // a request arrived: start waking the NPU (any thread)
   bool graph_enabled() const { return opts_.use_graph; }
+  bool moe_streaming() const { return moe_streaming_; }
+  HtrExpertCache* expert_cache() { return moe_streaming_ ? &expert_cache_ : nullptr; }
+  const HtrExpertCache* expert_cache() const { return moe_streaming_ ? &expert_cache_ : nullptr; }
+  int recommended_dspark_k(int base_k) const;
+  void save_hot_experts_now() const;
 
   // Image input. Patches come from Dsv41Vision::preprocess_source().
-  std::vector<EncodedVisionImage> encode_vision_patches(const std::vector<PreparedVisionPatches>& patches);
+  std::vector<EncodedVisionImage> encode_vision_patches(
+      const std::vector<PreparedVisionPatches>& patches,
+      std::atomic<bool>* cancelled = nullptr);
   void prefill_slot_vl(int slot,
                        const int32_t* tokens,
                        const int8_t* token_types,
@@ -290,7 +318,18 @@ class Dsv41Engine {
                           const StageDumpHook& hook);
   void forward_layer_slot(int slot, int l, int T, int start_pos,
                           bool use_engram_stage, const StageDumpHook& hook,
-                          bool skip_l20_comp_write = false);
+                          bool skip_l20_comp_write = false,
+                          bool stop_before_moe = false);
+  void prefetch_streaming_moe_after_router(int l, int T, bool is_prefill_chunk);
+  void dispatch_streaming_moe(int l, int T, bool skip_rht_x,
+                              bool is_prefill_chunk, bool overwrite_y,
+                              bool use_prefill_groups);
+  void finish_streaming_step(bool is_decode_step, int n_toks);
+  bool prefill_slot_streaming_layer_first(
+      int slot, const int32_t* tokens, int T, int prefix_len,
+      int eff_ced_tail, const std::vector<int64_t>& comp_ids, int comp_base,
+      std::atomic<bool>* cancelled,
+      int enc_checkpoint_pos, WinKvSnapshot* out_enc_win20);
   struct SharedSeq { int slot, t_off, len, pos0; };
   void compress_l20(int slot, int pos0, int T, int t_off);
   void shared_attention(int l, const SharedSeq& q, bool tail);
@@ -382,10 +421,35 @@ class Dsv41Engine {
 
   // CED L20..L39 decoder-tail stash ([kMaxCedTail, HC_DIM] BF16 = 10 MiB)
   int ced_tail_ = 128;
+  RoutingTraceCb routing_trace_cb_;
   bool l39_shortcut_ = true;  // without a draft model, a lone prompt computes only its last token in L39
   int ced_stash_len_ = 0;
   htr::HrxBuffer b_ced_stash_h_;
   htr::HrxBuffer b_ced_stash_pre_;
+
+  // Phase 3A: SSD-streamed K3Plus runtime state (untouched when moe_streaming_ == false)
+  bool moe_streaming_ = false;
+  NvmeIoArbiter io_arbiter_;
+  HtrExpertCache expert_cache_;
+  CrystalMoePrefetcher crystal_prefetch_;
+  std::vector<HtrExpertReq> streaming_pinned_prev_;
+  std::vector<HtrExpertReq> streaming_pinned_cur_;
+  int streaming_prefetched_layer_ = -1;
+  bool streaming_prefetched_all_hit_ = false;
+  int step_moe_misses_ = 0;
+  float ema_moe_misses_per_tok_ = 0.0f;
+  // Reusable host-mapped K3P prefill group-plan + scatter-add buffers
+  htr::HrxBuffer b_k3p_grp_e_;
+  htr::HrxBuffer b_k3p_grp_off_;
+  htr::HrxBuffer b_k3p_grp_cnt_;
+  htr::HrxBuffer b_k3p_ssl_;
+  htr::HrxBuffer b_k3p_stk_;
+  htr::HrxBuffer b_k3p_ngrp_;
+  htr::HrxBuffer b_k3p_sc_tok_ids_;
+  htr::HrxBuffer b_k3p_sc_tok_off_;
+  htr::HrxBuffer b_k3p_sc_tok_cnt_;
+  htr::HrxBuffer b_k3p_sc_pair_idx_;
+  htr::HrxBuffer b_k3p_sc_pair_w_;
 };
 
 }  // namespace dsv41

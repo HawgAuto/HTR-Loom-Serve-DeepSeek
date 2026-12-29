@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace dsv41 {
 
@@ -17,6 +18,9 @@ inline constexpr uint32_t HTR_W11_K4_SOA_W13_MASK =
     (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 10);  // 0x0005F0
 inline constexpr uint32_t HTR_W11_K4_SOA_W2_MASK =
     HTR_W11_K4_SOA_W13_MASK | (1u << 12);                                    // 0x0015F0
+inline constexpr uint32_t HTR_W11_K4_SOA_W13_K3P_MASK = (1u << 12);          // 0x001000
+inline constexpr uint32_t HTR_W11_K4_SOA_W2_K3P_MASK =
+    (1u << 12) | (1u << 16);                                                 // 0x011000
 
 struct HtrW11Linear {
   htr::HrxBuffer qweight;  // I32 [mt, nt, 2*k4]
@@ -61,7 +65,11 @@ struct HtrW11MoePool {
   bool is_soa = false;          // true when qweight_pool experts are Wave32-SoA repacked
   uint32_t k4_mask = 0;         // bit k4 set iff >=1 expert in this pool has that k4
   std::array<uint16_t, 32> k4_hist{}; // exact per-k4 expert count from .meta
-  bool valid() const { return static_cast<bool>(qweight_pool) && E > 0 && M > 0 && N > 0; }
+  bool streaming = false;             // true when qweight_pool aliases HtrExpertCache arena
+  std::vector<uint64_t> orig_meta_info; // saved meta[e,1] (k4|codec|flags) for streaming land/evict
+  bool valid() const { return (static_cast<bool>(qweight_pool) || streaming) && E > 0 && M > 0 && N > 0; }
+  bool is_k3p_w13() const { return is_soa && k4_mask != 0 && (k4_mask & ~HTR_W11_K4_SOA_W13_K3P_MASK) == 0; }
+  bool is_k3p_w2() const { return is_soa && k4_mask != 0 && (k4_mask & ~HTR_W11_K4_SOA_W2_K3P_MASK) == 0; }
 };
 
 struct HtrW11MoeLayer {
@@ -100,6 +108,11 @@ class HtrW11Kernels {
   bool has_moe_gemv_sk() const { return moe_sk_ready_; }
   bool has_iu8_wmma() const { return iu8_ready_; }
   bool has_gumbel_argmax() const { return has_gumbel_argmax_; }
+  bool has_moe_k3p() const { return has_moe_k3p_; }
+  bool has_moe_k3p_f16() const { return has_moe_k3p_f16_; }
+  bool is_k3p_layer(const HtrW11MoeLayer& layer) const {
+    return has_moe_k3p_ && layer.w13.is_k3p_w13() && layer.w2.is_k3p_w2();
+  }
 
   struct alignas(16) GumbelArgmaxParams {
     float inv_t;        // 1/T; <= 0.0f => plain argmax (T <= 1e-6)
@@ -253,6 +266,56 @@ class HtrW11Kernels {
                          float route_scale = 1.5f,
                          bool skip_rht_x = false) const;
 
+  // Split two-stage K3P decode/verify for wait_gu_ready() -> w13 -> wait_all_ready() -> w2 overlap.
+  // Stage 1: RHT128(x) + plan_gpu (if T>=2) + w13 + SwiGLU+RHT128(w2.su) -> scratch_h.
+  // Stage 2: w2 + combine_acc_f32 -> y_acc_f32.
+  void moe_routed_decode_k3p_w13(const htr::HrxContext& ctx,
+                                 const htr::HrxBuffer& x_bf16,
+                                 const HtrW11MoeLayer& layer,
+                                 const htr::HrxBuffer& topk_ids_i32,
+                                 const htr::HrxBuffer& scratch_x_rot,
+                                 const htr::HrxBuffer& scratch_mid,
+                                 const htr::HrxBuffer& scratch_h,
+                                 int T, int top_k,
+                                 float swiglu_limit = 10.0f,
+                                 bool skip_rht_x = false) const;
+  void moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
+                                const htr::HrxBuffer& y_acc_f32,
+                                const HtrW11MoeLayer& layer,
+                                const htr::HrxBuffer& topk_ids_i32,
+                                const htr::HrxBuffer& topk_wts_f32,
+                                const htr::HrxBuffer& scratch_h,
+                                const htr::HrxBuffer& scratch_out,
+                                int T, int top_k,
+                                float route_scale = 1.5f) const;
+
+  // Streaming Layer-First K3P prefill on a caller-provided subset of expert groups (e.g. hits or a miss batch).
+  // Caller runs rht128_bf16 once into scratch_x_rot, then invokes this for hits + each miss batch,
+  // and finally calls moe_combine_bf16_to_f32() once for the whole chunk!
+  void moe_k3p_prefill_groups(const htr::HrxContext& ctx,
+                              const HtrW11MoeLayer& layer,
+                              const htr::HrxBuffer& scratch_x_rot,
+                              const htr::HrxBuffer& scratch_h,
+                              const htr::HrxBuffer& scratch_out,
+                              const htr::HrxBuffer& grp_e,
+                              const htr::HrxBuffer& grp_off,
+                              const htr::HrxBuffer& grp_cnt,
+                              const htr::HrxBuffer& sorted_sl,
+                              const htr::HrxBuffer& sorted_tk,
+                              const htr::HrxBuffer& num_grp,
+                              uint32_t max_groups,
+                              int max_cnt_in_batch,
+                              float swiglu_limit = 10.0f) const;
+  void moe_combine_bf16_to_f32(const htr::HrxContext& ctx,
+                               const htr::HrxBuffer& scratch_out_bf16,
+                               const htr::HrxBuffer& topk_wts_f32,
+                               size_t wts_off,
+                               const htr::HrxBuffer& y_acc_f32,
+                               size_t y_off,
+                               int M2, int T, int top_k,
+                               float route_scale,
+                               bool overwrite_y) const;
+
   // Routed MoE prefill (any T >= 1; Phase 1 uses tile-dequant/WMMA or batched decode fallback).
   bool moe_routed_prefill(const htr::HrxContext& ctx,
                           const htr::HrxBuffer& y_acc_f32,
@@ -324,6 +387,8 @@ class HtrW11Kernels {
   bool has_plan_split_4tier_ = false;
   bool has_moe_m3_32x128_ = false;
   bool has_b1_fusions_ = false;
+  bool has_moe_k3p_ = false;
+  bool has_moe_k3p_f16_ = false;
   htr::HrxModule mod_plan_split4_;
   htr::HrxModule mod_b1_fusions_;
   htr::HrxBuffer t4_grp_e_;
@@ -335,6 +400,8 @@ class HtrW11Kernels {
   htr::HrxModule mod_b1_ring4_;
   htr::HrxModule mod_t64_soa_;
   htr::HrxModule mod_moe_f16_;
+  htr::HrxModule mod_moe_k3p_;
+  htr::HrxModule mod_moe_k3p_f16_;
   htr::HrxModule mod_moe_few_;
   htr::HrxModule mod_dense_f16_;
   // FP16 prefill multiply, 32 to 256 tokens per workgroup. Return false when the matrix or T needs another path.

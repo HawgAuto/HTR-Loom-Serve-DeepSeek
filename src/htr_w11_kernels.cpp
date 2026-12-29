@@ -506,6 +506,30 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
   }
   mod_moe_f16_ = ctx.load_hsaco(kernel_dir + "/htr_w11_moe_f16.hsaco");
   mod_moe_few_ = ctx.load_hsaco(kernel_dir + "/htr_w11_moe_few.hsaco");
+  has_moe_k3p_ = false;
+  has_moe_k3p_f16_ = false;
+  try {
+    mod_moe_k3p_ = ctx.load_hsaco(base + "htr_w11_moe_k3p.hsaco");
+    (void)mod_moe_k3p_.get_export("k3p_soa_moe_gemv_k12");
+    (void)mod_moe_k3p_.get_export("k3p_soa_moe_gemv_k16");
+    (void)mod_moe_k3p_.get_export("k3p_soa_moe_dedup_k12");
+    (void)mod_moe_k3p_.get_export("k3p_soa_moe_dedup_k16");
+    has_moe_k3p_ = true;
+  } catch (...) {
+    has_moe_k3p_ = false;
+  }
+  try {
+    mod_moe_k3p_f16_ = ctx.load_hsaco(base + "htr_w11_moe_k3p_f16.hsaco");
+    (void)mod_moe_k3p_f16_.get_export("k3p_moe_f16_fused64_k12");
+    (void)mod_moe_k3p_f16_.get_export("k3p_moe_f16_fused256_k12");
+    (void)mod_moe_k3p_f16_.get_export("k3p_moe_f16_s64_k12");
+    (void)mod_moe_k3p_f16_.get_export("k3p_moe_f16_g256_k12");
+    (void)mod_moe_k3p_f16_.get_export("k3p_moe_f16_s64_k16");
+    (void)mod_moe_k3p_f16_.get_export("k3p_moe_f16_g256_k16");
+    has_moe_k3p_f16_ = true;
+  } catch (...) {
+    has_moe_k3p_f16_ = false;
+  }
   mod_dense_f16_ = ctx.load_hsaco(kernel_dir + "/htr_w11_dense_f16.hsaco");
   for (const char* s : {"fused64", "fused256", "s64", "g256"})
     (void)mod_moe_f16_.get_export(std::string("htr_w11_moe_f16_") + s + "_soa_kswitch");
@@ -1998,6 +2022,14 @@ void HtrW11Kernels::moe_routed_decode(const htr::HrxContext& ctx,
     w13_x_per_slot = 1;
   }
 
+  if (is_k3p_layer(layer)) {
+    moe_routed_decode_k3p_w13(ctx, x_bf16, layer, topk_ids_i32,
+                              scratch_x_rot, scratch_mid, scratch_h,
+                              T, top_k, swiglu_limit, /*skip_rht_x=*/true);
+    moe_routed_decode_k3p_w2(ctx, y_acc_f32, layer, topk_ids_i32, topk_wts_f32,
+                             scratch_h, scratch_out, T, top_k, route_scale);
+    return;
+  }
   const size_t nslots = size_t(T) * size_t(top_k);
   if (moe_sk_ready_ && T == 1 && moe_sk_partial_) {
     const int sk13 = choose_moe_split_k(w13.M, w13.N, top_k, moe_sk_partial_.size());
@@ -2627,6 +2659,7 @@ void HtrW11Kernels::woa_8group_packed_inv_rope(const htr::HrxContext& ctx,
 }
 
 bool HtrW11Kernels::use_packed_f16_moe(const HtrW11MoeLayer& layer) const {
+  if (is_k3p_layer(layer) && has_moe_k3p_f16_) return layer.w13.shared_layer_su;
   return ready_ && !iu8_moe_enabled() && layer.w13.is_soa && layer.w2.is_soa && layer.w13.shared_layer_su;
 }
 
@@ -2739,20 +2772,45 @@ bool HtrW11Kernels::moe_routed_prefill(const htr::HrxContext& ctx,
         };
         struct __attribute__((packed)) FusedConsts { int32_t M, N, per_slot; uint32_t limit; } fc{w13.M, N_in, 0, limit_bits};
         const auto r1 = refs(w13, scratch_x_rot, scratch_h);  // w1/w3, SwiGLU and the rotation for w2
-        ctx.dispatch(mod_moe_few_, "htr_w11_moe_f16_fused_few_soa_kswitch", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
-                     r1.data(), 13, &fc, sizeof(fc), 32u, 1u, 1u);
-        ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_fused64_soa_kswitch", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
-                     r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
-        if (tc > 64) ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_fused256_soa_kswitch", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
-                                  r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
         const auto r2 = refs(w2, scratch_h, scratch_out);
         MoeDedupConsts dc{M2, N2, 1};
-        ctx.dispatch(mod_moe_few_, "htr_w11_moe_f16_few_soa_kswitch", static_cast<uint32_t>(M2 / 256), max_g, 1u,
-                     r2.data(), 12, &dc, sizeof(dc), 32u, 1u, 1u);
-        ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_s64_soa_kswitch", static_cast<uint32_t>(M2 / 128), max_g, 1u,
-                     r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
-        if (tc > 64) ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_g256_soa_kswitch", static_cast<uint32_t>(M2 / 256), max_g, 1u,
-                     r2.data(), 12, &dc, sizeof(dc), 512u, 1u, 1u);
+        if (is_k3p_layer(layer) && has_moe_k3p_f16_) {
+          ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_fused64_k12", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
+                       r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+          if (tc > 64) {
+            ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_fused256_k12", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
+                         r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+          }
+          if ((w2.k4_mask >> 12) & 1u) {
+            ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_s64_k12", static_cast<uint32_t>(M2 / 128), max_g, 1u,
+                         r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
+            if (tc > 64) {
+              ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_g256_k12", static_cast<uint32_t>(M2 / 256), max_g, 1u,
+                           r2.data(), 12, &dc, sizeof(dc), 512u, 1u, 1u);
+            }
+          }
+          if ((w2.k4_mask >> 16) & 1u) {
+            ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_s64_k16", static_cast<uint32_t>(M2 / 128), max_g, 1u,
+                         r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
+            if (tc > 64) {
+              ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_g256_k16", static_cast<uint32_t>(M2 / 256), max_g, 1u,
+                           r2.data(), 12, &dc, sizeof(dc), 512u, 1u, 1u);
+            }
+          }
+        } else {
+          ctx.dispatch(mod_moe_few_, "htr_w11_moe_f16_fused_few_soa_kswitch", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
+                       r1.data(), 13, &fc, sizeof(fc), 32u, 1u, 1u);
+          ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_fused64_soa_kswitch", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
+                       r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+          if (tc > 64) ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_fused256_soa_kswitch", static_cast<uint32_t>(w13.M / 256), max_g, 1u,
+                                    r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+          ctx.dispatch(mod_moe_few_, "htr_w11_moe_f16_few_soa_kswitch", static_cast<uint32_t>(M2 / 256), max_g, 1u,
+                       r2.data(), 12, &dc, sizeof(dc), 32u, 1u, 1u);
+          ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_s64_soa_kswitch", static_cast<uint32_t>(M2 / 128), max_g, 1u,
+                       r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
+          if (tc > 64) ctx.dispatch(mod_moe_f16_, "htr_w11_moe_f16_g256_soa_kswitch", static_cast<uint32_t>(M2 / 256), max_g, 1u,
+                       r2.data(), 12, &dc, sizeof(dc), 512u, 1u, 1u);
+        }
         if (skip_combine && !overwrite_y && top_k == 6 && t0 == 0 && tc == T) return true;
         hrx_buffer_ref_t crefs[3] = {scratch_out.ref(), topk_wts_f32.ref(wts_off), y_acc_f32.ref(y_off)};
         MoeCombineConsts cc{M2, top_k, route_scale_bits};
@@ -3364,6 +3422,234 @@ void HtrW11Kernels::b1_sh_w1w3_swiglu_rht128_f16(const htr::HrxContext& ctx,
   ctx.dispatch(mod_b1_fusions_, "htr_w11_b1_sh_w1w3_swiglu_rht128_k20",
                static_cast<uint32_t>(sh_w1.M / 128), 1u, 1u,
                rf, 10, &c, sizeof(c), 128u, 1u, 1u);
+}
+
+
+void HtrW11Kernels::moe_routed_decode_k3p_w13(const htr::HrxContext& ctx,
+                                              const htr::HrxBuffer& x_bf16,
+                                              const HtrW11MoeLayer& layer,
+                                              const htr::HrxBuffer& topk_ids_i32,
+                                              const htr::HrxBuffer& scratch_x_rot,
+                                              const htr::HrxBuffer& scratch_mid,
+                                              const htr::HrxBuffer& scratch_h,
+                                              int T, int top_k,
+                                              float swiglu_limit,
+                                              bool skip_rht_x) const {
+  if (!has_moe_k3p_) throw std::runtime_error("moe_routed_decode_k3p_w13: k3p module not loaded");
+  if (T <= 0 || top_k <= 0) return;
+  const HtrW11MoePool& w13 = layer.w13;
+  const HtrW11MoePool& w2 = layer.w2;
+  int32_t w13_x_per_slot = 0;
+  if (w13.shared_layer_su) {
+    if (!skip_rht_x) {
+      rht128_bf16(ctx, scratch_x_rot, 0, x_bf16, 0, w13.su, 0, T, w13.N, /*out_f16=*/true);
+    }
+    w13_x_per_slot = 0;
+  } else {
+    hrx_buffer_ref_t rrefs[4] = {
+        x_bf16.ref(), topk_ids_i32.ref(), w13.su.ref(), scratch_x_rot.ref(),
+    };
+    MoeRhtPerExpConsts rc{w13.N, top_k};
+    ctx.dispatch(mod_moe_, "htr_w11_moe_rht128_per_expert_f16",
+                 static_cast<uint32_t>(w13.N / 128), static_cast<uint32_t>(top_k), static_cast<uint32_t>(T),
+                 rrefs, 4, &rc, sizeof(rc), 32u, 1u, 1u);
+    w13_x_per_slot = 1;
+  }
+
+  const size_t nslots = size_t(T) * size_t(top_k);
+  const uint32_t limit_bits = std::bit_cast<uint32_t>(swiglu_limit);
+  if (T == 1 && top_k == 6 && b1_plan_off_) {
+    hrx_buffer_ref_t r13[12] = {
+        w13.qweight_pool.ref(), w13.meta.ref(), scratch_x_rot.ref(),
+        topk_ids_i32.ref(), b1_plan_off_.ref(), b1_plan_cnt_.ref(),
+        b1_plan_off_.ref(), b1_plan_tk0_.ref(), b1_plan_ng6_.ref(),
+        w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
+    };
+    MoeDedupConsts dc13{w13.M, w13.N, w13_x_per_slot};
+    ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_dedup_k12",
+                 static_cast<uint32_t>(w13.M / 128), static_cast<uint32_t>(top_k), 1u,
+                 r13, 12, &dc13, sizeof(dc13), 256u, 1u, 1u);
+  } else if (T == 1) {
+    const int soa_moe_sk_wg = 2;
+    struct { int32_t M, N, sk_shift, x_per_slot; } sc{w13.M, w13.N, 3, w13_x_per_slot};
+    hrx_buffer_ref_t refs[5] = {
+        w13.qweight_pool.ref(), w13.meta.ref(), scratch_x_rot.ref(),
+        topk_ids_i32.ref(), moe_sk_partial_.ref(),
+    };
+    ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_gemv_k12",
+                 static_cast<uint32_t>(w13.M / 64), static_cast<uint32_t>(top_k),
+                 static_cast<uint32_t>(soa_moe_sk_wg), refs, 5, &sc, sizeof(sc), 128u, 1u, 1u);
+    hrx_buffer_ref_t frefs[5] = {
+        moe_sk_partial_.ref(), topk_ids_i32.ref(), w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
+    };
+    MoeSkFinalizeConsts fc{w13.M, soa_moe_sk_wg * 4};
+    ctx.dispatch(mod_moe_, "htr_w11_moe_sk_finalize",
+                 static_cast<uint32_t>(w13.M / 128), static_cast<uint32_t>(top_k), 1u,
+                 frefs, 5, &fc, sizeof(fc), 32u, 1u, 1u);
+  } else {
+    hrx_buffer_ref_t prefs[7] = {
+        topk_ids_i32.ref(), plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
+        plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref(),
+    };
+    MoePlanConsts pc{T, top_k, w13.E, 3};
+    ctx.dispatch(mod_moe_, "htr_w11_moe_plan_gpu",
+                 1u, 1u, 1u, prefs, 7, &pc, sizeof(pc), 512u, 1u, 1u);
+    const uint32_t max_g = std::min(
+        static_cast<uint32_t>(nslots),
+        static_cast<uint32_t>((size_t(7) * size_t(w13.E) + nslots + 7u) / 8u));
+    hrx_buffer_ref_t refs[12] = {
+        w13.qweight_pool.ref(), w13.meta.ref(), scratch_x_rot.ref(),
+        plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
+        plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref(),
+        w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
+    };
+    MoeDedupConsts dc{w13.M, w13.N, w13_x_per_slot};
+    ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_dedup_k12",
+                 static_cast<uint32_t>(w13.M / 128), max_g, 1u,
+                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  }
+  hrx_buffer_ref_t srefs[4] = {
+      scratch_mid.ref(), topk_ids_i32.ref(), w2.su.ref(), scratch_h.ref(),
+  };
+  MoeSwigluConsts sc{w2.N, top_k, limit_bits};
+  ctx.dispatch(mod_moe_, "htr_w11_moe_swiglu_rht128_f16",
+               static_cast<uint32_t>(((w2.N / 128) + 7) / 8),
+               static_cast<uint32_t>(top_k), static_cast<uint32_t>(T),
+               srefs, 4, &sc, sizeof(sc), 256u, 1u, 1u);
+}
+
+void HtrW11Kernels::moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
+                                             const htr::HrxBuffer& y_acc_f32,
+                                             const HtrW11MoeLayer& layer,
+                                             const htr::HrxBuffer& topk_ids_i32,
+                                             const htr::HrxBuffer& topk_wts_f32,
+                                             const htr::HrxBuffer& scratch_h,
+                                             const htr::HrxBuffer& scratch_out,
+                                             int T, int top_k,
+                                             float route_scale) const {
+  if (!has_moe_k3p_) throw std::runtime_error("moe_routed_decode_k3p_w2: k3p module not loaded");
+  if (T <= 0 || top_k <= 0) return;
+  const HtrW11MoePool& w2 = layer.w2;
+  const bool is_k16 = ((w2.k4_mask >> 16) & 1u) != 0u;
+  const char* dedup_name = is_k16 ? "k3p_soa_moe_dedup_k16" : "k3p_soa_moe_dedup_k12";
+  const char* gemv_name  = is_k16 ? "k3p_soa_moe_gemv_k16"  : "k3p_soa_moe_gemv_k12";
+  const size_t nslots = size_t(T) * size_t(top_k);
+  if (T == 1 && top_k == 6 && b1_plan_off_) {
+    hrx_buffer_ref_t r2[12] = {
+        w2.qweight_pool.ref(), w2.meta.ref(), scratch_h.ref(),
+        topk_ids_i32.ref(), b1_plan_off_.ref(), b1_plan_cnt_.ref(),
+        b1_plan_off_.ref(), b1_plan_off_.ref(), b1_plan_ng6_.ref(),
+        w2.scales.ref(), w2.sv.ref(), scratch_out.ref(),
+    };
+    MoeDedupConsts dc2{w2.M, w2.N, 1};
+    ctx.dispatch(mod_moe_k3p_, dedup_name,
+                 static_cast<uint32_t>(w2.M / 128), static_cast<uint32_t>(top_k), 1u,
+                 r2, 12, &dc2, sizeof(dc2), 256u, 1u, 1u);
+  } else if (T == 1) {
+    const int soa_moe_sk_wg = 1;
+    struct { int32_t M, N, sk_shift, x_per_slot; } sc{w2.M, w2.N, 2, 1};
+    hrx_buffer_ref_t refs[5] = {
+        w2.qweight_pool.ref(), w2.meta.ref(), scratch_h.ref(),
+        topk_ids_i32.ref(), moe_sk_partial_.ref(),
+    };
+    ctx.dispatch(mod_moe_k3p_, gemv_name,
+                 static_cast<uint32_t>(w2.M / 64), static_cast<uint32_t>(top_k),
+                 static_cast<uint32_t>(soa_moe_sk_wg), refs, 5, &sc, sizeof(sc), 128u, 1u, 1u);
+    hrx_buffer_ref_t frefs[5] = {
+        moe_sk_partial_.ref(), topk_ids_i32.ref(), w2.scales.ref(), w2.sv.ref(), scratch_out.ref(),
+    };
+    MoeSkFinalizeConsts fc{w2.M, soa_moe_sk_wg * 4};
+    ctx.dispatch(mod_moe_, "htr_w11_moe_sk_finalize",
+                 static_cast<uint32_t>(w2.M / 128), static_cast<uint32_t>(top_k), 1u,
+                 frefs, 5, &fc, sizeof(fc), 32u, 1u, 1u);
+  } else {
+    const uint32_t max_g = std::min(
+        static_cast<uint32_t>(nslots),
+        static_cast<uint32_t>((size_t(7) * size_t(w2.E) + nslots + 7u) / 8u));
+    hrx_buffer_ref_t refs[12] = {
+        w2.qweight_pool.ref(), w2.meta.ref(), scratch_h.ref(),
+        plan_grp_e_.ref(), plan_grp_off_.ref(), plan_grp_cnt_.ref(),
+        plan_sorted_sl_.ref(), plan_sorted_tk_.ref(), plan_num_grp_.ref(),
+        w2.scales.ref(), w2.sv.ref(), scratch_out.ref(),
+    };
+    MoeDedupConsts dc{w2.M, w2.N, 1};
+    ctx.dispatch(mod_moe_k3p_, dedup_name,
+                 static_cast<uint32_t>(w2.M / 128), max_g, 1u,
+                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  }
+  hrx_buffer_ref_t crefs[3] = {
+      scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
+  };
+  MoeCombineConsts cc{w2.M, top_k, std::bit_cast<uint32_t>(route_scale)};
+  ctx.graph_lanes_end();
+  ctx.dispatch(mod_moe_, "htr_w11_moe_combine_acc_f32",
+               static_cast<uint32_t>(w2.M / 256), static_cast<uint32_t>(T), 1u,
+               crefs, 3, &cc, sizeof(cc), 256u, 1u, 1u);
+}
+
+void HtrW11Kernels::moe_k3p_prefill_groups(const htr::HrxContext& ctx,
+                                           const HtrW11MoeLayer& layer,
+                                           const htr::HrxBuffer& scratch_x_rot,
+                                           const htr::HrxBuffer& scratch_h,
+                                           const htr::HrxBuffer& scratch_out,
+                                           const htr::HrxBuffer& grp_e,
+                                           const htr::HrxBuffer& grp_off,
+                                           const htr::HrxBuffer& grp_cnt,
+                                           const htr::HrxBuffer& sorted_sl,
+                                           const htr::HrxBuffer& sorted_tk,
+                                           const htr::HrxBuffer& num_grp,
+                                           uint32_t max_groups,
+                                           int max_cnt_in_batch,
+                                           float swiglu_limit) const {
+  if (!has_moe_k3p_f16_) throw std::runtime_error("moe_k3p_prefill_groups: k3p_f16 module not loaded");
+  if (max_groups == 0 || max_cnt_in_batch <= 0) return;
+  const HtrW11MoePool& w13 = layer.w13;
+  const HtrW11MoePool& w2 = layer.w2;
+  const uint32_t limit_bits = std::bit_cast<uint32_t>(swiglu_limit);
+  auto refs = [&](const HtrW11MoePool& w, const htr::HrxBuffer& in, const htr::HrxBuffer& out) {
+    return std::array<hrx_buffer_ref_t, 13>{
+        w.qweight_pool.ref(), w.meta.ref(), in.ref(),
+        grp_e.ref(), grp_off.ref(), grp_cnt.ref(),
+        sorted_sl.ref(), sorted_tk.ref(), num_grp.ref(),
+        w.scales.ref(), w.sv.ref(), out.ref(), w2.su.ref()};
+  };
+  struct __attribute__((packed)) FusedConsts { int32_t M, N, per_slot; uint32_t limit; } fc{w13.M, w13.N, 0, limit_bits};
+  const auto r1 = refs(w13, scratch_x_rot, scratch_h);
+  ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_fused64_k12",
+               static_cast<uint32_t>(w13.M / 256), max_groups, 1u,
+               r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+  if (max_cnt_in_batch > 64) {
+    ctx.dispatch(mod_moe_k3p_f16_, "k3p_moe_f16_fused256_k12",
+                 static_cast<uint32_t>(w13.M / 256), max_groups, 1u,
+                 r1.data(), 13, &fc, sizeof(fc), 512u, 1u, 1u);
+  }
+  const auto r2 = refs(w2, scratch_h, scratch_out);
+  MoeDedupConsts dc{w2.M, w2.N, 1};
+  const bool is_k16 = ((w2.k4_mask >> 16) & 1u) != 0u;
+  ctx.dispatch(mod_moe_k3p_f16_, is_k16 ? "k3p_moe_f16_s64_k16" : "k3p_moe_f16_s64_k12",
+               static_cast<uint32_t>(w2.M / 128), max_groups, 1u,
+               r2.data(), 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  if (max_cnt_in_batch > 64) {
+    ctx.dispatch(mod_moe_k3p_f16_, is_k16 ? "k3p_moe_f16_g256_k16" : "k3p_moe_f16_g256_k12",
+                 static_cast<uint32_t>(w2.M / 256), max_groups, 1u,
+                 r2.data(), 12, &dc, sizeof(dc), 512u, 1u, 1u);
+  }
+}
+
+void HtrW11Kernels::moe_combine_bf16_to_f32(const htr::HrxContext& ctx,
+                                            const htr::HrxBuffer& scratch_out_bf16,
+                                            const htr::HrxBuffer& topk_wts_f32,
+                                            size_t wts_off,
+                                            const htr::HrxBuffer& y_acc_f32,
+                                            size_t y_off,
+                                            int M2, int T, int top_k,
+                                            float route_scale,
+                                            bool overwrite_y) const {
+  hrx_buffer_ref_t crefs[3] = {scratch_out_bf16.ref(), topk_wts_f32.ref(wts_off), y_acc_f32.ref(y_off)};
+  MoeCombineConsts cc{M2, top_k, std::bit_cast<uint32_t>(route_scale)};
+  ctx.dispatch(mod_moe_, overwrite_y ? "htr_w11_moe_combine_set_bf16_to_f32" : "htr_w11_moe_combine_acc_bf16_to_f32",
+               static_cast<uint32_t>(M2 / 1024), static_cast<uint32_t>(T), 1u,
+               crefs, 3, &cc, sizeof(cc), 256u, 1u, 1u);
 }
 
 }  // namespace dsv41

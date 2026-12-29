@@ -1514,6 +1514,25 @@ void Dsv41OpsHrx::add_f32_to_bf16(const htr::HrxContext& ctx,
                refs, 2, &c, sizeof(c), 256, 1, 1);
 }
 
+void Dsv41OpsHrx::k3p_scatter_add_bf16_to_f32(const htr::HrxContext& ctx,
+                                              const htr::HrxBuffer& dst_f32, size_t dst_off,
+                                              const htr::HrxBuffer& src_bf16,
+                                              const htr::HrxBuffer& tok_ids,
+                                              const htr::HrxBuffer& tok_off,
+                                              const htr::HrxBuffer& tok_cnt,
+                                              const htr::HrxBuffer& pair_idx,
+                                              const htr::HrxBuffer& pair_w,
+                                              int n_toks, int D, float scale) const {
+  if (n_toks <= 0 || D <= 0) return;
+  hrx_buffer_ref_t refs[7] = {
+      dst_f32.ref(dst_off), src_bf16.ref(), tok_ids.ref(),
+      tok_off.ref(), tok_cnt.ref(), pair_idx.ref(), pair_w.ref()};
+  struct __attribute__((packed)) C { int32_t n_toks, D; float scale; } c{n_toks, D, scale};
+  ctx.dispatch(mod_, "dsv41_k3p_scatter_add_bf16_to_f32",
+               static_cast<uint32_t>(n_toks), 1u, 1u,
+               refs, 7, &c, sizeof(c), 256u, 1u, 1u);
+}
+
 void Dsv41OpsHrx::f32_to_bf16(const htr::HrxContext& ctx,
                               const htr::HrxBuffer& dst_bf16,
                               const htr::HrxBuffer& src_f32,

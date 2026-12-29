@@ -18,6 +18,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <deque>
 #include <queue>
 #include <string>
 #include <thread>
@@ -45,6 +46,9 @@ struct GenerationRequest {
 
   // HTTP + sampling + cancellation + tool-calling ABI fields (aligned with #21/#22)
   std::atomic<bool>* cancelled = nullptr;
+  std::string request_id;
+  // 0=none, 1=client_disconnect, 2=explicit_cancel, 3=timeout
+  std::atomic<int>* cancel_reason = nullptr;
   float min_p = 0.0f;
   float repetition_penalty = 1.0f;
   float frequency_penalty = 0.0f;
@@ -140,6 +144,15 @@ class Dsv41Scheduler {
   int prefill_chunk_t() const { return prefill_chunk_t_.load(std::memory_order_relaxed); }
   int effective_k_for_batch(int B) const;
   HealthSnapshot health() const;
+  struct LiveRequestInfo {
+    std::string id;
+    std::string state; // queued | prefill | decode
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    int64_t elapsed_ms = 0;
+  };
+  std::vector<LiveRequestInfo> list_requests() const;
+  bool cancel_request(const std::string& id);
 
   // Thread-safe GenerationFn entry point (blocks caller until request finishes).
   GenerationStats generate(const GenerationRequest& req, const TokenEmitFn& emit);
@@ -171,6 +184,7 @@ class Dsv41Scheduler {
     uint32_t branch_id = 0;        // immutable stream ID for compaction-invariant DiceTokKey
     bool is_prob() const { return sp.temperature > 1e-6f && sp.top_p > 1e-6f; }
 
+    std::chrono::steady_clock::time_point t_enqueue = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point t_decode_start{};
     std::chrono::steady_clock::time_point t_last_emit{};
 
@@ -259,7 +273,12 @@ class Dsv41Scheduler {
   std::thread worker_;
   std::mutex q_mu_;
   std::condition_variable q_cv_;
-  std::queue<std::shared_ptr<Job>> pending_;
+  std::deque<std::shared_ptr<Job>> pending_;
+  mutable std::mutex live_mu_;
+  std::unordered_map<std::string, std::shared_ptr<Job>> live_jobs_;
+  void prune_cancelled_pending_locked();
+  void register_live_job(const std::shared_ptr<Job>& job);
+  void unregister_live_job(const std::shared_ptr<Job>& job);
 
   std::atomic<bool> deep_sam_enabled_{true};
   std::atomic<int> dspark_k_override_{-1};

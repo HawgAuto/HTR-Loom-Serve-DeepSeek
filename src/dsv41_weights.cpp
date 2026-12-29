@@ -4,36 +4,9 @@
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
-inline void repack_htr_w11_to_wave32_soa_inplace(uint32_t* data, uint32_t mt, uint32_t nt, int k4) {
-  constexpr uint32_t GM = 4u, GN = 8u;
-  const uint32_t W = static_cast<uint32_t>(2 * k4);
-  const uint32_t Pk = ((W & 3u) == 0u) ? 1u : 2u;
-  const uint32_t Wg = W * Pk;
-  const uint32_t nb = Wg >> 2;
-  const uint32_t mg_words = GM * nt * W;
-  const uint32_t st_words = nb << 7;
-  const uint32_t row_words = nt * W;
-  std::vector<uint32_t> tmp(mg_words);
-  for (uint32_t mg = 0; mg < mt / GM; ++mg) {
-    uint32_t* base = data + static_cast<size_t>(mg) * mg_words;
-    for (uint32_t ng = 0; ng < nt / (GN * Pk); ++ng) {
-      uint32_t* dst = tmp.data() + static_cast<size_t>(ng) * st_words;
-      const uint32_t n0 = ng * (GN * Pk);
-      for (uint32_t ml = 0; ml < GM; ++ml) {
-        const uint32_t* srow = base + static_cast<size_t>(ml) * row_words + static_cast<size_t>(n0) * W;
-        for (uint32_t nl = 0; nl < GN; ++nl) {
-          const uint32_t lane = (ml << 3) | nl;
-          const uint32_t* slane = srow + static_cast<size_t>(nl) * Wg;
-          for (uint32_t b = 0; b < nb; ++b) {
-            std::memcpy(dst + (b << 7) + (lane << 2), slane + (b << 2), 16u);
-          }
-        }
-      }
-    }
-    std::memcpy(base, tmp.data(), static_cast<size_t>(mg_words) * sizeof(uint32_t));
-  }
-}
-
+#include "htr_soa_repack.hpp"
+#include "k3p_packed_format.hpp"
+using dsv41::repack_htr_w11_to_wave32_soa_inplace;
 
 #include <algorithm>
 #include <atomic>
@@ -552,15 +525,102 @@ static void pread_odirect_aligned(int fd, void* dst, size_t nbytes, uint64_t off
   }
 }
 
+MoePrescanInfo Dsv41Weights::prescan_moe(const std::string& model_dir, int load_layers) {
+  if (load_layers <= 0 || load_layers > Config::NUM_LAYERS) {
+    load_layers = Config::NUM_LAYERS;
+  }
+  MoePrescanInfo info;
+  info.num_layers = load_layers;
+  info.layer_pool_id.fill(0u);
+
+  for (int l = 0; l < load_layers; ++l) {
+    const std::string path = layer_file(model_dir, "routed_moe", l);
+    auto st = htr::ShardedSafetensors::open(path);
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      throw std::runtime_error("prescan_moe: failed to open " + path);
+    }
+    const std::string pfx = "layers." + std::to_string(l) + ".ffn.experts.";
+    auto scan_pool = [&](const char* which, bool is_w13) {
+      const std::string p = pfx + which;
+      const auto* qw = st.find(p + ".qweight_pool");
+      const auto* mt = st.find(p + ".meta");
+      const auto* sc = st.find(p + ".scales");
+      const auto* su = st.find(p + ".su");
+      const auto* sv = st.find(p + ".sv");
+      if (!qw || !mt || !sc || !su || !sv) {
+        ::close(fd);
+        throw std::runtime_error("prescan_moe: missing MoE tensor for " + p);
+      }
+      info.routed_moe_qw_bytes += qw->nbytes;
+      info.routed_moe_meta_bytes += mt->nbytes + sc->nbytes + su->nbytes + sv->nbytes;
+      const int E = static_cast<int>(sc->shape[0]);
+      if (info.experts_per_layer == 0) info.experts_per_layer = E;
+      std::vector<uint64_t> mbuf(static_cast<size_t>(E) * 2u);
+      if (mt->nbytes != mbuf.size() * sizeof(uint64_t)) {
+        ::close(fd);
+        throw std::runtime_error("prescan_moe: unexpected meta size for " + p);
+      }
+      pread_exact(fd, mbuf.data(), mt->nbytes, mt->file_offset, p + ".meta");
+      for (int e = 0; e < E; ++e) {
+        const int k4 = static_cast<int>(mbuf[static_cast<size_t>(e) * 2u + 1u] & 0xFFu);
+        if (k4 > 0 && k4 < 31) {
+          if (is_w13) {
+            info.w13_k4_mask |= (1u << k4);
+            info.w13_k4_hist[static_cast<size_t>(k4)]++;
+          } else {
+            info.w2_k4_mask |= (1u << k4);
+            info.w2_k4_hist[static_cast<size_t>(k4)]++;
+            if (k4 == 16) info.layer_pool_id[static_cast<size_t>(l)] = 1u;
+          }
+        }
+      }
+    };
+    scan_pool("w13", true);
+    scan_pool("w2", false);
+    ::close(fd);
+  }
+
+  info.is_k3p = (info.w13_k4_mask == HTR_W11_K4_SOA_W13_K3P_MASK) &&
+                (info.w2_k4_mask != 0u) &&
+                ((info.w2_k4_mask & ~HTR_W11_K4_SOA_W2_K3P_MASK) == 0u);
+  return info;
+}
+
+void Dsv41Weights::attach_streaming_arena(const htr::HrxBuffer& arena) {
+  if (!moe_streaming_) return;
+  if (!arena) {
+    throw std::runtime_error("Dsv41Weights::attach_streaming_arena: null arena buffer");
+  }
+  for (int l = 0; l < loaded_layers_; ++l) {
+    auto& moe = layers_[static_cast<size_t>(l)].moe;
+    auto bind_pool = [&](HtrW11MoePool& pool) {
+      pool.qweight_pool = arena.alias_slice(0, arena.size());
+      pool.streaming = true;
+      pool.is_soa = true;
+      auto* m = static_cast<uint64_t*>(pool.meta.host_ptr());
+      if (!m) throw std::runtime_error("attach_streaming_arena: meta buffer not host-mapped");
+      for (int e = 0; e < pool.E; ++e) {
+        m[static_cast<size_t>(e) * 2u + 0u] = K3P_EVICTED_WORD_OFF;
+        m[static_cast<size_t>(e) * 2u + 1u] = K3P_EVICTED_META_INFO;
+      }
+    };
+    bind_pool(moe.w13);
+    bind_pool(moe.w2);
+  }
+}
+
 void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir,
                         int num_threads, int load_layers, bool load_head, bool load_dspark,
-                        bool load_engram) {
+                        bool load_engram, bool moe_streaming) {
   auto t0 = std::chrono::steady_clock::now();
   model_dir_ = model_dir;
   if (load_layers <= 0 || load_layers > Config::NUM_LAYERS) {
     load_layers = Config::NUM_LAYERS;
   }
   loaded_layers_ = load_layers;
+  moe_streaming_ = moe_streaming;
+  moe_prescan_ = prescan_moe(model_dir, load_layers);
   resident_bytes_ = 0;
   dspark_.loaded = false;
   dspark_.resident_bytes = 0;
@@ -729,7 +789,8 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
     return wp;
   };
 
-  auto load_moe_pool_into = [&](HtrW11MoePool& p, const OwnedShard& sh, const std::string& prefix) {
+  auto load_moe_pool_into = [&](HtrW11MoePool& p, const OwnedShard& sh, const std::string& prefix,
+                                bool skip_qweight = false) {
     const auto* sc_e = require_tensor(sh, prefix + ".scales");
     const auto* su_e = require_tensor(sh, prefix + ".su");
     if (sc_e->shape.size() != 2) {
@@ -739,7 +800,10 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
     p.M = static_cast<int>(sc_e->shape[1]);
     p.shared_layer_su = (su_e->shape.size() == 1);
     p.N = static_cast<int>((p.shared_layer_su ? su_e->shape[0] : su_e->shape[1]) * 8);
-    alloc_enqueue_into(p.qweight_pool, sh, prefix + ".qweight_pool");
+    p.streaming = skip_qweight;
+    if (!skip_qweight) {
+      alloc_enqueue_into(p.qweight_pool, sh, prefix + ".qweight_pool");
+    }
     alloc_enqueue_into(p.meta,         sh, prefix + ".meta");
     alloc_enqueue_into(p.scales,       sh, prefix + ".scales");
     alloc_enqueue_into(p.su,           sh, prefix + ".su");
@@ -830,8 +894,8 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
 
     shards.emplace_back(layer_file(model_dir, "routed_moe", l));
     const auto& sh_moe = shards.back();
-    load_moe_pool_into(lw.moe.w13, sh_moe, pfx + "ffn.experts.w13");
-    load_moe_pool_into(lw.moe.w2, sh_moe, pfx + "ffn.experts.w2");
+    load_moe_pool_into(lw.moe.w13, sh_moe, pfx + "ffn.experts.w13", moe_streaming);
+    load_moe_pool_into(lw.moe.w2, sh_moe, pfx + "ffn.experts.w2", moe_streaming);
 
     shards.emplace_back(layer_file(model_dir, "unquantized", l));
     const auto& sh_unq = shards.back();
@@ -1210,7 +1274,7 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
       bool is_draft;
     };
     std::vector<PoolJob> pools;
-    for (int l = 0; l < static_cast<int>(layers_.size()); ++l) {
+    for (int l = 0; l < load_layers; ++l) {
       if (layers_[static_cast<size_t>(l)].moe.w13.valid())
         pools.push_back({&layers_[static_cast<size_t>(l)].moe.w13, true, l, false});
       if (layers_[static_cast<size_t>(l)].moe.w2.valid())
@@ -1241,13 +1305,17 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
       }
       const uint32_t mt = static_cast<uint32_t>(pool->M / 16);
       const uint32_t nt = static_cast<uint32_t>(pool->N / 16);
-      const uint64_t total_words = pool->qweight_pool.size() / sizeof(uint32_t);
+      const uint64_t total_words = pool->streaming ? 0ULL : (pool->qweight_pool.size() / sizeof(uint32_t));
       const uint64_t* meta = static_cast<const uint64_t*>(pool->meta.host_ptr());
-      const uint32_t allowed_mask = pj.is_w13 ? HTR_W11_K4_SOA_W13_MASK : HTR_W11_K4_SOA_W2_MASK;
+      const uint32_t allowed_mask = pj.is_w13
+          ? (HTR_W11_K4_SOA_W13_MASK | HTR_W11_K4_SOA_W13_K3P_MASK)
+          : (HTR_W11_K4_SOA_W2_MASK  | HTR_W11_K4_SOA_W2_K3P_MASK);
       pool->k4_mask = 0u;
       pool->k4_hist.fill(0u);
+      if (pool->streaming) pool->orig_meta_info.resize(static_cast<size_t>(pool->E));
       for (int e_idx = 0; e_idx < pool->E; ++e_idx) {
-        const int k4 = static_cast<int>(meta[e_idx * 2 + 1] & 0xFFu);
+        const uint64_t minfo = meta[e_idx * 2 + 1];
+        const int k4 = static_cast<int>(minfo & 0xFFu);
         if (k4 <= 0 || k4 >= 31 || ((allowed_mask >> k4) & 1u) == 0u) {
           char hexbuf[16];
           std::snprintf(hexbuf, sizeof(hexbuf), "0x%06X", allowed_mask);
@@ -1257,15 +1325,19 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
               (pj.is_w13 ? ".w13" : ".w2") + " expert=" + std::to_string(e_idx) +
               " (allowed_mask=" + std::string(hexbuf) + ")");
         }
-        const uint64_t woff = meta[e_idx * 2 + 0];
-        const uint64_t e_words = uint64_t(mt) * uint64_t(nt) * uint64_t(2 * k4);
-        if ((woff & 3u) != 0u || woff + e_words > total_words) {
-          throw std::runtime_error(
-              "[SOA_MOE] pool OOB/unaligned expert in " +
-              std::string(pj.is_draft ? "draft." : "") + "L" + std::to_string(pj.layer_idx) +
-              (pj.is_w13 ? ".w13" : ".w2") + " expert=" + std::to_string(e_idx) +
-              " woff=" + std::to_string(woff) + " e_words=" + std::to_string(e_words) +
-              " total_words=" + std::to_string(total_words));
+        if (pool->streaming) {
+          pool->orig_meta_info[static_cast<size_t>(e_idx)] = minfo;
+        } else {
+          const uint64_t woff = meta[e_idx * 2 + 0];
+          const uint64_t e_words = uint64_t(mt) * uint64_t(nt) * uint64_t(2 * k4);
+          if ((woff & 3u) != 0u || woff + e_words > total_words) {
+            throw std::runtime_error(
+                "[SOA_MOE] pool OOB/unaligned expert in " +
+                std::string(pj.is_draft ? "draft." : "") + "L" + std::to_string(pj.layer_idx) +
+                (pj.is_w13 ? ".w13" : ".w2") + " expert=" + std::to_string(e_idx) +
+                " woff=" + std::to_string(woff) + " e_words=" + std::to_string(e_words) +
+                " total_words=" + std::to_string(total_words));
+          }
         }
         pool->k4_mask |= (1u << k4);
         pool->k4_hist[static_cast<size_t>(k4)]++;
@@ -1291,6 +1363,10 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
           size_t pi = next_p.fetch_add(1, std::memory_order_relaxed);
           if (pi >= pools.size()) break;
           HtrW11MoePool* pool = pools[pi].pool;
+          if (pool->streaming) {
+            pool->is_soa = true;
+            continue;
+          }
           const uint32_t mt = static_cast<uint32_t>(pool->M / 16);
           const uint32_t nt = static_cast<uint32_t>(pool->N / 16);
           uint32_t* qbase = static_cast<uint32_t*>(pool->qweight_pool.host_ptr());

@@ -434,10 +434,12 @@ int Dsv41Scheduler::effective_k_for_batch(int B) const {
   const int cfg_k = (ov >= 0) ? ov : eng_.options().dspark_k;
   const int max_batch = g_dspark_max_batch.load(std::memory_order_relaxed);
   if (cfg_k <= 0 || !eng_.dspark_ready() || B > max_batch) return 0;
-  if (B <= 2) return std::min(cfg_k, 5);
-  if (B <= 4) return std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary
-  if (B <= 8) return std::min(cfg_k, 2);
-  return std::min(cfg_k, 1);
+  int k = 1;
+  if (B <= 2) k = std::min(cfg_k, 5);
+  else if (B <= 4) k = std::min(cfg_k, 3);  // B=4, K=3 -> T=16 exact t16_soa tile boundary
+  else if (B <= 8) k = std::min(cfg_k, 2);
+  else k = std::min(cfg_k, 1);
+  return eng_.recommended_dspark_k(k);
 }
 
 HealthSnapshot Dsv41Scheduler::health() const {
@@ -954,8 +956,9 @@ GenerationStats Dsv41Scheduler::generate(const GenerationRequest& req, const Tok
     auto& sm = htr::ServeMetrics::get();
     sm.requests_total.fetch_add(1, std::memory_order_relaxed);
     sm.queued.fetch_add(1, std::memory_order_relaxed);
+    register_live_job(job);
     std::lock_guard<std::mutex> lk(q_mu_);
-    pending_.push(job);
+    pending_.push_back(job);
   }
   q_cv_.notify_one();
 
@@ -1016,8 +1019,13 @@ void Dsv41Scheduler::finish_job(const std::shared_ptr<Job>& job, const char* rea
       sm.requests_finished_length.fetch_add(1, std::memory_order_relaxed);
     } else {
       sm.requests_finished_abort.fetch_add(1, std::memory_order_relaxed);
+      const int cr = job->req.cancel_reason ? job->req.cancel_reason->load(std::memory_order_acquire) : 0;
+      if (cr == 2) sm.requests_cancelled_explicit.fetch_add(1, std::memory_order_relaxed);
+      else if (cr == 3) sm.requests_cancelled_timeout.fetch_add(1, std::memory_order_relaxed);
+      else if (cr == 1 || is_cancelled(job)) sm.requests_cancelled_disconnect.fetch_add(1, std::memory_order_relaxed);
     }
   }
+  unregister_live_job(job);
   {
     std::lock_guard<std::mutex> lk(job->mu);
     job->done = true;
@@ -1796,9 +1804,18 @@ void Dsv41Scheduler::worker_loop() {
       }
       if (!running_.load() && active.empty() && pending_.empty()) break;
 
+      prune_cancelled_pending_locked();
       while (!pending_.empty() && !free_slots.empty()) {
         auto job = pending_.front();
-        pending_.pop();
+        pending_.pop_front();
+        if (is_cancelled(job)) {
+          auto& sm = htr::ServeMetrics::get();
+          sm.queued.fetch_sub(1, std::memory_order_relaxed);
+          sm.requests_cancelled_queued.fetch_add(1, std::memory_order_relaxed);
+          job->stats.finish_reason = "abort";
+          finish_job(job, "abort");
+          continue;
+        }
         auto min_it = std::min_element(free_slots.begin(), free_slots.end());
         job->slot = *min_it;
         free_slots.erase(min_it);
@@ -1818,9 +1835,18 @@ void Dsv41Scheduler::worker_loop() {
           });
           if (!running_.load()) break;
           bool admitted_any = false;
+          prune_cancelled_pending_locked();
           while (!pending_.empty() && !free_slots.empty()) {
             auto job = pending_.front();
-            pending_.pop();
+            pending_.pop_front();
+            if (is_cancelled(job)) {
+              auto& sm = htr::ServeMetrics::get();
+              sm.queued.fetch_sub(1, std::memory_order_relaxed);
+              sm.requests_cancelled_queued.fetch_add(1, std::memory_order_relaxed);
+              job->stats.finish_reason = "abort";
+              finish_job(job, "abort");
+              continue;
+            }
             auto min_it = std::min_element(free_slots.begin(), free_slots.end());
             job->slot = *min_it;
             free_slots.erase(min_it);
@@ -1988,11 +2014,17 @@ void Dsv41Scheduler::worker_loop() {
           std::vector<EncodedVisionImage> enc_subset;
           if (!to_encode.empty()) {
             try {
-              enc_subset = eng_.encode_vision_patches(to_encode);
+              enc_subset = eng_.encode_vision_patches(to_encode, job->req.cancelled);
             } catch (const std::exception& ex) {
               std::fprintf(stderr, "[Vision] image encode error: %s\n", ex.what());
               eng_.reset_slot(job->slot);
               finish_job(job, "error");
+              free_slots.push_back(job->slot);
+              return;
+            }
+            if (is_cancelled(job) || enc_subset.size() != to_encode.size()) {
+              eng_.reset_slot(job->slot);
+              finish_job(job, "abort");
               free_slots.push_back(job->slot);
               return;
             }
@@ -2313,7 +2345,7 @@ void Dsv41Scheduler::worker_loop() {
       }
       // Tier-3: DSpark-5 (WMMA Post-Markov Adaptive Tree T=6/T=8 default when B=1; linear fallback if budget=0)
       const int tree_bud = configured_tree_budget();
-      if (!did_spec && k_tier >= 2 && room >= 2 && eng_.dspark_ready() &&
+      if (!did_spec && !eng_.moe_streaming() && k_tier >= 2 && room >= 2 && eng_.dspark_ready() &&
           tree_bud >= 2 &&
           (!job->is_prob() || dice_enabled())) {
         const int k_req = std::min(k_tier, room);
@@ -2742,6 +2774,79 @@ void Dsv41Scheduler::worker_loop() {
       still_active.clear();
     }
   }
+}
+
+
+void Dsv41Scheduler::register_live_job(const std::shared_ptr<Job>& job) {
+  if (!job || job->req.request_id.empty()) return;
+  std::lock_guard<std::mutex> lk(live_mu_);
+  live_jobs_[job->req.request_id] = job;
+}
+
+void Dsv41Scheduler::unregister_live_job(const std::shared_ptr<Job>& job) {
+  if (!job || job->req.request_id.empty()) return;
+  std::lock_guard<std::mutex> lk(live_mu_);
+  live_jobs_.erase(job->req.request_id);
+}
+
+void Dsv41Scheduler::prune_cancelled_pending_locked() {
+  if (pending_.empty()) return;
+  auto& sm = htr::ServeMetrics::get();
+  for (auto it = pending_.begin(); it != pending_.end(); ) {
+    auto& job = *it;
+    if (is_cancelled(job)) {
+      sm.queued.fetch_sub(1, std::memory_order_relaxed);
+      sm.requests_cancelled_queued.fetch_add(1, std::memory_order_relaxed);
+      auto dead = std::move(job);
+      it = pending_.erase(it);
+      dead->stats.finish_reason = "abort";
+      finish_job(dead, "abort");
+    } else {
+      ++it;
+    }
+  }
+}
+
+std::vector<Dsv41Scheduler::LiveRequestInfo> Dsv41Scheduler::list_requests() const {
+  std::vector<LiveRequestInfo> out;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lk(live_mu_);
+  out.reserve(live_jobs_.size());
+  for (const auto& kv : live_jobs_) {
+    const auto& j = kv.second;
+    if (!j) continue;
+    LiveRequestInfo info;
+    info.id = kv.first;
+    info.prompt_tokens = static_cast<int>(j->req.prompt_ids.size());
+    info.completion_tokens = j->stats.completion_tokens;
+    info.state = (j->slot < 0) ? "queued" : (j->phase == JobPhase::DECODE ? "decode" : "prefill");
+    info.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - j->t_enqueue).count();
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+bool Dsv41Scheduler::cancel_request(const std::string& id) {
+  std::shared_ptr<Job> target;
+  {
+    std::lock_guard<std::mutex> lk(live_mu_);
+    auto it = live_jobs_.find(id);
+    if (it != live_jobs_.end()) target = it->second;
+  }
+  if (!target) return false;
+  if (target->req.cancel_reason) {
+    int expected = 0;
+    target->req.cancel_reason->compare_exchange_strong(expected, 2, std::memory_order_acq_rel);
+  }
+  if (target->req.cancelled) {
+    target->req.cancelled->store(true, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(q_mu_);
+    prune_cancelled_pending_locked();
+  }
+  q_cv_.notify_one();
+  return true;
 }
 
 }  // namespace dsv41

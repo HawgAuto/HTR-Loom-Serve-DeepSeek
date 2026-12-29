@@ -261,12 +261,14 @@ void solve_resize_ratio(int height, int width, int p, int r, int max_n_token,
   out_w = static_cast<int>(std::floor(static_cast<double>(width) * beta / p)) * p;
 }
 
+std::atomic<int> g_vision_max_tokens{Config::VISION_MAX_IMAGE_TOKENS};
+
 void plan_image_grid(int width, int height,
                      int& n_llm_h, int& n_llm_w,
                      int& best_h, int& best_w) {
   constexpr int p = Config::VISION_PATCH_SIZE;
   constexpr int r = Config::VISION_DOWNSAMPLE_RATIO;
-  constexpr int max_n = Config::VISION_MAX_IMAGE_TOKENS;
+  const int max_n = g_vision_max_tokens.load(std::memory_order_relaxed);
   constexpr int min_pix = Config::VISION_MIN_PIXELS;
 
   int w = width;
@@ -644,9 +646,18 @@ void Dsv41Vision::load_gpu_weights(GpuWeights& dst) const {
   dst.loaded = true;
 }
 
+void Dsv41Vision::set_max_image_tokens(int n) {
+  g_vision_max_tokens.store(std::clamp(n, 64, 4096), std::memory_order_relaxed);
+}
+
+int Dsv41Vision::max_image_tokens() {
+  return g_vision_max_tokens.load(std::memory_order_relaxed);
+}
+
 EncodedVisionImage Dsv41Vision::run_single_gpu(const Dsv41OpsHrx& ops,
                                                const GpuWeights& w,
-                                               const PreparedVisionPatches& prep) const {
+                                               const PreparedVisionPatches& prep,
+                                               std::atomic<bool>* cancelled) const {
   constexpr int Dv = Config::VISION_HIDDEN_SIZE;      // 1024
   constexpr int Hv = Config::VISION_NUM_HEADS;        // 16
   constexpr int HDv = Config::VISION_HEAD_DIM;        // 64
@@ -705,6 +716,10 @@ EncodedVisionImage Dsv41Vision::run_single_gpu(const Dsv41OpsHrx& ops,
   // 2. 32 ViT blocks (RMSNorm + Bidirectional 2D-RoPE Attention + SwiGLU MLP)
   const float sdpa_scale = 1.0f / std::sqrt(static_cast<float>(HDv));
   for (int l = 0; l < Config::VISION_NUM_LAYERS; ++l) {
+    if (cancelled && cancelled->load(std::memory_order_acquire)) {
+      ctx_->sync();
+      return EncodedVisionImage{};
+    }
     const auto& bw = w.blocks[static_cast<size_t>(l)];
 
     // Attention branch
@@ -789,17 +804,20 @@ EncodedVisionImage Dsv41Vision::run_single_gpu(const Dsv41OpsHrx& ops,
 
 std::vector<EncodedVisionImage> Dsv41Vision::encode_patches_batch(
     const Dsv41OpsHrx& ops,
-    const std::vector<PreparedVisionPatches>& batch) {
+    const std::vector<PreparedVisionPatches>& batch,
+    std::atomic<bool>* cancelled) {
   if (!ready_) {
     throw std::runtime_error("Dsv41Vision: vision tower not initialized");
   }
   std::vector<EncodedVisionImage> out;
-  if (batch.empty()) return out;
+  if (batch.empty() || (cancelled && cancelled->load(std::memory_order_acquire))) return out;
   out.reserve(batch.size());
 
   if (resident_ && resident_weights_.loaded) {
     for (const auto& p : batch) {
-      out.push_back(run_single_gpu(ops, resident_weights_, p));
+      if (cancelled && cancelled->load(std::memory_order_acquire)) return {};
+      out.push_back(run_single_gpu(ops, resident_weights_, p, cancelled));
+      if (cancelled && cancelled->load(std::memory_order_acquire)) return {};
     }
     return out;
   }
@@ -809,7 +827,15 @@ std::vector<EncodedVisionImage> Dsv41Vision::encode_patches_batch(
   load_gpu_weights(transient);
   try {
     for (const auto& p : batch) {
-      out.push_back(run_single_gpu(ops, transient, p));
+      if (cancelled && cancelled->load(std::memory_order_acquire)) {
+        transient.reset();
+        return {};
+      }
+      out.push_back(run_single_gpu(ops, transient, p, cancelled));
+      if (cancelled && cancelled->load(std::memory_order_acquire)) {
+        transient.reset();
+        return {};
+      }
     }
   } catch (...) {
     transient.reset();
