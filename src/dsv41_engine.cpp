@@ -347,6 +347,7 @@ struct EngineAux {
   std::vector<std::array<htr::HrxBuffer, 3>> carry_sc_ring;
   std::vector<std::array<int32_t, kCarryRingSlots>> carry_ring_pos;
   htr::HrxBuffer b_eng_in_l14;
+  const htr::HrxBuffer* prefill_eng_in_override = nullptr;
   htr::HrxBuffer b_argmax_batch;
   htr::HrxBuffer b_gumbel_params;
   htr::HrxBuffer comp_iota;
@@ -1796,12 +1797,16 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   } else {
     const int ei = Config::engram_idx(l);
     if (ei >= 0 && lw.has_engram && engram_.ready()) {
-      ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
-      const auto& rows_bf16 = engram_.wait_and_get(ei);
-      const auto& ein = (ei == 1) ? aux.b_eng_in_l14 : b_eng_in_;
-      if (!engram_.last_used_direct(ei)) {
-        std::memcpy(ein.host_ptr(), rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t));
+      const htr::HrxBuffer* ein_ptr = aux.prefill_eng_in_override;
+      if (!ein_ptr) {
+        ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
+        const auto& rows_bf16 = engram_.wait_and_get(ei);
+        ein_ptr = (ei == 1) ? &aux.b_eng_in_l14 : &b_eng_in_;
+        if (!engram_.last_used_direct(ei)) {
+          std::memcpy(ein_ptr->host_ptr(), rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t));
+        }
       }
+      const auto& ein = *ein_ptr;
       if (ei == 0 && aux.next_engram_tails != nullptr && aux.next_engram_n > 0) {
         // Both workers are idle right after L14 wait_and_get; warm next chunk's LRU during L14..L19/L39.
         engram_.queue_next_prefetch(aux.next_engram_tails, aux.next_engram_n);
@@ -7123,13 +7128,6 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
                      static_cast<size_t>(tc) * kRowBytes);
       ctx_->sync(); // MUST complete D2D before next mc overwrites host-mapped b_h_!
     }
-    if (engram_.ready() && !comp_ids.empty()) {
-      st.engram_hist.insert(st.engram_hist.end(),
-                            comp_ids.begin() + (sb_pos - comp_base),
-                            comp_ids.begin() + (sb_pos + S - comp_base));
-    } else {
-      push_slot_engram_hist(slot, tokens + sb_pos, S);
-    }
 
     std::vector<int32_t> sb_topk_idx(static_cast<size_t>(S) * K);
     std::vector<float>   sb_topk_w(static_cast<size_t>(S) * K);
@@ -7150,30 +7148,94 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     std::vector<std::array<float, 6>>   tok_pw;   tok_pw.reserve(static_cast<size_t>(S));
     std::vector<int32_t>                tok_pcnt; tok_pcnt.reserve(static_cast<size_t>(S));
     int cached_cids_pos = -1, cached_cids_tc = -1;
+    static const bool no_lf_eng_ovl = env_flag_enabled("DSV41_NO_LF_ENGRAM_OVERLAP");
+    int l14_pf_mc = 0;
+    const int l14_pf_slice = std::max(512, (S + 11) / 12);
+    // Pre-build micro-chunk schedule for this super-block (respecting inline enc_checkpoint_pos split)
+    struct McStep { int mc; int tc; bool hit_ckpt; };
+    std::vector<McStep> mc_steps;
+    for (int mc = 0; mc < S; ) {
+      int tc = std::min(ub, S - mc);
+      const int pos_mc = sb_pos + mc;
+      const bool hit_ckpt = (has_inline_enc_ckpt && pos_mc < enc_checkpoint_pos && pos_mc + tc >= enc_checkpoint_pos);
+      if (hit_ckpt) tc = enc_checkpoint_pos - pos_mc;
+      mc_steps.push_back({mc, tc, hit_ckpt});
+      mc += tc;
+    }
+
     // 1. Layer-First loop: ONE layer l = 0..19 at a time across ALL S tokens!
     for (int l = 0; l < 20; ++l) {
       if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        aux.prefill_eng_in_override = nullptr;
         if (engram_.ready()) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
         ctx_->sync();
         st.cur_pos = sb_pos;
         return true;
       }
       const auto& lw = weights_.layer(l);
-      const bool has_eng = (Config::engram_idx(l) >= 0) && lw.has_engram && engram_.ready();
+      const int ei = Config::engram_idx(l);
+      const bool has_eng = (ei >= 0) && lw.has_engram && engram_.ready();
+      const bool use_eng_pingpong = !no_lf_eng_ovl && has_eng && !comp_ids.empty() &&
+                                    b_eng_in_.host_ptr() != nullptr && aux.b_eng_in_l14.host_ptr() != nullptr;
+
+      // Wave 5C: Overlap Engram cold NVMe reads with NVMe-idle sub1_attn_sh GPU windows!
+      // - During L0 sub1_attn_sh: warm L1's first micro-chunk into lru_[0]
+      // - During L2..L13 sub1_attn_sh (12 NVMe-idle windows): warm all S tokens of L14 into lru_[1] (~54 MiB LM4)
+      if (!no_lf_eng_ovl && engram_.ready() && !comp_ids.empty()) {
+        if (l == 0 && weights_.layer(1).has_engram && !mc_steps.empty()) {
+          build_tails(sb_pos, mc_steps[0].tc, tails_mc);
+          engram_.prefetch_layer_hint(0, tails_mc.data(), mc_steps[0].tc);
+        } else if (l >= 2 && l <= 13 && weights_.layer(14).has_engram && l14_pf_mc < S) {
+          const int slen = std::min(l14_pf_slice, S - l14_pf_mc);
+          build_tails(sb_pos + l14_pf_mc, slen, tails_mc);
+          if (engram_.prefetch_layer_hint(1, tails_mc.data(), slen)) {
+            l14_pf_mc += slen;
+          }
+        }
+      }
+
+      htr::HrxBuffer* eng_bufs[2] = { &b_eng_in_, &aux.b_eng_in_l14 };
+      auto start_eng_step = [&](int step_i, int buf_idx) {
+        auto* dst = static_cast<uint16_t*>(eng_bufs[buf_idx]->host_ptr());
+        const size_t cap = eng_bufs[buf_idx]->size() / sizeof(uint16_t);
+        engram_.set_direct_outputs(dst, cap, dst, cap);
+        build_tails(sb_pos + mc_steps[static_cast<size_t>(step_i)].mc,
+                    mc_steps[static_cast<size_t>(step_i)].tc, tails_mc);
+        engram_.start_read_batch_layer_async(ei, tails_mc.data(),
+                                             mc_steps[static_cast<size_t>(step_i)].tc);
+      };
 
       auto t_s1_0 = lf_now();
+      if (use_eng_pingpong && !mc_steps.empty()) {
+        start_eng_step(0, 0);
+      }
       // Sub-pass 1: Attention + Shared Expert + Router TopK across micro-chunks mc = 0..S
-      for (int mc = 0; mc < S; ) {
-        int tc = std::min(ub, S - mc);
+      for (size_t si = 0; si < mc_steps.size(); ++si) {
+        const int mc = mc_steps[si].mc;
+        const int tc = mc_steps[si].tc;
         const int pos_mc = sb_pos + mc;
-        const bool hit_enc_ckpt = (has_inline_enc_ckpt && pos_mc < enc_checkpoint_pos && pos_mc + tc >= enc_checkpoint_pos);
-        if (hit_enc_ckpt) tc = enc_checkpoint_pos - pos_mc;
-        if (has_eng && !comp_ids.empty()) {
+        const bool hit_enc_ckpt = mc_steps[si].hit_ckpt;
+        if (use_eng_pingpong) {
+          const int cur_b = static_cast<int>(si & 1u);
+          const int nxt_b = cur_b ^ 1;
+          ctx_->flush(); // Keep prior mc GPU work running in parallel while waiting for cur mc Engram!
+          const auto& rows_bf16 = engram_.wait_and_get(ei);
+          if (!engram_.last_used_direct(ei)) {
+            std::memcpy(eng_bufs[cur_b]->host_ptr(), rows_bf16.data(), rows_bf16.size() * sizeof(uint16_t));
+          }
+          if (si + 1 < mc_steps.size()) {
+            // Ensure GPU has finished reading eng_bufs[nxt_b] (from si - 1) before worker overwrites it.
+            // On cold L1/L14, si - 1 GPU already finished during wait_and_get(si), so sync is ~0 ms!
+            if (si > 0) ctx_->sync();
+            start_eng_step(static_cast<int>(si + 1), nxt_b);
+          }
+          aux.prefill_eng_in_override = eng_bufs[cur_b];
+        } else if (has_eng && !comp_ids.empty()) {
           build_tails(pos_mc, tc, tails_mc);
           engram_.set_direct_outputs(
               static_cast<uint16_t*>(b_eng_in_.host_ptr()), b_eng_in_.size() / sizeof(uint16_t),
               static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
-          engram_.start_read_batch_layer_async(Config::engram_idx(l), tails_mc.data(), tc);
+          engram_.start_read_batch_layer_async(ei, tails_mc.data(), tc);
         }
         ctx_->copy_d2d(arena, off_h + static_cast<size_t>(mc) * kRowBytes,
                        b_h_, 0, static_cast<size_t>(tc) * kRowBytes);
@@ -7207,6 +7269,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         }
         forward_layer_slot(slot, l, tc, pos_mc, /*use_engram_stage=*/false, {},
                            /*skip_l20_comp_write=*/false, /*stop_before_moe=*/true);
+        aux.prefill_eng_in_override = nullptr;
         if (need_cids_save && Config::is_index_source(l)) {
           ctx_->copy_d2d(b_comp_idxs_, 0, arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
                          static_cast<size_t>(tc) * kCidsBytes);
@@ -7234,12 +7297,11 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
           std::memcpy(out_enc_win20->data.data() + static_cast<size_t>(l) * ckpt_wbytes,
                       static_cast<const uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + ckpt_woff,
                       ckpt_wbytes);
-        } else if (has_eng) {
+        } else if (has_eng && !use_eng_pingpong) {
           ctx_->sync(); // Engram direct output buffer b_eng_in_ is reused by next mc!
         }
-        mc += tc;
       }
-      if (!has_eng) ctx_->sync();
+      if (!has_eng || use_eng_pingpong) ctx_->sync();
       if (has_eng) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
       std::memcpy(sb_topk_idx.data(),
                   static_cast<const uint8_t*>(arena.host_ptr()) + off_tidx,

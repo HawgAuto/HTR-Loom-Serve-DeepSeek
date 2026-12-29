@@ -2289,6 +2289,29 @@ void EngramReader::start_read_batch_layer_async(int li, const std::array<int64_t
   cv_req_[li].notify_one();
 }
 
+bool EngramReader::prefetch_layer_hint(int li, const std::array<int64_t, 4>* tails, int B) {
+  if (!ready_ || !tails || B <= 0 || li < 0 || li > 1) return false;
+  if (lru_[li].cap == 0) return false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (stop_ || l14_deferred_ ||
+        done_gen_[0] != req_gen_[0] || done_gen_[1] != req_gen_[1] ||
+        !worker_err_[0].empty() || !worker_err_[1].empty()) {
+      return false;
+    }
+    snap_batch_tails_.assign(tails, tails + B);
+    req_n_ = B;
+    req_hist_len_ = B;
+    req_batch_mode_ = true;
+    req_prefetch_only_ = true;
+    req_solo_ = true;
+    l14_deferred_ = false;
+    req_gen_[li]++;
+  }
+  cv_req_[li].notify_one();
+  return true;
+}
+
 void EngramReader::prefetch_hint(const std::array<int64_t, 4>* tails, int B) {
   if (!ready_ || !tails || B <= 0) return;
   bool notify1 = false;

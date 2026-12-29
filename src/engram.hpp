@@ -95,6 +95,8 @@ class EngramReader {
   // Non-blocking next-chunk LRU warm hint. Skips silently if either worker is busy
   // or a worker error is pending; does not touch stage_bf16_ or wait_and_get outputs.
   void prefetch_hint(const std::array<int64_t, 4>* tails, int B);
+  // Non-blocking single-layer (li in {0=L1, 1=L14}) LRU warm hint. Returns true if dispatched.
+  bool prefetch_layer_hint(int li, const std::array<int64_t, 4>* tails, int B);
 
   // Step 9D: Queue next chunk's LRU prefetch to auto-chain immediately when the current
   // chunk's L1+L14 data reads finish (overlapping through L14..L19 + L20comp).
