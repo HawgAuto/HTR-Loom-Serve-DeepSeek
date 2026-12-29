@@ -1083,7 +1083,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
     const size_t max_pairs = std::max<size_t>(T * K, 16384u);
     const size_t max_k3p_groups = std::max<size_t>(2048u, static_cast<size_t>(E) + max_pairs / 256u + 64u);
     b_k3p_grp_e_      = alloc(max_k3p_groups * sizeof(int32_t));
-    b_dec_hbm_plan_   = alloc(16384u);
+    b_dec_hbm_plan_   = alloc(static_cast<size_t>(Config::NUM_LAYERS) * 16384u);
     b_dec_hbm_mid_    = alloc_dev(48u * static_cast<size_t>(K) * 2u * static_cast<size_t>(Config::MOE_INTER_SIZE) * sizeof(float));
     b_k3p_grp_off_    = alloc(max_k3p_groups * sizeof(int32_t));
     b_k3p_grp_cnt_    = alloc(max_k3p_groups * sizeof(int32_t));
@@ -6700,13 +6700,85 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     streaming_prefetched_layer_ = -1;
     streaming_prefetched_all_hit_ = false;
 
-    if (all_hit) {
+    static const bool no_cpu_plan = env_flag_enabled("DSV41_NO_CPU_MOE_PLAN");
+    const size_t layer_plan_off = static_cast<size_t>(l) * 16384u;
+    auto dispatch_all_hit_single_pass = [&]() {
+      if (!no_cpu_plan && T >= 2 && b_dec_hbm_plan_.host_ptr() != nullptr) {
+        const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
+        const int n_pairs = T * K;
+        int16_t e_head[E], e_tail[E], p_next[288];
+        for (int e = 0; e < E; ++e) { e_head[e] = -1; e_tail[e] = -1; }
+        int touched[E];
+        int n_touched = 0;
+        for (int s = 0; s < n_pairs; ++s) {
+          const int le = ids[s];
+          if (le < 0 || le >= E) continue;
+          p_next[s] = -1;
+          if (e_head[le] < 0) {
+            e_head[le] = static_cast<int16_t>(s);
+            e_tail[le] = static_cast<int16_t>(s);
+            touched[n_touched++] = le;
+          } else {
+            p_next[e_tail[le]] = static_cast<int16_t>(s);
+            e_tail[le] = static_cast<int16_t>(s);
+          }
+        }
+        constexpr size_t kArrBytes = 1280u;
+        auto* base = static_cast<uint8_t*>(b_dec_hbm_plan_.host_ptr()) + layer_plan_off;
+        auto* ge   = reinterpret_cast<int32_t*>(base + 0u * kArrBytes);
+        auto* goff = reinterpret_cast<int32_t*>(base + 1u * kArrBytes);
+        auto* gcnt = reinterpret_cast<int32_t*>(base + 2u * kArrBytes);
+        auto* ssl  = reinterpret_cast<int32_t*>(base + 3u * kArrBytes);
+        auto* stk  = reinterpret_cast<int32_t*>(base + 4u * kArrBytes);
+        auto* ngrp = reinterpret_cast<int32_t*>(base + 5u * kArrBytes);
+        int ng = 0, cur = 0, max_c = 0;
+        for (int ti = 0; ti < n_touched; ++ti) {
+          const int le = touched[ti];
+          int s = e_head[le];
+          while (s >= 0) {
+            ge[ng] = le;
+            goff[ng] = cur;
+            int c = 0;
+            while (s >= 0 && c < 8) {
+              ssl[cur] = s;
+              stk[cur] = s / K;
+              cur++;
+              c++;
+              s = p_next[s];
+            }
+            gcnt[ng] = c;
+            if (c > max_c) max_c = c;
+            ng++;
+          }
+        }
+        *ngrp = ng;
+        auto p_ge   = b_dec_hbm_plan_.alias_slice(layer_plan_off + 0u * kArrBytes, kArrBytes);
+        auto p_goff = b_dec_hbm_plan_.alias_slice(layer_plan_off + 1u * kArrBytes, kArrBytes);
+        auto p_gcnt = b_dec_hbm_plan_.alias_slice(layer_plan_off + 2u * kArrBytes, kArrBytes);
+        auto p_ssl  = b_dec_hbm_plan_.alias_slice(layer_plan_off + 3u * kArrBytes, kArrBytes);
+        auto p_stk  = b_dec_hbm_plan_.alias_slice(layer_plan_off + 4u * kArrBytes, kArrBytes);
+        auto p_ng   = b_dec_hbm_plan_.alias_slice(layer_plan_off + 5u * kArrBytes, 64u);
+        htr_.moe_routed_decode_k3p_rht_x(*ctx_, b_x_, lw.moe, b_topk_idx_, b_moe_xrot_, T, K, skip_rht_x);
+        htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_topk_idx_, b_moe_xrot_, b_moe_mid_, b_moe_h_,
+                                            p_ge, p_goff, p_gcnt, p_ssl, p_stk, p_ng,
+                                            static_cast<uint32_t>(ng), max_c, T, K, Config::SWIGLU_LIMIT);
+        htr_.moe_routed_decode_k3p_plan_w2(*ctx_, lw.moe, b_moe_h_, b_moe_out_,
+                                           p_ge, p_goff, p_gcnt, p_ssl, p_ng,
+                                           static_cast<uint32_t>(ng), max_c);
+        htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
+                                           T, K, Config::ROUTED_SCALING_FACTOR);
+        return;
+      }
       htr_.moe_routed_decode_k3p_w13(*ctx_, b_x_, lw.moe, b_topk_idx_,
                                      b_moe_xrot_, b_moe_mid_, b_moe_h_,
                                      T, K, Config::SWIGLU_LIMIT, skip_rht_x);
       htr_.moe_routed_decode_k3p_w2(*ctx_, b_ffn_acc_, lw.moe, b_topk_idx_, b_topk_w_,
                                     b_moe_h_, b_moe_out_,
                                     T, K, Config::ROUTED_SCALING_FACTOR);
+    };
+
+    if (all_hit) {
+      dispatch_all_hit_single_pass();
       streaming_pinned_prev_.swap(streaming_pinned_cur_);
       streaming_pinned_cur_.clear();
       return;
@@ -6729,12 +6801,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     }
     if (!no_hbm && n_miss_exp == 0) {
       // Every miss already landed during Shared Expert — take zero-wait single pass!
-      htr_.moe_routed_decode_k3p_w13(*ctx_, b_x_, lw.moe, b_topk_idx_,
-                                     b_moe_xrot_, b_moe_mid_, b_moe_h_,
-                                     T, K, Config::SWIGLU_LIMIT, skip_rht_x);
-      htr_.moe_routed_decode_k3p_w2(*ctx_, b_ffn_acc_, lw.moe, b_topk_idx_, b_topk_w_,
-                                    b_moe_h_, b_moe_out_,
-                                    T, K, Config::ROUTED_SCALING_FACTOR);
+      dispatch_all_hit_single_pass();
       streaming_pinned_prev_.swap(streaming_pinned_cur_);
       streaming_pinned_cur_.clear();
       return;
@@ -6768,7 +6835,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       // Slice 16 KiB host-mapped plan buffer: [0..8192) = Hit plan, [8192..16384) = Miss plan
       constexpr size_t kArrBytes = 1280u; // 320 * int32 (> 288), 256-byte aligned
       constexpr size_t kHalfOff  = 8192u;
-      auto* base = static_cast<uint8_t*>(b_dec_hbm_plan_.host_ptr());
+      auto* base = static_cast<uint8_t*>(b_dec_hbm_plan_.host_ptr()) + layer_plan_off;
       auto fill_plan = [&](size_t base_off, uint8_t want_ready, uint32_t& out_ng, int& out_max_c) {
         auto* ge   = reinterpret_cast<int32_t*>(base + base_off + 0u * kArrBytes);
         auto* goff = reinterpret_cast<int32_t*>(base + base_off + 1u * kArrBytes);
@@ -6807,19 +6874,19 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       fill_plan(0u,       1u, ng_hit,  max_c_hit);
       fill_plan(kHalfOff, 0u, ng_miss, max_c_miss);
 
-      auto h_ge   = b_dec_hbm_plan_.alias_slice(0u * kArrBytes, kArrBytes);
-      auto h_goff = b_dec_hbm_plan_.alias_slice(1u * kArrBytes, kArrBytes);
-      auto h_gcnt = b_dec_hbm_plan_.alias_slice(2u * kArrBytes, kArrBytes);
-      auto h_ssl  = b_dec_hbm_plan_.alias_slice(3u * kArrBytes, kArrBytes);
-      auto h_stk  = b_dec_hbm_plan_.alias_slice(4u * kArrBytes, kArrBytes);
-      auto h_ng   = b_dec_hbm_plan_.alias_slice(5u * kArrBytes, 64u);
+      auto h_ge   = b_dec_hbm_plan_.alias_slice(layer_plan_off + 0u * kArrBytes, kArrBytes);
+      auto h_goff = b_dec_hbm_plan_.alias_slice(layer_plan_off + 1u * kArrBytes, kArrBytes);
+      auto h_gcnt = b_dec_hbm_plan_.alias_slice(layer_plan_off + 2u * kArrBytes, kArrBytes);
+      auto h_ssl  = b_dec_hbm_plan_.alias_slice(layer_plan_off + 3u * kArrBytes, kArrBytes);
+      auto h_stk  = b_dec_hbm_plan_.alias_slice(layer_plan_off + 4u * kArrBytes, kArrBytes);
+      auto h_ng   = b_dec_hbm_plan_.alias_slice(layer_plan_off + 5u * kArrBytes, 64u);
 
-      auto m_ge   = b_dec_hbm_plan_.alias_slice(kHalfOff + 0u * kArrBytes, kArrBytes);
-      auto m_goff = b_dec_hbm_plan_.alias_slice(kHalfOff + 1u * kArrBytes, kArrBytes);
-      auto m_gcnt = b_dec_hbm_plan_.alias_slice(kHalfOff + 2u * kArrBytes, kArrBytes);
-      auto m_ssl  = b_dec_hbm_plan_.alias_slice(kHalfOff + 3u * kArrBytes, kArrBytes);
-      auto m_stk  = b_dec_hbm_plan_.alias_slice(kHalfOff + 4u * kArrBytes, kArrBytes);
-      auto m_ng   = b_dec_hbm_plan_.alias_slice(kHalfOff + 5u * kArrBytes, 64u);
+      auto m_ge   = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 0u * kArrBytes, kArrBytes);
+      auto m_goff = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 1u * kArrBytes, kArrBytes);
+      auto m_gcnt = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 2u * kArrBytes, kArrBytes);
+      auto m_ssl  = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 3u * kArrBytes, kArrBytes);
+      auto m_stk  = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 4u * kArrBytes, kArrBytes);
+      auto m_ng   = b_dec_hbm_plan_.alias_slice(layer_plan_off + kHalfOff + 5u * kArrBytes, 64u);
 
       // PASS A (Hits — ZERO NVMe wait! Overlaps ~1.5 ms GPU compute with missed experts' NVMe DMA!)
       htr_.moe_routed_decode_k3p_rht_x(*ctx_, b_x_, lw.moe, b_topk_idx_, b_moe_xrot_, T, K, skip_rht_x);

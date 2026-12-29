@@ -3475,9 +3475,20 @@ void HtrW11Kernels::moe_routed_decode_k3p_w13(const htr::HrxContext& ctx,
         w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
     };
     MoeDedupConsts dc13{w13.M, w13.N, w13_x_per_slot};
-    ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_dedup_k12",
-                 static_cast<uint32_t>(w13.M / 128), static_cast<uint32_t>(top_k), 1u,
-                 r13, 12, &dc13, sizeof(dc13), 256u, 1u, 1u);
+    static const bool no_d8_all = []() {
+      const char* e = std::getenv("DSV41_NO_K3P_D8_ALL");
+      const char* e2 = std::getenv("DSV41_NO_K3P_DEDUP8");
+      return (e && *e && std::atoi(e) != 0) || (e2 && *e2 && std::atoi(e2) != 0);
+    }();
+    if (!no_d8_all && has_moe_k3p_d8_) {
+      ctx.dispatch(mod_moe_k3p_d8_, "k3p_soa_moe_dedup8_k12",
+                   static_cast<uint32_t>(w13.M / 128), static_cast<uint32_t>(top_k), 1u,
+                   r13, 12, &dc13, sizeof(dc13), 256u, 1u, 1u);
+    } else {
+      ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_dedup_k12",
+                   static_cast<uint32_t>(w13.M / 128), static_cast<uint32_t>(top_k), 1u,
+                   r13, 12, &dc13, sizeof(dc13), 256u, 1u, 1u);
+    }
   } else if (T == 1) {
     const int soa_moe_sk_wg = 2;
     struct { int32_t M, N, sk_shift, x_per_slot; } sc{w13.M, w13.N, 3, w13_x_per_slot};
@@ -3517,7 +3528,11 @@ void HtrW11Kernels::moe_routed_decode_k3p_w13(const htr::HrxContext& ctx,
       const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
       return e && *e && std::atoi(e) != 0;
     }();
-    if (!no_d8 && has_moe_k3p_d8_ && T >= 3) {
+    static const bool no_d8_all_w13 = []() {
+      const char* e = std::getenv("DSV41_NO_K3P_D8_ALL");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    if (!no_d8 && has_moe_k3p_d8_ && (!no_d8_all_w13 || T >= 3)) {
       ctx.dispatch(mod_moe_k3p_d8_, "k3p_soa_moe_dedup8_k12",
                    static_cast<uint32_t>(w13.M / 128), max_g, 1u,
                    refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
@@ -3561,9 +3576,20 @@ void HtrW11Kernels::moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
         w2.scales.ref(), w2.sv.ref(), scratch_out.ref(),
     };
     MoeDedupConsts dc2{w2.M, w2.N, 1};
-    ctx.dispatch(mod_moe_k3p_, dedup_name,
-                 static_cast<uint32_t>(w2.M / 128), static_cast<uint32_t>(top_k), 1u,
-                 r2, 12, &dc2, sizeof(dc2), 256u, 1u, 1u);
+    static const bool no_d8_all_w2 = []() {
+      const char* e = std::getenv("DSV41_NO_K3P_D8_ALL");
+      const char* e2 = std::getenv("DSV41_NO_K3P_DEDUP8");
+      return (e && *e && std::atoi(e) != 0) || (e2 && *e2 && std::atoi(e2) != 0);
+    }();
+    if (!no_d8_all_w2 && has_moe_k3p_d8_) {
+      ctx.dispatch(mod_moe_k3p_d8_, is_k16 ? "k3p_soa_moe_dedup8_k16" : "k3p_soa_moe_dedup8_k12",
+                   static_cast<uint32_t>(w2.M / 128), static_cast<uint32_t>(top_k), 1u,
+                   r2, 12, &dc2, sizeof(dc2), 256u, 1u, 1u);
+    } else {
+      ctx.dispatch(mod_moe_k3p_, dedup_name,
+                   static_cast<uint32_t>(w2.M / 128), static_cast<uint32_t>(top_k), 1u,
+                   r2, 12, &dc2, sizeof(dc2), 256u, 1u, 1u);
+    }
   } else if (T == 1) {
     const int soa_moe_sk_wg = 1;
     struct { int32_t M, N, sk_shift, x_per_slot; } sc{w2.M, w2.N, 2, 1};
@@ -3596,7 +3622,11 @@ void HtrW11Kernels::moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
       const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
       return e && *e && std::atoi(e) != 0;
     }();
-    if (!no_d8 && has_moe_k3p_d8_ && T >= 3) {
+    static const bool no_d8_all_w2m = []() {
+      const char* e = std::getenv("DSV41_NO_K3P_D8_ALL");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    if (!no_d8 && has_moe_k3p_d8_ && (!no_d8_all_w2m || T >= 3)) {
       ctx.dispatch(mod_moe_k3p_d8_, is_k16 ? "k3p_soa_moe_dedup8_k16" : "k3p_soa_moe_dedup8_k12",
                    static_cast<uint32_t>(w2.M / 128), max_g, 1u,
                    refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
@@ -3674,7 +3704,11 @@ void HtrW11Kernels::moe_routed_decode_k3p_plan_w13(const htr::HrxContext& ctx,
     const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
     return e && *e && std::atoi(e) != 0;
   }();
-  if (!no_d8 && has_moe_k3p_d8_ && max_cnt >= 3) {
+  static const bool no_d8_all_pw13 = []() {
+    const char* e = std::getenv("DSV41_NO_K3P_D8_ALL");
+    return e && *e && std::atoi(e) != 0;
+  }();
+  if (!no_d8 && has_moe_k3p_d8_ && (!no_d8_all_pw13 || max_cnt >= 3)) {
     ctx.dispatch(mod_moe_k3p_d8_, "k3p_soa_moe_dedup8_k12",
                  static_cast<uint32_t>(w13.M / 128), ng_host, 1u,
                  refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
@@ -3719,7 +3753,11 @@ void HtrW11Kernels::moe_routed_decode_k3p_plan_w2(const htr::HrxContext& ctx,
     const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
     return e && *e && std::atoi(e) != 0;
   }();
-  if (!no_d8 && has_moe_k3p_d8_ && max_cnt >= 3) {
+  static const bool no_d8_all_pw2 = []() {
+    const char* e = std::getenv("DSV41_NO_K3P_D8_ALL");
+    return e && *e && std::atoi(e) != 0;
+  }();
+  if (!no_d8 && has_moe_k3p_d8_ && (!no_d8_all_pw2 || max_cnt >= 3)) {
     ctx.dispatch(mod_moe_k3p_d8_, is_k16 ? "k3p_soa_moe_dedup8_k16" : "k3p_soa_moe_dedup8_k12",
                  static_cast<uint32_t>(w2.M / 128), ng_host, 1u,
                  refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
