@@ -6090,6 +6090,87 @@ void k_dspark_markov_add_step(
   }
 }
 
+// Full-vocab (129280) MALL-resident Q4 (g32 F16 scales, 18.62 MiB total -> 0% OOV, fits in 32 MiB MALL!)
+// Weight layout: head_q4[V, 32] uint32 (128 B/row, 2 u32 per 16-elem col: lo nibbles = elem 0..3, hi = elem 4..7,
+// biased u4 in [1..15] representing signed [-7..+7] + 8); head_scale_f16[V, 8] __half (1 scale per 32 elems).
+// Grid: (cdiv(V, 16), 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_markov_add_step_q4(
+    float* __restrict__ mtp_logits,
+    const uint16_t* __restrict__ markov_embed,
+    const uint32_t* __restrict__ head_q4,
+    const uint16_t* __restrict__ head_scale_f16,
+    const int32_t* __restrict__ out_toks,
+    float* __restrict__ row_max,
+    int step, int mask, int rows, int V) {
+  constexpr int R = 256;
+  __shared__ uint32_t s_emb[4][R / 4];
+  __shared__ int32_t s_emb_sum8[4][16];
+  __shared__ float s_top[4][8], s_scale[4], s_max[8];
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  for (int c = 0; c < 4; ++c) {
+    if (!((mask >> c) & 1)) continue;
+    const float v = bf16_to_f32(markov_embed[(size_t)out_toks[c * 16 + (step == 0 ? 5 : step - 1)] * R + tid]);
+    float top = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor(top, o, 32));
+    if (lane == 0) s_top[c][wave] = top;
+    __syncthreads();
+    for (int w = 0; w < 8; ++w) top = fmaxf(top, s_top[c][w]);
+    __syncthreads();
+    const float top_safe = fmaxf(top, 1e-20f);
+    const float scale = top_safe * (1.0f / 127.0f);
+    const float inv_s = 127.0f * __builtin_amdgcn_rcpf(top_safe);
+    const int8_t qi = (int8_t)rintf(v * inv_s);
+    reinterpret_cast<int8_t*>(s_emb[c])[tid] = qi;
+    int gsum = (int)qi;
+    gsum += __shfl_xor(gsum, 8, 32);
+    gsum += __shfl_xor(gsum, 4, 32);
+    gsum += __shfl_xor(gsum, 2, 32);
+    gsum += __shfl_xor(gsum, 1, 32);
+    if ((tid & 15) == 0) s_emb_sum8[c][tid >> 4] = gsum * 8;
+    if (tid == 0) s_scale[c] = scale;
+  }
+  __syncthreads();
+
+  const int row = blockIdx.x * 16 + wave * 2 + (lane >> 4);
+  const int col = lane & 15;
+  const int r_safe = min(row, V - 1);
+  float mx = -1e30f;
+  const uint32_t* wptr = head_q4 + (size_t)r_safe * 32u + (size_t)col * 2u;
+  const uint32_t w0 = wptr[0];
+  const uint32_t w1 = wptr[1];
+  const float g_sc = static_cast<float>(reinterpret_cast<const _Float16*>(head_scale_f16)[(size_t)r_safe * 8u + (size_t)(col >> 1)]);
+  const uint32_t w0_lo = w0 & 0x0F0F0F0Fu;
+  const uint32_t w0_hi = (w0 >> 4) & 0x0F0F0F0Fu;
+  const uint32_t w1_lo = w1 & 0x0F0F0F0Fu;
+  const uint32_t w1_hi = (w1 >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    if (!((mask >> c) & 1)) continue;
+    int acc = 0;
+    acc = __builtin_amdgcn_sudot4(false, w0_lo, true, s_emb[c][col * 4 + 0], acc, false);
+    acc = __builtin_amdgcn_sudot4(false, w0_hi, true, s_emb[c][col * 4 + 1], acc, false);
+    acc = __builtin_amdgcn_sudot4(false, w1_lo, true, s_emb[c][col * 4 + 2], acc, false);
+    acc = __builtin_amdgcn_sudot4(false, w1_hi, true, s_emb[c][col * 4 + 3], acc, false);
+    float fsum = (float)(acc - s_emb_sum8[c][col]) * g_sc;
+    for (int o = 8; o > 0; o >>= 1) fsum += __shfl_xor(fsum, o, 32);
+    if (col == 0 && row < V) {
+      float* p = mtp_logits + ((size_t)c * rows + step) * V + row;
+      const float v = *p + fsum * s_scale[c];
+      *p = v;
+      if (c == 0) mx = v;
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+  if (lane == 0) s_max[wave] = mx;
+  __syncthreads();
+  if (tid == 0) {
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, s_max[w]);
+    mx = fmaxf(mx, s_max[0]);
+    atomicMax(row_max + step, mx);
+  }
+}
+
 // Picks each chat's token from row `step` of its logits and scores it: the best logit, or the best logit / temperature
 // + Gumbel noise when the chat samples (inv_t != 0). The noise is the verifier's, so both pick the same token when they
 // agree on the odds. Chats are laid out as above, with 64 bytes of DSparkDraftMeta each. out_confs is the raw score.

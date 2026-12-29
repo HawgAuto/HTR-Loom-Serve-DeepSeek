@@ -27,6 +27,7 @@ inline constexpr const char* kSymDsparkAttn =
     "_ZN5dsv4112_GLOBAL__N_113k_dspark_attnEPtPKtS3_iS3_iPKfiiif";
 inline constexpr const char* kSymMhcPreOnly = "k_mhc_pre_only";
 inline constexpr const char* kSymMarkovAddStep = "k_dspark_markov_add_step";
+inline constexpr const char* kSymMarkovAddStepQ4 = "k_dspark_markov_add_step_q4";
 inline constexpr const char* kSymPickConfStep = "k_dspark_pick_conf_step";
 inline constexpr const char* kSymCandidates = "k_dspark_candidates";
 inline constexpr const char* kSymTop8Step = "k_dspark_top8_step";
@@ -229,6 +230,10 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   (void)mod_ops_.get_export(kSymDsparkAttn);
   (void)mod_ops_.get_export(kSymMhcPreOnly);
   (void)mod_ops_.get_export(kSymMarkovAddStep);
+  use_markov_q4_ = !env_flag("DSV41_NO_MARKOV_Q4");
+  if (use_markov_q4_) {
+    try { (void)mod_ops_.get_export(kSymMarkovAddStepQ4); } catch (...) { use_markov_q4_ = false; }
+  }
   (void)mod_ops_.get_export(kSymPickConfStep);
   (void)mod_ops_.get_export(kSymCandidates);
   (void)mod_ops_.get_export(kSymTop8Step);
@@ -347,12 +352,18 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   b_mtp_margins_  = alloc(chats * kChatStride);
   b_mtp_confs_    = alloc(chats * kChatStride);
   b_tree_base_    = alloc(static_cast<size_t>(Config::DSPARK_BLOCK_SIZE) * Config::VOCAB_SIZE * sizeof(float));
-  b_mkv_q8_       = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * Config::DSPARK_MARKOV_RANK);
-  b_mkv_scale_    = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(float));
   b_row_max_      = alloc(64);
   b_cand_         = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(int32_t));
   b_cand_count_   = alloc(64);
-  init_markov_q8(weights.dspark());
+  if (use_markov_q4_) {
+    b_mkv_full_q4_  = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * (Config::DSPARK_MARKOV_RANK / 2));
+    b_mkv_full_q4s_ = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * (Config::DSPARK_MARKOV_RANK / 32) * sizeof(uint16_t));
+    init_markov_q4(weights.dspark());
+  } else {
+    b_mkv_q8_       = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * Config::DSPARK_MARKOV_RANK);
+    b_mkv_scale_    = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(float));
+    init_markov_q8(weights.dspark());
+  }
   b_top_ids_      = alloc(static_cast<size_t>(Config::DSPARK_BLOCK_SIZE) * 16 * sizeof(int32_t));
   b_top_scores_   = alloc(static_cast<size_t>(Config::DSPARK_BLOCK_SIZE) * 16 * sizeof(float));
 
@@ -383,6 +394,85 @@ void Dsv41DSpark::init_markov_q8(const Dsv41DSparkWeights& ds) {
     for (int i = 0; i < R; ++i) top = std::max(top, std::fabs(bf16_to_f32_fast(row[i])));
     scale[v] = top / 127.0f;
     for (int i = 0; i < R; ++i) q8[static_cast<size_t>(v) * R + i] = static_cast<int8_t>(std::lrint(bf16_to_f32_fast(row[i]) / scale[v]));
+  }
+}
+
+static inline uint16_t f32_to_f16_mkv(float x) {
+  uint32_t b;
+  std::memcpy(&b, &x, 4);
+  const uint32_t s = (b >> 16) & 0x8000u;
+  int32_t e = static_cast<int32_t>((b >> 23) & 0xFFu) - 127 + 15;
+  uint32_t m = b & 0x7FFFFFu;
+  if (e <= 0) {
+    if (e < -10) return static_cast<uint16_t>(s);
+    m = (m | 0x800000u) >> (1 - e);
+    return static_cast<uint16_t>(s | ((m + 0x1000u) >> 13));
+  }
+  if (e >= 31) return static_cast<uint16_t>(s | 0x7BFFu);
+  uint32_t r = s | (static_cast<uint32_t>(e) << 10) | ((m + 0x1000u) >> 13);
+  return static_cast<uint16_t>(r);
+}
+
+static inline float f16_to_f32_mkv(uint16_t h) {
+  const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+  const uint32_t e = (h >> 10) & 0x1Fu;
+  const uint32_t m = h & 0x3FFu;
+  uint32_t out = 0;
+  if (e == 0) {
+    if (m == 0) out = s;
+    else {
+      float f = std::ldexp(static_cast<float>(m), -24);
+      return (h & 0x8000u) ? -f : f;
+    }
+  } else if (e == 31) {
+    out = s | 0x7F800000u | (m << 13);
+  } else {
+    out = s | ((e + 112u) << 23) | (m << 13);
+  }
+  float f;
+  std::memcpy(&f, &out, 4);
+  return f;
+}
+
+void Dsv41DSpark::init_markov_q4(const Dsv41DSparkWeights& ds) {
+  constexpr int R = Config::DSPARK_MARKOV_RANK;
+  static_assert(R == 256, "Full-vocab Q4 markov_head expects rank=256");
+  const auto* src = static_cast<const uint16_t*>(ds.markov_head.host_ptr());
+  auto* dst_q = static_cast<uint32_t*>(b_mkv_full_q4_.host_ptr());
+  auto* dst_s = static_cast<uint16_t*>(b_mkv_full_q4s_.host_ptr());
+  for (int v = 0; v < Config::VOCAB_SIZE; ++v) {
+    const uint16_t* row = src + static_cast<size_t>(v) * R;
+    uint32_t* qrow = dst_q + static_cast<size_t>(v) * 32u;
+    uint16_t* srow = dst_s + static_cast<size_t>(v) * 8u;
+    for (int g = 0; g < 8; ++g) {
+      float vals[32];
+      float top = 1e-20f;
+      for (int i = 0; i < 32; ++i) {
+        vals[i] = bf16_to_f32_fast(row[g * 32 + i]);
+        top = std::max(top, std::fabs(vals[i]));
+      }
+      const uint16_t sh = f32_to_f16_mkv(top / 7.0f);
+      srow[g] = sh;
+      const float sf = std::max(1e-20f, f16_to_f32_mkv(sh));
+      const float inv = 1.0f / sf;
+      uint8_t q[32];
+      for (int i = 0; i < 32; ++i) {
+        int qi = static_cast<int>(std::lrint(vals[i] * inv)) + 8;
+        q[i] = static_cast<uint8_t>(std::clamp(qi, 1, 15));
+      }
+      // Pack 2 lanes (col = g*2 and g*2+1), each lane owns 16 elems -> 2 uint32:
+      // w0 bytes k=0..3: lo=elem k, hi=elem k+4; w1 bytes k=0..3: lo=elem k+8, hi=elem k+12
+      for (int half = 0; half < 2; ++half) {
+        const uint8_t* hq = q + half * 16;
+        uint32_t w0 = 0, w1 = 0;
+        for (int k = 0; k < 4; ++k) {
+          w0 |= static_cast<uint32_t>((hq[k] & 0xFu) | ((hq[k + 4] & 0xFu) << 4)) << (8 * k);
+          w1 |= static_cast<uint32_t>((hq[k + 8] & 0xFu) | ((hq[k + 12] & 0xFu) << 4)) << (8 * k);
+        }
+        qrow[g * 4 + half * 2 + 0] = w0;
+        qrow[g * 4 + half * 2 + 1] = w1;
+      }
+    }
   }
 }
 
@@ -1039,12 +1129,18 @@ void Dsv41DSpark::draft_group(const htr::HrxContext& ctx,
 
 void Dsv41DSpark::dispatch_markov_add(const htr::HrxContext& ctx, const Dsv41DSparkWeights& ds,
                                       int step, int mask, int rows) {
-  hrx_buffer_ref_t refs[6] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), b_mkv_q8_.ref(), b_mkv_scale_.ref(),
-                              b_mtp_toks_.ref(), b_row_max_.ref()};
   struct __attribute__((packed)) C {
     int32_t step, mask, rows, V;
   } c{step, mask, rows, Config::VOCAB_SIZE};
-  ctx.dispatch(mod_ops_, kSymMarkovAddStep, cdiv(Config::VOCAB_SIZE, 16), 1, 1, refs, 6, &c, sizeof(c), 256, 1, 1);
+  if (use_markov_q4_) {
+    hrx_buffer_ref_t refs[6] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), b_mkv_full_q4_.ref(),
+                                b_mkv_full_q4s_.ref(), b_mtp_toks_.ref(), b_row_max_.ref()};
+    ctx.dispatch(mod_ops_, kSymMarkovAddStepQ4, cdiv(Config::VOCAB_SIZE, 16), 1, 1, refs, 6, &c, sizeof(c), 256, 1, 1);
+  } else {
+    hrx_buffer_ref_t refs[6] = {b_mtp_logits_.ref(), ds.markov_embed.ref(), b_mkv_q8_.ref(), b_mkv_scale_.ref(),
+                                b_mtp_toks_.ref(), b_row_max_.ref()};
+    ctx.dispatch(mod_ops_, kSymMarkovAddStep, cdiv(Config::VOCAB_SIZE, 16), 1, 1, refs, 6, &c, sizeof(c), 256, 1, 1);
+  }
 }
 
 int Dsv41DSpark::draft_slot(const htr::HrxContext& ctx,

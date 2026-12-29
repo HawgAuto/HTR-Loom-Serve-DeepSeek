@@ -175,6 +175,7 @@ class Dsv41DSpark {
  private:
   void init_frspec_markov_q4(const htr::HrxContext& ctx, const Dsv41Weights& weights);
   void init_markov_q8(const Dsv41DSparkWeights& ds);
+  void init_markov_q4(const Dsv41DSparkWeights& ds);
   void dispatch_top8(const htr::HrxContext& ctx, int step, const DraftSampling& how);
   DraftTop8 read_top8(int step, bool greedy) const;
   void dispatch_zero_win_kv(const htr::HrxContext& ctx, int slot, int start_row, int clear_cnt);
@@ -256,6 +257,9 @@ class Dsv41DSpark {
   htr::HrxBuffer b_tree_base_;     // F32  [5, VOCAB_SIZE] draft logits before the Markov head
   htr::HrxBuffer b_mkv_q8_;        // I8   [VOCAB_SIZE, 256] Markov head
   htr::HrxBuffer b_mkv_scale_;     // F32  [VOCAB_SIZE]
+  htr::HrxBuffer b_mkv_full_q4_;   // U32  [VOCAB_SIZE, 32] Full-vocab MALL-resident Q4 Markov head (16.55 MiB)
+  htr::HrxBuffer b_mkv_full_q4s_;  // F16  [VOCAB_SIZE, 8]  g32 scales (2.07 MiB)
+  bool use_markov_q4_ = false;
   htr::HrxBuffer b_row_max_;       // F32  [5] highest logit after the Markov head, chat 0
   htr::HrxBuffer b_cand_;          // I32  [VOCAB_SIZE] tokens worth a look
   htr::HrxBuffer b_cand_count_;    // I32  [5]
