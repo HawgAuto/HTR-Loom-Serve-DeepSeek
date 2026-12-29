@@ -7310,14 +7310,23 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         aux.prefill_cids_cr2_ready = false;
         aux.prefill_cids_cr1_ready = false;
         const int comp_len2 = (pos_mc + tc) / 2;
-        if (cr_l == 2 && comp_len2 > 0 && comp_len2 <= Config::INDEX_TOPK && aux.b_prefill_cids_cr2.host_ptr()) {
+        if (cr_l == 2 && comp_len2 > 0 && comp_len2 <= Config::INDEX_TOPK && aux.b_prefill_cids_cr2) {
           if (cached_cids_pos != pos_mc || cached_cids_tc != tc) {
-            ctx_->sync();
-            auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
-            for (int t = 0; t < tc; ++t) {
-              const int clen = std::min(comp_len2, (pos_mc + t + 1) / 2);
-              int32_t* row = cids + static_cast<size_t>(t) * comp_len2;
-              for (int j = 0; j < comp_len2; ++j) row[j] = (j < clen) ? j : -1;
+            static const bool no_gpu_cids = env_flag_enabled("DSV41_NO_LF_GPU_CIDS");
+            if (!no_gpu_cids && aux.has_w6_fill_cids) {
+              hrx_buffer_ref_t crefs[1] = {aux.b_prefill_cids_cr2.ref(0)};
+              struct __attribute__((packed)) CF { int32_t tail_t, tail_start, comp_len, cr; } cf{tc, pos_mc, comp_len2, 2};
+              ctx_->dispatch(aux.mod_w6_graph_utils, "dsv41_fill_causal_cids_loom",
+                             static_cast<uint32_t>((comp_len2 + 255) / 256), static_cast<uint32_t>(tc), 1u,
+                             crefs, 1, &cf, sizeof(cf), 256u, 1u, 1u);
+            } else if (aux.b_prefill_cids_cr2.host_ptr()) {
+              ctx_->sync();
+              auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
+              for (int t = 0; t < tc; ++t) {
+                const int clen = std::min(comp_len2, (pos_mc + t + 1) / 2);
+                int32_t* row = cids + static_cast<size_t>(t) * comp_len2;
+                for (int j = 0; j < comp_len2; ++j) row[j] = (j < clen) ? j : -1;
+              }
             }
             cached_cids_pos = pos_mc;
             cached_cids_tc = tc;

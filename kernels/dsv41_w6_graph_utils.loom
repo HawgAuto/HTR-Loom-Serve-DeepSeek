@@ -31,8 +31,8 @@ low.func.def target<amdgpu.rdna3_5.core>(@w6_gfx1151) @w_dsv41_fill_causal_cids_
   %is_cr2 = s_cmp_eq_i32 %cr, %c2
   %sh = s_cselect_b32 %c1, %c0, %is_cr2
   %pos = s_add_u32 %tail_start, %by
-  %pdiv = s_lshr_b32 %pos, %sh
-  %clen_raw = s_add_u32 %pdiv, %c1
+  %pos1 = s_add_u32 %pos, %c1
+  %clen_raw = s_lshr_b32 %pos1, %sh
   %clen = s_min_i32 %clen_raw, %comp_len
   %clen_v = v_mov_b32_copy %clen
   %valid = v_cmp_lt_i32 %jv, %clen_v
