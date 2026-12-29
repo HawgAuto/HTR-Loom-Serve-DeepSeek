@@ -6522,30 +6522,67 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
   }
 }
 
-void Dsv41Engine::commit_tree_path(int slot, const int32_t* tokens, const int32_t* path_nodes, int L) {
+void Dsv41Engine::commit_tree_path(int slot, const int32_t* tokens, const int32_t* path_nodes, int L,
+                                   int* out_win_pos, WinKvSnapshot* out_win40) {
   if (slot < 0 || slot >= max_seqs_ || L < 1 || L > 16) {
     throw std::runtime_error("Dsv41Engine::commit_tree_path: invalid slot or L");
   }
   constexpr int HD = Config::HEAD_DIM;
   constexpr int WIN = Config::SLIDING_WINDOW;
+  constexpr int kBlock = static_cast<int>(kPrefixBlockSize);
   auto& st = slots_[static_cast<size_t>(slot)];
   auto& aux = get_aux(this);
   const int start_pos = aux.tree_last_start_pos;
   const int n_layers = weights_.loaded_layers();
-  const size_t win_slot_off = static_cast<size_t>(slot) * win_kv_slot_bytes();
+  const size_t wbytes = win_kv_slot_bytes();
+  const size_t win_slot_off = static_cast<size_t>(slot) * wbytes;
   const size_t row_bytes_bf16 = static_cast<size_t>(HD) * sizeof(uint16_t);
   const size_t stash_layer_bytes = 16u * row_bytes_bf16;
+
+  // Wave 22A: Detect crossing a 128-token prefix-cache block boundary during multi-token
+  // speculative tree commit so we capture an exact full-40L + DSpark WinKvSnapshot right
+  // at `next_b` before overwriting post-boundary sliding-window slots.
+  const int next_b = ((start_pos / kBlock) + 1) * kBlock;
+  const bool hit_boundary = (out_win40 != nullptr && out_win_pos != nullptr &&
+                             start_pos < next_b && start_pos + L >= next_b);
+  const int k_cut = hit_boundary ? (next_b - start_pos) : L;
+  if (out_win_pos) *out_win_pos = 0;
 
   const auto* stash_base = static_cast<const uint8_t*>(aux.b_tree_win_stash.host_ptr());
   for (int l = 0; l < n_layers; ++l) {
     const uint8_t* lsrc = stash_base + static_cast<size_t>(l) * stash_layer_bytes;
     uint8_t* ldst = static_cast<uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + win_slot_off;
-    for (int k = 0; k < L; ++k) {
+    for (int k = 0; k < k_cut; ++k) {
       const int u = path_nodes[k];
       const int rslot = (start_pos + k) & (WIN - 1);
       std::memcpy(ldst + static_cast<size_t>(rslot) * row_bytes_bf16,
                   lsrc + static_cast<size_t>(u) * row_bytes_bf16,
                   row_bytes_bf16);
+    }
+  }
+  if (hit_boundary) {
+    out_win40->num_layers = n_layers;
+    out_win40->data.resize(static_cast<size_t>(n_layers) * wbytes);
+    for (int l = 0; l < n_layers; ++l) {
+      std::memcpy(out_win40->data.data() + static_cast<size_t>(l) * wbytes,
+                  static_cast<const uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + win_slot_off,
+                  wbytes);
+    }
+    out_win40->dspark_layers = 0;
+    out_win40->dspark_data.clear();
+    *out_win_pos = next_b;
+    if (k_cut < L) {
+      for (int l = 0; l < n_layers; ++l) {
+        const uint8_t* lsrc = stash_base + static_cast<size_t>(l) * stash_layer_bytes;
+        uint8_t* ldst = static_cast<uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + win_slot_off;
+        for (int k = k_cut; k < L; ++k) {
+          const int u = path_nodes[k];
+          const int rslot = (start_pos + k) & (WIN - 1);
+          std::memcpy(ldst + static_cast<size_t>(rslot) * row_bytes_bf16,
+                      lsrc + static_cast<size_t>(u) * row_bytes_bf16,
+                      row_bytes_bf16);
+        }
+      }
     }
   }
 
@@ -6641,7 +6678,18 @@ void Dsv41Engine::commit_tree_path(int slot, const int32_t* tokens, const int32_
                   mh_row_bytes);
     }
     std::memcpy(mh, tmp.data(), tmp.size());
-    dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), slot, L, start_pos, b_cos_[0], 0);
+    if (hit_boundary && n_layers >= Config::NUM_LAYERS) {
+      dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), slot, k_cut, start_pos, b_cos_[0], 0);
+      ctx_->sync();
+      if (dspark_->slot_pos(slot) == next_b) {
+        dspark_->capture_win_kv(slot, out_win40->dspark_layers, out_win40->dspark_data);
+      }
+      if (k_cut < L) {
+        dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), slot, L - k_cut, next_b, b_cos_[0], k_cut);
+      }
+    } else {
+      dspark_->seed_slot_kv(*ctx_, ops_, htr_, weights_.dspark(), slot, L, start_pos, b_cos_[0], 0);
+    }
   }
 
   std::vector<int32_t> win_toks(static_cast<size_t>(L));

@@ -842,7 +842,8 @@ int Dsv41Scheduler::lookup_and_restore_prefix(const std::shared_ptr<Job>& job, b
     out_has_full_win40 = use_window && window.num_layers >= Config::NUM_LAYERS;
     if (!dst.empty()) prefix_cache_->insert_pages(ids, static_cast<int>(use.size()) * kBlock, use);
     if (use_window && window_from_disk) windows_.put_saved(WindowKey{window_at, hashes[static_cast<size_t>(window_at / kBlock - 1)]}, std::move(window));
-    if (!dst.empty() || !use_window) {
+    static const bool log_pc_all = []() { const char* e = std::getenv("DSV41_SPEC_STATS"); return e && *e && std::atoi(e) != 0; }();
+    if (!dst.empty() || !use_window || log_pc_all) {
       std::fprintf(stderr, "[PREFIX_CACHE] Resume at %d of %d tokens (%d cached, %d pages from disk, %s) in %.1f ms\n", resume_at, T,
                    cached, static_cast<int>(dst.size()), use_window ? "saved window" : "window rebuilt",
                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -1169,16 +1170,23 @@ void Dsv41Scheduler::apply_job_logit_modifiers(const std::shared_ptr<Job>& job, 
   }
 }
 
-bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
+bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok,
+                                const char** deferred_finish_reason) {
+  auto end_job = [&](const char* reason) -> bool {
+    if (deferred_finish_reason) {
+      *deferred_finish_reason = reason;
+    } else {
+      finish_job(job, reason);
+    }
+    return false;
+  };
   job->push_recent(tok);
   if (is_cancelled(job)) {
-    finish_job(job, "abort");
-    return false;
+    return end_job("abort");
   }
   if (is_stop_id(job, tok)) {
     flush_holdback(job);
-    finish_job(job, "stop");
-    return false;
+    return end_job("stop");
   }
 
   // Suppress stop_strings BEFORE emitting so matched stop suffix never leaks
@@ -1189,8 +1197,7 @@ bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
       if (!s.empty() && (job->tail_text + combined).find(s) != std::string::npos) {
         job->holdback_toks.clear();
         job->holdback_text.clear();
-        finish_job(job, "stop");
-        return false;
+        return end_job("stop");
       }
     }
     job->holdback_text = combined;
@@ -1199,8 +1206,7 @@ bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
     if (job->holdback_text.size() >= job->max_stop_len) {
       for (int32_t ht : job->holdback_toks) {
         if (!job->emit(ht)) {
-          finish_job(job, "abort");
-          return false;
+          return end_job("abort");
         }
         ++job->stats.completion_tokens;
         note_penalty_token(job, ht);
@@ -1216,8 +1222,7 @@ bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
     }
   } else {
     if (!job->emit(tok)) {
-      finish_job(job, "abort");
-      return false;
+      return end_job("abort");
     }
     ++job->stats.completion_tokens;
     note_penalty_token(job, tok);
@@ -1240,7 +1245,9 @@ bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
   }
   if (prefix_cache_ && prefix_cache_->enabled()) {
     job->all_tokens.push_back(tok);
-    maybe_snapshot_decode_win(job);
+    if (!deferred_finish_reason) {
+      maybe_snapshot_decode_win(job);
+    }
   }
 
   {
@@ -1257,8 +1264,7 @@ bool Dsv41Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
   }
 
   if (job->stats.completion_tokens >= job->req.max_tokens) {
-    finish_job(job, "length");
-    return false;
+    return end_job("length");
   }
   return true;
 }
@@ -1371,8 +1377,17 @@ bool Dsv41Scheduler::run_spec_verify(const std::shared_ptr<Job>& job,
                                      htr::SparseProbs& probs,
                                      htr::SamplerScratch& scratch) {
   constexpr int V = Config::VOCAB_SIZE;
-  const int K_eff = static_cast<int>(drafts.size());
-  const int K_plus_1 = K_eff + 1;
+  int K_eff = static_cast<int>(drafts.size());
+  int K_plus_1 = K_eff + 1;
+  if (prefix_cache_ && prefix_cache_->enabled()) {
+    const int sp0 = eng_.slot_pos(job->slot);
+    constexpr int kBlock = static_cast<int>(kPrefixBlockSize);
+    const int next_b = ((sp0 / kBlock) + 1) * kBlock;
+    if (sp0 < next_b && sp0 + K_plus_1 > next_b) {
+      K_eff = std::max(0, next_b - sp0 - 1);
+      K_plus_1 = K_eff + 1;
+    }
+  }
 
   int32_t stack_vin[48];
   std::vector<int32_t> heap_vin;
@@ -1420,7 +1435,15 @@ bool Dsv41Scheduler::run_spec_verify(const std::shared_ptr<Job>& job,
 
     if (accept) {
       ++n_acc;
-      if (!emit_token(job, d_tok)) {
+      const char* def_reason = nullptr;
+      if (!emit_token(job, d_tok, &def_reason)) {
+        if (def_reason && std::strcmp(def_reason, "abort") != 0) {
+          eng_.rollback_slot(job->slot, K_plus_1 - 1 - i);
+          maybe_seed_after_verify(eng_, job->slot, i + 1);
+          maybe_snapshot_decode_win(job);
+          job->cur_pos += (i + 1);
+        }
+        finish_job(job, def_reason ? def_reason : "abort");
         job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
         job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
         htr::ServeMetrics::get().note_draft(K_eff, n_acc);
@@ -1430,6 +1453,7 @@ bool Dsv41Scheduler::run_spec_verify(const std::shared_ptr<Job>& job,
       if (job->in_think && job->think_limit > 0 && job->think_used >= job->think_limit) {
         eng_.rollback_slot(job->slot, K_plus_1 - 1 - i);
         maybe_seed_after_verify(eng_, job->slot, i + 1);
+        maybe_snapshot_decode_win(job);
         job->cur_pos += (i + 1);
         job->next_tok = d_tok;
         mismatched = true;
@@ -1438,6 +1462,7 @@ bool Dsv41Scheduler::run_spec_verify(const std::shared_ptr<Job>& job,
     } else {
       eng_.rollback_slot(job->slot, K_plus_1 - 1 - i);
       maybe_seed_after_verify(eng_, job->slot, i + 1);
+      maybe_snapshot_decode_win(job);
       mismatched = true;
       if (!emit_token(job, pred)) {
         job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
@@ -1457,6 +1482,7 @@ bool Dsv41Scheduler::run_spec_verify(const std::shared_ptr<Job>& job,
     const int32_t bonus = sample_one(job, bonus_row, V, probs, scratch,
                                      static_cast<uint32_t>(job->cur_pos + 1 + K_eff));
     maybe_seed_after_verify(eng_, job->slot, K_plus_1);
+    maybe_snapshot_decode_win(job);
     if (!emit_token(job, bonus)) {
       job->stats.draft_proposed += static_cast<uint64_t>(K_eff);
       job->stats.draft_accepted += static_cast<uint64_t>(n_acc);
@@ -1779,6 +1805,7 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   int n_acc = 0;
   int32_t final_tok = 0;
   bool alive = true;
+  const char* deferred_reason = nullptr;
 
   for (int step = 0; step <= max_tree_depth; ++step) {
     path_nodes[L++] = cur;
@@ -1806,7 +1833,7 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
 
     if (next_child >= 0) {
       ++n_acc;
-      if (!emit_token(job, pred)) {
+      if (!emit_token(job, pred, &deferred_reason)) {
         alive = false;
         break;
       }
@@ -1817,7 +1844,7 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
       }
       cur = next_child;
     } else {
-      if (!emit_token(job, pred)) {
+      if (!emit_token(job, pred, &deferred_reason)) {
         alive = false;
         break;
       }
@@ -1845,10 +1872,27 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
     }
   }
 
-  if (!alive) return false;
+  const bool should_commit =
+      alive || (deferred_reason && std::strcmp(deferred_reason, "abort") != 0);
+  if (should_commit) {
+    const bool want_win = (prefix_cache_ && prefix_cache_->enabled());
+    int win_pos = 0;
+    WinKvSnapshot win_snap;
+    eng_.commit_tree_path(job->slot, t_tokens, path_nodes, L,
+                          want_win ? &win_pos : nullptr,
+                          want_win ? &win_snap : nullptr);
+    if (want_win && win_pos > job->last_dec_win_pos &&
+        win_pos <= static_cast<int>(job->all_tokens.size())) {
+      job->last_dec_win40 = std::move(win_snap);
+      job->last_dec_win_pos = win_pos;
+    }
+    job->cur_pos += L;
+  }
+  if (!alive) {
+    finish_job(job, deferred_reason ? deferred_reason : "abort");
+    return false;
+  }
 
-  eng_.commit_tree_path(job->slot, t_tokens, path_nodes, L);
-  job->cur_pos += L;
   job->next_tok = final_tok;
   return true;
 }

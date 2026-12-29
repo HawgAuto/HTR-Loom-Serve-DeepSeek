@@ -258,7 +258,7 @@ class Dsv41Scheduler {
   void finish_job(const std::shared_ptr<Job>& job, const char* reason);
   bool is_cancelled(const std::shared_ptr<Job>& job) const;
   bool is_stop_id(const std::shared_ptr<Job>& job, int32_t tok) const;
-  bool emit_token(const std::shared_ptr<Job>& job, int32_t tok);
+  bool emit_token(const std::shared_ptr<Job>& job, int32_t tok, const char** deferred_finish_reason = nullptr);
   void flush_holdback(const std::shared_ptr<Job>& job);
   void note_penalty_token(const std::shared_ptr<Job>& job, int32_t tok);
   void apply_job_logit_modifiers(const std::shared_ptr<Job>& job, float* logits, int V) const;

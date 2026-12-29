@@ -182,7 +182,8 @@ class Dsv41Engine {
   // Does not mutate KV/engram/cur_pos until commit_tree_path() is called with winning path [0..L-1].
   void verify_tree_slot(int slot, const int32_t* tokens, const int32_t* parents,
                         const int32_t* depths, int T, float* out_logits_t);
-  void commit_tree_path(int slot, const int32_t* tokens, const int32_t* path_nodes, int L);
+  void commit_tree_path(int slot, const int32_t* tokens, const int32_t* path_nodes, int L,
+                        int* out_win_pos = nullptr, WinKvSnapshot* out_win40 = nullptr);
 
   // Propose up to `K` (1..5) draft tokens + confidences using DSpark-5 (returns actual count proposed).
   int dspark_draft_slot(int slot, int32_t last_tok, int K,
