@@ -164,6 +164,8 @@ class HtrExpertCache {
   // Publishes ring_slot into layer meta for GPU execution of the current miss batch, and clears after!
   void prefill_ring_publish_meta(int ring_idx, int expert_id);
   void prefill_ring_clear_meta(int ring_idx, int expert_id);
+  // Reorder expert IDs to strictly alternate across NVMe drives (stripe 0 / 1 / ...) and ascending offset.
+  void interleave_by_drive(std::vector<int>& gids) const;
   bool promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility);
 
   // Force eviction of a specific unpinned expert (for coherence unit testing!)

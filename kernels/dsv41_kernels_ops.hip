@@ -11172,15 +11172,39 @@ void dsv41_k3p_scatter_add_bf16_to_f32(
   const int off = tok_off[bi];
   const int cnt = tok_cnt[bi];
   float* __restrict__ yrow = dst_f32 + static_cast<size_t>(tok) * static_cast<size_t>(D);
-  for (int d = static_cast<int>(threadIdx.x); d < D; d += 256) {
-    float acc = yrow[d];
-    for (int j = 0; j < cnt; ++j) {
-      const int p = pair_idx[off + j];
-      const float w = pair_w[off + j] * scale;
-      const uint32_t u = static_cast<uint32_t>(src_bf16[static_cast<size_t>(p) * static_cast<size_t>(D) + d]) << 16;
-      acc += w * __uint_as_float(u);
+  if ((D & 7) == 0) {
+    const int n8 = D >> 3;
+    for (int i8 = static_cast<int>(threadIdx.x); i8 < n8; i8 += 256) {
+      const int d = i8 << 3;
+      float4 a0 = *reinterpret_cast<const float4*>(yrow + d);
+      float4 a1 = *reinterpret_cast<const float4*>(yrow + d + 4);
+      for (int j = 0; j < cnt; ++j) {
+        const int p = pair_idx[off + j];
+        const float w = pair_w[off + j] * scale;
+        const uint4 raw = *reinterpret_cast<const uint4*>(src_bf16 + static_cast<size_t>(p) * static_cast<size_t>(D) + d);
+        a0.x += w * __uint_as_float((raw.x & 0xFFFFu) << 16);
+        a0.y += w * __uint_as_float(raw.x & 0xFFFF0000u);
+        a0.z += w * __uint_as_float((raw.y & 0xFFFFu) << 16);
+        a0.w += w * __uint_as_float(raw.y & 0xFFFF0000u);
+        a1.x += w * __uint_as_float((raw.z & 0xFFFFu) << 16);
+        a1.y += w * __uint_as_float(raw.z & 0xFFFF0000u);
+        a1.z += w * __uint_as_float((raw.w & 0xFFFFu) << 16);
+        a1.w += w * __uint_as_float(raw.w & 0xFFFF0000u);
+      }
+      *reinterpret_cast<float4*>(yrow + d) = a0;
+      *reinterpret_cast<float4*>(yrow + d + 4) = a1;
     }
-    yrow[d] = acc;
+  } else {
+    for (int d = static_cast<int>(threadIdx.x); d < D; d += 256) {
+      float acc = yrow[d];
+      for (int j = 0; j < cnt; ++j) {
+        const int p = pair_idx[off + j];
+        const float w = pair_w[off + j] * scale;
+        const uint32_t u = static_cast<uint32_t>(src_bf16[static_cast<size_t>(p) * static_cast<size_t>(D) + d]) << 16;
+        acc += w * __uint_as_float(u);
+      }
+      yrow[d] = acc;
+    }
   }
 }
 

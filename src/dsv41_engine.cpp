@@ -6576,6 +6576,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
   int ring_n = 0;
   if (!miss_gids.empty()) ring_n = expert_cache_.acquire_prefill_ring(32);
 
+  expert_cache_.interleave_by_drive(miss_gids);
   // Submit initial misses to saturate 2x NVMe while GPU computes hits!
   std::vector<HtrExpertReq> ring_inflight;
   size_t next_miss = 0;
@@ -6784,6 +6785,12 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     std::vector<float>   sb_topk_w(static_cast<size_t>(S) * K);
     std::vector<std::array<int64_t, 4>> tails_mc;
 
+    const bool lf_prof = env_flag_enabled("DSV41_LF_PROF");
+    double p_sub1_ms = 0, p_hits_ms = 0, p_miss_wait_ms = 0, p_miss_gpu_ms = 0, p_sub3_ms = 0, p_l20_ms = 0;
+    uint64_t p_tot_hits = 0, p_tot_misses = 0;
+    auto lf_now = []() { return std::chrono::steady_clock::now(); };
+    auto lf_ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+
     // 1. Layer-First loop: ONE layer l = 0..19 at a time across ALL S tokens!
     for (int l = 0; l < 20; ++l) {
       if (cancelled && cancelled->load(std::memory_order_relaxed)) {
@@ -6795,6 +6802,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
       const auto& lw = weights_.layer(l);
       const bool has_eng = (Config::engram_idx(l) >= 0) && lw.has_engram && engram_.ready();
 
+      auto t_s1_0 = lf_now();
       // Sub-pass 1: Attention + Shared Expert + Router TopK across micro-chunks mc = 0..S
       for (int mc = 0; mc < S; mc += ub) {
         const int tc = std::min(ub, S - mc);
@@ -6804,7 +6812,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
           engram_.set_direct_outputs(
               static_cast<uint16_t*>(b_eng_in_.host_ptr()), b_eng_in_.size() / sizeof(uint16_t),
               static_cast<uint16_t*>(aux.b_eng_in_l14.host_ptr()), aux.b_eng_in_l14.size() / sizeof(uint16_t));
-          engram_.start_read_batch_tails_async(tails_mc.data(), tc);
+          engram_.start_read_batch_layer_async(Config::engram_idx(l), tails_mc.data(), tc);
         }
         ctx_->copy_d2d(arena, off_h + static_cast<size_t>(mc) * kRowBytes,
                        b_h_, 0, static_cast<size_t>(tc) * kRowBytes);
@@ -6863,6 +6871,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
       }
       if (has_eng) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
 
+      if (lf_prof) p_sub1_ms += lf_ms(t_s1_0, lf_now());
       // Sub-pass 2: Layer-First Routed MoE across ALL S tokens (each expert read <= ONCE!)
       struct PairRef { int32_t tok; float w; };
       std::array<std::vector<PairRef>, E> exp_pairs;
@@ -7000,6 +7009,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         }
       };
 
+      expert_cache_.interleave_by_drive(miss_gids);
       // Submit initial misses to 2x NVMe while GPU computes cached hits!
       std::vector<HtrExpertReq> ring_inflight;
       size_t next_miss = 0;
@@ -7010,20 +7020,24 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         }
       }
 
+      if (lf_prof) { p_tot_hits += hit_reqs.size(); p_tot_misses += miss_gids.size(); }
       if (!hit_reqs.empty()) {
+        auto th0 = lf_now();
         std::vector<int> hit_locals;
         hit_locals.reserve(hit_reqs.size());
         for (const auto& r : hit_reqs) hit_locals.push_back(r.expert_id % E);
         run_sb_expert_batch(hit_locals);
         expert_cache_.unpin_slots(hit_reqs);
+        if (lf_prof) p_hits_ms += lf_ms(th0, lf_now());
       }
 
       if (!miss_gids.empty()) {
         if (ring_n > 0) {
-          const int half = std::max(1, ring_n / 2);
+          const int half = std::max(1, ring_n / 4); // 8-expert GPU batch while 24 experts stay in-flight on 2x NVMe!
           size_t done_miss = 0;
           int head = 0;
           while (done_miss < miss_gids.size()) {
+            auto tw0 = lf_now();
             const int batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(half), miss_gids.size() - done_miss));
             std::vector<int> b_locals;
             b_locals.reserve(static_cast<size_t>(batch));
@@ -7034,7 +7048,10 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
               expert_cache_.prefill_ring_publish_meta(ridx, req.expert_id);
               b_locals.push_back(req.expert_id % E);
             }
+            auto tg0 = lf_now();
+            if (lf_prof) p_miss_wait_ms += lf_ms(tw0, tg0);
             run_sb_expert_batch(b_locals);
+            if (lf_prof) p_miss_gpu_ms += lf_ms(tg0, lf_now());
             for (int i = 0; i < batch; ++i) {
               int ridx = (head + i) % ring_n;
               const auto& req = ring_inflight[static_cast<size_t>(ridx)];
@@ -7071,6 +7088,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         expert_cache_.prefetch_yoco_tail_batch(yoco_prewarm_cursor, 24, 128);
       }
 
+      auto ts3_0 = lf_now();
       // Sub-pass 3: Post-FFN mHC across micro-chunks mc = 0..S
       for (int mc = 0; mc < S; mc += ub) {
         const int tc = std::min(ub, S - mc);
@@ -7082,7 +7100,9 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
         ctx_->copy_d2d(b_h_, 0, arena, off_h + static_cast<size_t>(mc) * kRowBytes, static_cast<size_t>(tc) * kRowBytes);
       }
       ctx_->sync();
+      if (lf_prof) p_sub3_ms += lf_ms(ts3_0, lf_now());
     } // end layer l = 0..19
+    auto tl20_0 = lf_now();
 
     expert_cache_.set_prefill_bg_mode(false);
 
@@ -7140,6 +7160,13 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     }
     ctx_->sync();
 
+    if (lf_prof) {
+      p_l20_ms += lf_ms(tl20_0, lf_now());
+      std::fprintf(stderr,
+                   "[LF_PROF S=%d] sub1_attn_sh=%.0fms hits_gpu=%.0fms miss_wait=%.0fms miss_gpu=%.0fms sub3_mhc=%.0fms l20_comp=%.0fms | experts hits=%lu misses=%lu\n",
+                   S, p_sub1_ms, p_hits_ms, p_miss_wait_ms, p_miss_gpu_ms, p_sub3_ms, p_l20_ms,
+                   (unsigned long)p_tot_hits, (unsigned long)p_tot_misses);
+    }
     st.cur_pos = sb_pos + S;
     if (out_enc_win20 && enc_checkpoint_pos > 0 && (sb_pos + S) == enc_checkpoint_pos) {
       capture_win_kv(slot, 20, *out_enc_win20);

@@ -1648,15 +1648,17 @@ HtrExpertReq HtrExpertCache::prefill_ring_submit(int ring_idx, int layer, int ex
       throw std::runtime_error("HtrExpertCache::prefill_ring_submit: invalid ring_idx");
     }
     sid = borrowed_ring_sids_[ring_idx];
-    // If zero-copy swap placed a Pool A slot at ring_idx and we need Pool B, upgrade in O(1)!
-    if (disk_locs_[expert_id].pool_id == 1 && slots_[sid].pool_id == 0) {
-      int bsid = alloc_slot_locked(1, true, true, layer, true, 0.0f, layer);
-      if (bsid < 0) bsid = alloc_slot_locked(1, true, true, -1, false, 0.0f, layer);
-      if (bsid >= 0) {
+    // Match ring slot pool_id EXACTLY to disk_locs_[expert_id].pool_id in O(1) so Pool A experts
+    // zero-copy promote into Pool A (5,100 slots) instead of thrashing Pool B!
+    const int want_pool = disk_locs_[expert_id].pool_id;
+    if (slots_[sid].pool_id != want_pool) {
+      int nsid = alloc_slot_locked(want_pool, true, true, layer, true, 0.0f, layer);
+      if (nsid < 0) nsid = alloc_slot_locked(want_pool, true, true, -1, false, 0.0f, layer);
+      if (nsid >= 0) {
         free_slot_locked(sid);
-        slots_[bsid].pin_count = 1;
-        borrowed_ring_sids_[ring_idx] = bsid;
-        sid = bsid;
+        slots_[nsid].pin_count = 1;
+        borrowed_ring_sids_[ring_idx] = nsid;
+        sid = nsid;
       }
     }
     auto job = std::make_shared<Job>();
@@ -1692,6 +1694,46 @@ void HtrExpertCache::prefill_ring_publish_meta(int ring_idx, int expert_id) {
   const int sid = borrowed_ring_sids_[ring_idx];
   publish_meta_w13_locked(sid, expert_id);
   publish_meta_w2_locked(sid, expert_id);
+}
+
+void HtrExpertCache::interleave_by_drive(std::vector<int>& gids) const {
+  if (gids.size() <= 2) return;
+  std::unordered_map<int, std::vector<int>> by_fd;
+  for (int g : gids) {
+    int fd = has_expert_on_disk(g) ? disk_locs_[g].fd : -1;
+    by_fd[fd].push_back(g);
+  }
+  if (by_fd.size() <= 1) {
+    std::sort(gids.begin(), gids.end(), [&](int a, int b) {
+      uint64_t oa = has_expert_on_disk(a) ? disk_locs_[a].w13_file_off : 0;
+      uint64_t ob = has_expert_on_disk(b) ? disk_locs_[b].w13_file_off : 0;
+      return oa < ob;
+    });
+    return;
+  }
+  std::vector<std::vector<int>> qs;
+  qs.reserve(by_fd.size());
+  for (auto& kv : by_fd) {
+    std::sort(kv.second.begin(), kv.second.end(), [&](int a, int b) {
+      uint64_t oa = has_expert_on_disk(a) ? disk_locs_[a].w13_file_off : 0;
+      uint64_t ob = has_expert_on_disk(b) ? disk_locs_[b].w13_file_off : 0;
+      return oa < ob;
+    });
+    qs.push_back(std::move(kv.second));
+  }
+  gids.clear();
+  size_t idx = 0;
+  bool more = true;
+  while (more) {
+    more = false;
+    for (const auto& q : qs) {
+      if (idx < q.size()) {
+        gids.push_back(q[idx]);
+        more = true;
+      }
+    }
+    idx++;
+  }
 }
 
 void HtrExpertCache::prefill_ring_clear_meta(int /*ring_idx*/, int expert_id) {

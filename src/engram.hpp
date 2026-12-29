@@ -89,6 +89,8 @@ class EngramReader {
   std::array<int64_t, 4> current_tail4() const;
   // tails[b] = {cur_cid, prev1_cid, prev2_cid, prev3_cid} (-1 = start-of-seq / DEAD)
   void start_read_batch_tails_async(const std::array<int64_t, 4>* tails, int B);
+  // Single-layer batch read (li in {0=L1, 1=L14}) for Layer-First prefill: avoids reading both tables twice!
+  void start_read_batch_layer_async(int li, const std::array<int64_t, 4>* tails, int B);
 
   // Non-blocking next-chunk LRU warm hint. Skips silently if either worker is busy
   // or a worker error is pending; does not touch stage_bf16_ or wait_and_get outputs.
