@@ -6699,6 +6699,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     auto* stk  = static_cast<int32_t*>(b_k3p_stk_.host_ptr());
     auto* ngrp = static_cast<int32_t*>(b_k3p_ngrp_.host_ptr());
     int cur = 0;
+    int min_c = 1000000;
     int max_c = 0;
     int ng = 0;
     const int max_grps = static_cast<int>(b_k3p_grp_e_.size() / sizeof(int32_t));
@@ -6711,13 +6712,14 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
           htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
                                       b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
                                       b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
-                                      static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT);
+                                      static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT, min_c);
           ctx_->sync();
-          ng = 0; cur = 0; max_c = 0;
+          ng = 0; cur = 0; min_c = 1000000; max_c = 0;
         }
         ge[ng] = le;
         goff[ng] = cur;
         gcnt[ng] = chunk;
+        if (chunk < min_c) min_c = chunk;
         if (chunk > max_c) max_c = chunk;
         for (int j = 0; j < chunk; ++j) {
           const int32_t sl = vec[off + static_cast<size_t>(j)];
@@ -6733,7 +6735,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     htr_.moe_k3p_prefill_groups(*ctx_, lw.moe, b_moe_xrot_, b_moe_h_, b_moe_out_,
                                 b_k3p_grp_e_, b_k3p_grp_off_, b_k3p_grp_cnt_,
                                 b_k3p_ssl_, b_k3p_stk_, b_k3p_ngrp_,
-                                static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT);
+                                static_cast<uint32_t>(ng), max_c, Config::SWIGLU_LIMIT, min_c);
   };
 
   int ring_n = 0;

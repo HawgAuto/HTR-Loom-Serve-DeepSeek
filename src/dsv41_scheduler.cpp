@@ -1646,7 +1646,9 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
 
   const bool shrink_on = tree_shrink_enabled();
   const int shrink_min = std::min(eff_budget, tree_shrink_min_t());
-  const float shrink_sc = tree_shrink_scale();
+  const float shrink_sc = (eng_.moe_streaming() && !std::getenv("DSV41_TREE_SHRINK_SCALE"))
+                              ? 0.50f
+                              : tree_shrink_scale();
 
   if (!shrink_on && adaptive_tree_enabled()) {
     const float p0 = std::exp(chain[0].lp[0]);
@@ -2447,7 +2449,13 @@ void Dsv41Scheduler::worker_loop() {
         }
       }
       // Tier-3: DSpark-5 (WMMA Post-Markov Adaptive Tree T=6/T=8 default when B=1; linear fallback if budget=0)
-      const int tree_bud = configured_tree_budget();
+      const int tree_bud = [&]() {
+        const int b = configured_tree_budget();
+        if (eng_.moe_streaming() && !std::getenv("DSV41_TREE_BUDGET") && !std::getenv("DSV41_SPEC_TREE_BUDGET")) {
+          return 8; // ABBA-optimal for SSD-streamed 3.125 bpw (+5.2-7.9% unseen avg with scale=0.50)
+        }
+        return b;
+      }();
       const bool allow_stream_tree = []() {
         const char* v = std::getenv("DSV41_STREAMING_TREE");
         return !(v && *v && std::atoi(v) == 0);
