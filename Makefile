@@ -38,6 +38,7 @@ LOOM_SRCS := \
 	kernels/htr_w11_moe_f16.loom \
 	kernels/htr_w11_moe_few.loom \
 	kernels/htr_w11_moe_k3p.loom \
+	kernels/htr_w11_moe_k3p_d8.loom \
 	kernels/htr_w11_moe_k3p_f16.loom \
 	kernels/dsv41_prefill.loom \
 	kernels/dsv41_fullbox_sh.loom \
@@ -118,6 +119,11 @@ $(BUILD)/htr_w11_moe.hsaco: kernels/htr_w11_moe.loom | $(BUILD)
 $(BUILD)/htr_w11_moe_k3p.hsaco: kernels/htr_w11_moe_k3p.loom | $(BUILD)
 	$(loom_prepare)
 	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
+
+$(BUILD)/htr_w11_moe_k3p_d8.hsaco: kernels/htr_w11_moe_k3p_d8.loom | $(BUILD)
+	$(loom_prepare)
+	LOOM_TARGET_VGPR_CEILING=240 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 $(BUILD)/htr_w11_moe_k3p_f16.hsaco: kernels/htr_w11_moe_k3p_f16.loom | $(BUILD)

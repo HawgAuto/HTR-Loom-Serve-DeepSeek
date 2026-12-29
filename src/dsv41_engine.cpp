@@ -6938,9 +6938,16 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
       st.cur_pos = sb_pos;
       return true;
     }
-    int S = std::min(sb_max, T - sb_pos);
-    if (out_enc_win20 && enc_checkpoint_pos > sb_pos && enc_checkpoint_pos < sb_pos + S) {
-      S = enc_checkpoint_pos - sb_pos;
+    const int S = std::min(sb_max, T - sb_pos);
+    const bool has_inline_enc_ckpt =
+        (out_enc_win20 != nullptr && enc_checkpoint_pos > sb_pos && enc_checkpoint_pos <= sb_pos + S);
+    const size_t ckpt_wbytes = has_inline_enc_ckpt ? win_kv_slot_bytes() : 0u;
+    const size_t ckpt_woff = static_cast<size_t>(slot) * ckpt_wbytes;
+    if (has_inline_enc_ckpt) {
+      out_enc_win20->num_layers = 20;
+      out_enc_win20->data.resize(20u * ckpt_wbytes);
+      out_enc_win20->dspark_layers = 0;
+      out_enc_win20->dspark_data.clear();
     }
 
     // 0. Embed tokens [sb_pos .. sb_pos + S) into h_sb (micro-chunked) + record engram history
@@ -7012,9 +7019,11 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
 
       auto t_s1_0 = lf_now();
       // Sub-pass 1: Attention + Shared Expert + Router TopK across micro-chunks mc = 0..S
-      for (int mc = 0; mc < S; mc += ub) {
-        const int tc = std::min(ub, S - mc);
+      for (int mc = 0; mc < S; ) {
+        int tc = std::min(ub, S - mc);
         const int pos_mc = sb_pos + mc;
+        const bool hit_enc_ckpt = (has_inline_enc_ckpt && pos_mc < enc_checkpoint_pos && pos_mc + tc >= enc_checkpoint_pos);
+        if (hit_enc_ckpt) tc = enc_checkpoint_pos - pos_mc;
         if (has_eng && !comp_ids.empty()) {
           build_tails(pos_mc, tc, tails_mc);
           engram_.set_direct_outputs(
@@ -7076,7 +7085,15 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
                        static_cast<size_t>(tc) * kTopkIdxBytes);
         ctx_->copy_d2d(b_topk_w_, 0, arena, off_tw + static_cast<size_t>(mc) * kTopkWBytes,
                        static_cast<size_t>(tc) * kTopkWBytes);
-        if (has_eng) ctx_->sync(); // Engram direct output buffer b_eng_in_ is reused by next mc!
+        if (hit_enc_ckpt) {
+          ctx_->sync();
+          std::memcpy(out_enc_win20->data.data() + static_cast<size_t>(l) * ckpt_wbytes,
+                      static_cast<const uint8_t*>(win_kv_pool_[static_cast<size_t>(l)].host_ptr()) + ckpt_woff,
+                      ckpt_wbytes);
+        } else if (has_eng) {
+          ctx_->sync(); // Engram direct output buffer b_eng_in_ is reused by next mc!
+        }
+        mc += tc;
       }
       if (!has_eng) ctx_->sync();
       if (has_eng) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
@@ -7384,9 +7401,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
                    (unsigned long)p_tot_hits, (unsigned long)p_tot_misses);
     }
     st.cur_pos = sb_pos + S;
-    if (out_enc_win20 && enc_checkpoint_pos > 0 && (sb_pos + S) == enc_checkpoint_pos) {
-      capture_win_kv(slot, 20, *out_enc_win20);
-    }
+    // Note: out_enc_win20 (L0..L19) is captured inline per-layer above at exact pos == enc_checkpoint_pos!
     sb_pos += S;
   }
 

@@ -403,6 +403,8 @@ class HtrW11Kernels {
   htr::HrxModule mod_moe_f16_;
   htr::HrxModule mod_moe_k3p_;
   htr::HrxModule mod_moe_k3p_f16_;
+  htr::HrxModule mod_moe_k3p_d8_;
+  bool has_moe_k3p_d8_ = false;
   htr::HrxModule mod_moe_few_;
   htr::HrxModule mod_dense_f16_;
   // FP16 prefill multiply, 32 to 256 tokens per workgroup. Return false when the matrix or T needs another path.

@@ -518,6 +518,15 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
   } catch (...) {
     has_moe_k3p_ = false;
   }
+  has_moe_k3p_d8_ = false;
+  try {
+    mod_moe_k3p_d8_ = ctx.load_hsaco(base + "htr_w11_moe_k3p_d8.hsaco");
+    (void)mod_moe_k3p_d8_.get_export("k3p_soa_moe_dedup8_k12");
+    (void)mod_moe_k3p_d8_.get_export("k3p_soa_moe_dedup8_k16");
+    has_moe_k3p_d8_ = true;
+  } catch (...) {
+    has_moe_k3p_d8_ = false;
+  }
   try {
     mod_moe_k3p_f16_ = ctx.load_hsaco(base + "htr_w11_moe_k3p_f16.hsaco");
     (void)mod_moe_k3p_f16_.get_export("k3p_moe_f16_fused64_k12");
@@ -3504,9 +3513,19 @@ void HtrW11Kernels::moe_routed_decode_k3p_w13(const htr::HrxContext& ctx,
         w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
     };
     MoeDedupConsts dc{w13.M, w13.N, w13_x_per_slot};
-    ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_dedup_k12",
-                 static_cast<uint32_t>(w13.M / 128), max_g, 1u,
-                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+    static const bool no_d8 = []() {
+      const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    if (!no_d8 && has_moe_k3p_d8_ && T >= 3) {
+      ctx.dispatch(mod_moe_k3p_d8_, "k3p_soa_moe_dedup8_k12",
+                   static_cast<uint32_t>(w13.M / 128), max_g, 1u,
+                   refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+    } else {
+      ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_dedup_k12",
+                   static_cast<uint32_t>(w13.M / 128), max_g, 1u,
+                   refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+    }
   }
   hrx_buffer_ref_t srefs[4] = {
       scratch_mid.ref(), topk_ids_i32.ref(), w2.su.ref(), scratch_h.ref(),
@@ -3573,9 +3592,19 @@ void HtrW11Kernels::moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
         w2.scales.ref(), w2.sv.ref(), scratch_out.ref(),
     };
     MoeDedupConsts dc{w2.M, w2.N, 1};
-    ctx.dispatch(mod_moe_k3p_, dedup_name,
-                 static_cast<uint32_t>(w2.M / 128), max_g, 1u,
-                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+    static const bool no_d8 = []() {
+      const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    if (!no_d8 && has_moe_k3p_d8_ && T >= 3) {
+      ctx.dispatch(mod_moe_k3p_d8_, is_k16 ? "k3p_soa_moe_dedup8_k16" : "k3p_soa_moe_dedup8_k12",
+                   static_cast<uint32_t>(w2.M / 128), max_g, 1u,
+                   refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+    } else {
+      ctx.dispatch(mod_moe_k3p_, dedup_name,
+                   static_cast<uint32_t>(w2.M / 128), max_g, 1u,
+                   refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+    }
   }
   hrx_buffer_ref_t crefs[3] = {
       scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
