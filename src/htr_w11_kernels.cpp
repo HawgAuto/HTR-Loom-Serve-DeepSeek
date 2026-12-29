@@ -605,7 +605,9 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
   try { (void)mod_dense_.get_export("htr_w11_soa_gemv_k16_w4_nt"); (void)mod_dense_.get_export("htr_w11_soa_gemv_k16_w4_m4"); has_soa_k16_ = true; } catch (...) { has_soa_k16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_soa_gemv_k16_m16"); has_soa_k16_m16_ = true; } catch (...) { has_soa_k16_m16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t128_iu8_soa_k16"); (void)mod_dense_.get_export("htr_w11_qraw_wmma_t256_iu8_soa_k16"); has_soa_k16_pf_ = true; } catch (...) { has_soa_k16_pf_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k12"); has_soa_k12_t16_ = true; } catch (...) { has_soa_k12_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k16"); has_soa_k16_t16_ = true; } catch (...) { has_soa_k16_t16_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k12"); has_woa8_soa_k12_t16_ = true; } catch (...) { has_woa8_soa_k12_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k16"); has_woa8_soa_t16_ = true; } catch (...) { has_woa8_soa_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t128_iu8_soa_k16"); (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t256_iu8_soa_k16"); has_woa8_soa_pf_ = true; } catch (...) { has_woa8_soa_pf_ = false; }
 
@@ -977,6 +979,20 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
                             (w.M % 128) == 0 && (w.N % 128) == 0;
   const bool use_soa_pf_here = ((soa_pf_ok && T >= 128) || soa_t64_here) && iu8_ready_ && iu8_dense_enabled() && !force_f16_dense_ &&
                                fused_wmma_ready_ && (w.M % 128) == 0 && (w.N % 128) == 0;
+  if (w.is_soa && w.k4 == 12 && has_soa_k12_t16_ && (w.M % 128) == 0 && (w.N % 128) == 0 && x_stride_override == 0) {
+    const size_t elem_bytes = out_bf16 ? 2u : 4u;
+    for (int t0 = 0; t0 < T; t0 += 16) {
+      const int tc = std::min(16, T - t0);
+      const size_t tx_off = x_off + size_t(t0) * size_t(w.N) * 2u;
+      const size_t ty_off = y_off + size_t(t0) * size_t(w.M) * elem_bytes;
+      rht128_bf16(ctx, scratch_x, 0, x_bf16, tx_off, w.su, 0, tc, w.N, /*out_f16=*/true);
+      hrx_buffer_ref_t rf[5] = {w.qweight.ref(), scratch_x.ref(), w.scales.ref(), w.sv.ref(), y.ref(ty_off)};
+      QrawWmmaConsts qc{tc, w.M, w.N, w.M, out_bf16 ? 1 : 0};
+      ctx.dispatch(mod_dense_, "htr_w11_qraw_wmma_t16_soa_k12", 1u, static_cast<uint32_t>(w.M / 128), 1u,
+                   rf, 5, &qc, sizeof(qc), 256u, 1u, 1u);
+    }
+    return;
+  }
   if (!use_soa_pf_here && soa_gv_ok && sk_partial_f32_ && (w.M % 64) == 0 && (w.N % 128) == 0) {
     const size_t elem_bytes = out_bf16 ? 2u : 4u;
     const int mt = w.M / 16;
@@ -1776,7 +1792,8 @@ void HtrW11Kernels::woa_8group_packed(const htr::HrxContext& ctx,
   const int32_t su_g_str = static_cast<int32_t>(wp.group_su_bytes);
   const int32_t sv_g_str = static_cast<int32_t>(wp.group_sv_bytes);
 
-  if (wp.is_soa && wp.k4 == 16 && has_woa8_soa_t16_ && (T < 128 || force_f16_woa8_)) {
+  const bool woa8_soa_k_ok = (wp.k4 == 16 && has_woa8_soa_t16_) || (wp.k4 == 12 && has_woa8_soa_k12_t16_);
+  if (wp.is_soa && woa8_soa_k_ok && (T < 128 || force_f16_woa8_ || wp.k4 == 12)) {
     const int chunk_max = std::min(16, std::max(1, static_cast<int>(cap_bytes / row_bytes_xrot)));
     for (int t0 = 0; t0 < T; t0 += chunk_max) {
       const int tc = std::min(chunk_max, T - t0);
@@ -1796,7 +1813,8 @@ void HtrW11Kernels::woa_8group_packed(const htr::HrxContext& ctx,
             wp.qweight.ref(), xrot_buf->ref(0), wp.scales.ref(), wp.sv.ref(), y_bf16.ref(ty_off),
         };
         Woa8QrawWmmaConsts qc{tc, M_g, N_g, x_rot_stride, y_row_stride, qw_g_str, sc_g_str, sv_g_str};
-        ctx.dispatch(mod_dense_, "htr_w11_woa8_qraw_wmma_t16_soa_k16",
+        const char* woa8_k = (wp.k4 == 12) ? "htr_w11_woa8_qraw_wmma_t16_soa_k12" : "htr_w11_woa8_qraw_wmma_t16_soa_k16";
+        ctx.dispatch(mod_dense_, woa8_k,
                      1u, static_cast<uint32_t>(M_g / 128), 8u, qrefs, 5, &qc, sizeof(qc), 256u, 1u, 1u);
       }
     }

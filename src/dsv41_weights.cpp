@@ -1169,6 +1169,11 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
         dlist.push_back(&w);
       }
     };
+    auto push_k12_if_ok = [&](HtrW11Linear& w) {
+      if (w.valid() && w.k4 == 12 && ((w.M / 16) % 4) == 0 && ((w.N / 16) % 8) == 0) {
+        dlist.push_back(&w);
+      }
+    };
     for (auto& lw : layers_) {
       push_if_ok(lw.wo_b);
       if (!no_soa_wqb && lw.wq_b.k4 == 16) push_if_ok(lw.wq_b);
@@ -1194,6 +1199,11 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
         push_if_ok(dw.sh_w3);
         push_if_ok(dw.wq_a);
         push_if_ok(dw.wkv);
+        static const bool no_soa_k12 = []() {
+          const char* e = std::getenv("DSV41_NO_SOA_K12");
+          return e && *e && std::atoi(e) != 0;
+        }();
+        if (!no_soa_k12) push_k12_if_ok(dw.wq_b);
       }
     }
     if (!dlist.empty()) {
@@ -1231,6 +1241,22 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
       auto& wp = lw.wo_a_packed;
       if (wp.valid() && wp.k4 == 16 && ((wp.M_g / 16) % 4) == 0 && ((wp.N_g / 16) % 8) == 0) {
         wlist.push_back(&wp);
+      }
+    }
+    static const bool no_soa_dspark_woa = []() {
+      const char* e = std::getenv("DSV41_NO_SOA_DSPARK");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    if (!no_soa_dspark_woa && dspark_.loaded) {
+      for (auto& dw : dspark_.layers) {
+        auto& wp = dw.wo_a_packed;
+        static const bool no_soa_k12_woa = []() {
+          const char* e = std::getenv("DSV41_NO_SOA_K12");
+          return e && *e && std::atoi(e) != 0;
+        }();
+        if (wp.valid() && (wp.k4 == 16 || (!no_soa_k12_woa && wp.k4 == 12)) && ((wp.M_g / 16) % 4) == 0 && ((wp.N_g / 16) % 8) == 0) {
+          wlist.push_back(&wp);
+        }
       }
     }
     if (!wlist.empty()) {

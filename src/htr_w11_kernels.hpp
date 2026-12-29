@@ -413,7 +413,9 @@ class HtrW11Kernels {
   bool has_soa_k20_m16_ = false;
   bool has_soa_k20_pf_ = false;
   bool has_soa_k20_t16_ = false;
+  bool has_soa_k12_t16_ = false;
   bool has_soa_k16_t16_ = false;
+  bool has_woa8_soa_k12_t16_ = false;
   bool has_woa8_soa_t16_ = false;
   bool has_woa8_soa_pf_ = false;
   bool has_soa_k16_ = false;
