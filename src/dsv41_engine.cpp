@@ -693,6 +693,7 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
   }
   if (moe_streaming_) {
     opts_.use_graph = false;
+    htr_.set_t16_min_t(1);
     if (!htr_.has_moe_k3p() || !htr_.has_moe_k3p_f16()) {
       throw std::runtime_error("Dsv41Engine: K3P streaming mode requires htr_w11_moe_k3p*.hsaco");
     }
@@ -1519,10 +1520,16 @@ void Dsv41Engine::ensure_graphs_slot0() {
         b_htr_sx_.size() >= 2u * x_f16_stride) {
       htr_.rht128_multi_su_2_f16(*ctx_, b_x_, 0, llw.wq_a.su, b_htr_sx_, 0, llw.wkv.su, b_htr_sx_, x_f16_stride, T, D);
       static const bool no_dual_qkv = env_flag_enabled("DSV41_NO_DUAL_QKV");
-      if (!no_b1_fus && T == 1 && htr_.has_b1_fusions() &&
+      static const int dual_qkv_t1_env = []() {
+        const char* e = std::getenv("DSV41_DUAL_QKV_T1");
+        if (!e || !*e) return -1;
+        return (std::atoi(e) != 0) ? 1 : 0;
+      }();
+      const bool dual_qkv_t1 = (dual_qkv_t1_env >= 0) ? (dual_qkv_t1_env != 0) : moe_streaming_;
+      if (!no_b1_fus && !dual_qkv_t1 && T == 1 && htr_.has_b1_fusions() &&
           llw.wq_a.is_soa && llw.wkv.is_soa && llw.wq_a.k4 == 20 && llw.wkv.k4 == 20) {
         auto sx_k = b_htr_sx_.alias_slice(x_f16_stride, x_f16_stride); htr_.b1_wqa_wkv_fused(*ctx_, b_qr_, b_kv_, b_htr_sx_, sx_k, llw.wq_a, llw.wkv);
-      } else if (!no_dual_qkv && T >= 2 && T <= 16 && htr_.has_dual_soa_k20_t16_ks4() &&
+      } else if (!no_dual_qkv && T >= (dual_qkv_t1 ? 1 : 2) && T <= 16 && htr_.has_dual_soa_k20_t16_ks4() &&
                  llw.wq_a.is_soa && llw.wkv.is_soa && llw.wq_a.k4 == 20 && llw.wkv.k4 == 20 &&
                  (llw.wq_a.M % 128) == 0 && (llw.wkv.M % 128) == 0) {
         htr_.dual_dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, llw.wq_a,

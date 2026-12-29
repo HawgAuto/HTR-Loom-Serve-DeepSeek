@@ -317,6 +317,20 @@ int main(int argc, char** argv) {
   dsv41::Dsv41Engine engine;
   auto t_eng0 = std::chrono::steady_clock::now();
   engine.init(ctx, opts);
+  FILE* route_trace_fp = nullptr;
+  if (const char* rtp = std::getenv("DSV41_DUMP_ROUTE_TRACE"); rtp && *rtp) {
+    route_trace_fp = std::fopen(rtp, "wb");
+    if (route_trace_fp) {
+      static std::mutex rt_mu;
+      engine.set_routing_trace_cb([route_trace_fp](int layer, int T, const int32_t* topk) {
+        std::lock_guard<std::mutex> lk(rt_mu);
+        int32_t hdr[2] = {layer, T};
+        std::fwrite(hdr, sizeof(int32_t), 2, route_trace_fp);
+        std::fwrite(topk, sizeof(int32_t), static_cast<size_t>(T) * dsv41::Config::TOP_K, route_trace_fp);
+      });
+      std::printf("[INIT] Routing trace dump enabled -> %s\n", rtp);
+    }
+  }
   double eng_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_eng0).count();
   std::printf("[INIT] Engine ready in %.2f s | layers=%d parallel=%d ctx=%d dspark=%s graph=%s engram=%s streaming=%s disk_kv=%zuGiB\n",
               eng_s, engine.weights().loaded_layers(), engine.max_seqs(), engine.max_seq_len(),

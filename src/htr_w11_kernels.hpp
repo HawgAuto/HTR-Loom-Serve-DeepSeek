@@ -94,6 +94,7 @@ class HtrW11Kernels {
   void set_prefill_kernels(bool v) { prefill_kernels_ = v; }
   bool force_f16_dense() const { return force_f16_dense_; }
   void set_force_f16_woa8(bool v) { force_f16_woa8_ = v; }
+  void set_t16_min_t(int v) { t16_min_t_default_ = std::max(1, v); }
   bool force_f16_woa8() const { return force_f16_woa8_; }
 
   // Loads all three HTR-W1.1 Loom modules (+ optional dsv41_ops.hsaco for WMMA prefill).
@@ -450,6 +451,7 @@ class HtrW11Kernels {
   bool force_f16_dense_ = false;
   bool prefill_kernels_ = false;
   bool force_f16_woa8_ = false;
+  int t16_min_t_default_ = 2;
   bool has_gumbel_argmax_ = false;
   bool has_b1_w1_epi_ = false;
   bool has_t64_soa_ = false;

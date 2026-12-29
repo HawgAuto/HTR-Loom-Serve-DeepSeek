@@ -1016,7 +1016,8 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
       const char* e = std::getenv("DSV41_NO_WOB_T16");
       return e && *e && std::atoi(e) != 0;
     }();
-    static const int t16_min_t = []() { const char* e = std::getenv("DSV41_T16_MIN_T"); return (e && *e) ? std::max(1, std::atoi(e)) : 2; }();
+    static const int t16_min_t_env = []() { const char* e = std::getenv("DSV41_T16_MIN_T"); return (e && *e) ? std::max(1, std::atoi(e)) : 0; }();
+    const int t16_min_t = (t16_min_t_env > 0) ? t16_min_t_env : t16_min_t_default_;
     const bool wob_t16_ok = !no_wob_t16 && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= t16_min_t && T < 128);
     const bool use_soa_t16 = soa_t16_ok && (w.M % 128) == 0 &&
                              (wob_t16_ok || (T >= t16_min_t && (T < 128 || force_f16_dense_) && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
@@ -2554,7 +2555,8 @@ void HtrW11Kernels::dense_linear_prequant_f16(const htr::HrxContext& ctx,
       const char* e = std::getenv("DSV41_NO_WOB_T16");
       return e && *e && std::atoi(e) != 0;
     }();
-    static const int t16_min_t_pq = []() { const char* e = std::getenv("DSV41_T16_MIN_T"); return (e && *e) ? std::max(1, std::atoi(e)) : 2; }();
+    static const int t16_min_t_pq_env = []() { const char* e = std::getenv("DSV41_T16_MIN_T"); return (e && *e) ? std::max(1, std::atoi(e)) : 0; }();
+    const int t16_min_t_pq = (t16_min_t_pq_env > 0) ? t16_min_t_pq_env : t16_min_t_default_;
     const bool wob_t16_pq = !no_wob_t16_pq && (w.k4 == 20 && w.M == 5120 && w.N >= 8192 && T >= t16_min_t_pq && T < 128);
     const bool use_pq_t16 = pq_t16_ok && (w.M % 128) == 0 &&
                             (wob_t16_pq || (T >= t16_min_t_pq && T < 128 && ((w.k4 == 16) || (w.N < 8192) || (T >= 16))));
