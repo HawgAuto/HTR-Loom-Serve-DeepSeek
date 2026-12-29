@@ -1059,9 +1059,13 @@ void HtrW11Kernels::dense_linear(const htr::HrxContext& ctx,
         const char* e = std::getenv("DSV41_NO_T16_KS4");
         return e && *e && std::atoi(e) != 0;
       }();
+      static const int k16_ks4_min_t = []() {
+        const char* e = std::getenv("DSV41_K16_KS4_MIN_T");
+        return (e && *e) ? std::max(1, std::atoi(e)) : 1;
+      }();
       const bool use_ks4 = !no_ks4 && (w.N >= 256) &&
                            ((w.k4 == 20 && has_soa_k20_t16_ks4_) ||
-                            (w.k4 == 16 && has_soa_k16_t16_ks4_ && T >= 4));
+                            (w.k4 == 16 && has_soa_k16_t16_ks4_ && T >= k16_ks4_min_t));
       const bool use_ks2 = !no_ks4 && !use_ks4 && (w.k4 == 16 && has_soa_k16_t16_ks2_ && w.N >= 128);
       const char* t16_k = (w.k4 == 16)
           ? (use_ks4 ? "htr_w11_qraw_wmma_t16_soa_k16_ks4"

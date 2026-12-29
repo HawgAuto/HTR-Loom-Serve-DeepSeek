@@ -32,6 +32,8 @@ inline constexpr const char* kSymMarkovAddStepQ4V2 = "k_dspark_markov_add_step_q
 inline constexpr const char* kSymKvNormRopeMeta = "k_dspark_kv_norm_rope_meta";
 inline constexpr const char* kSymDsparkAttnRopeBf16 = "k_dspark_attn_rope_bf16";
 inline constexpr const char* kSymPickConfStep = "k_dspark_pick_conf_step";
+inline constexpr const char* kSymPickConfPart = "k_dspark_pick_conf_part";
+inline constexpr const char* kSymPickConfFinish = "k_dspark_pick_conf_finish";
 inline constexpr const char* kSymCandidates = "k_dspark_candidates";
 inline constexpr const char* kSymTop8Step = "k_dspark_top8_step";
 inline constexpr const char* kSymTreeInitMeta = "k_dspark_tree_init_meta";
@@ -255,6 +257,15 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
     }
   }
   (void)mod_ops_.get_export(kSymPickConfStep);
+  has_par_pick_conf_ = !env_flag("DSV41_NO_PAR_DSPARK_PICK");
+  if (has_par_pick_conf_) {
+    try {
+      (void)mod_ops_.get_export(kSymPickConfPart);
+      (void)mod_ops_.get_export(kSymPickConfFinish);
+    } catch (...) {
+      has_par_pick_conf_ = false;
+    }
+  }
   (void)mod_ops_.get_export(kSymCandidates);
   (void)mod_ops_.get_export(kSymTop8Step);
   has_tree_graph_ops_ = use_markov_q4_v2_ && !env_flag("DSV41_NO_DSPARK_TREE_GRAPH");
@@ -386,6 +397,12 @@ void Dsv41DSpark::init(const htr::HrxContext& ctx,
   b_mtp_confs_    = alloc(chats * kChatStride);
   b_tree_base_    = alloc(static_cast<size_t>(Config::DSPARK_BLOCK_SIZE) * Config::VOCAB_SIZE * sizeof(float));
   b_row_max_      = alloc(64);
+  if (has_par_pick_conf_) {
+    const size_t part_elems = static_cast<size_t>(chats) * 128u;
+    b_pick_v1_ = alloc(part_elems * sizeof(float));
+    b_pick_v2_ = alloc(part_elems * sizeof(float));
+    b_pick_i1_ = alloc(part_elems * sizeof(int32_t));
+  }
   b_cand_         = alloc(static_cast<size_t>(Config::VOCAB_SIZE) * sizeof(int32_t));
   b_cand_count_   = alloc(64);
   if (use_markov_q4_) {
@@ -1223,8 +1240,25 @@ void Dsv41DSpark::draft_group(const htr::HrxContext& ctx,
       struct __attribute__((packed)) C {
         int32_t step, mask, rows, V, D, R;
       } c{step, mask, take, V_eff, D, R};
-      ctx.dispatch(mod_ops_, kSymPickConfStep,
-                   static_cast<uint32_t>(n), 1, 1, refs, 8, &c, sizeof(c), 256, 1, 1);
+      if (has_par_pick_conf_ && V_eff >= 8192) {
+        constexpr int kP = 128;
+        hrx_buffer_ref_t prefs[5] = {
+            b_pick_v1_.ref(), b_pick_v2_.ref(), b_pick_i1_.ref(),
+            b_mtp_logits_.ref(), b_draft_meta_[static_cast<size_t>(mslot)].ref(),
+        };
+        struct __attribute__((packed)) CP { int32_t step, mask, rows, V; } cp{step, mask, take, V_eff};
+        ctx.dispatch(mod_ops_, kSymPickConfPart, kP, static_cast<uint32_t>(n), 1, prefs, 5, &cp, sizeof(cp), 256, 1, 1);
+        hrx_buffer_ref_t frefs[9] = {
+            b_mtp_toks_.ref(), b_mtp_margins_.ref(), b_mtp_confs_.ref(),
+            b_pick_v1_.ref(), b_pick_v2_.ref(), b_pick_i1_.ref(),
+            ds.conf_proj.ref(), b_sub_.ref(), ds.markov_embed.ref(),
+        };
+        struct __attribute__((packed)) CF { int32_t step, mask, rows, P, D, R; } cf{step, mask, take, kP, D, R};
+        ctx.dispatch(mod_ops_, kSymPickConfFinish, static_cast<uint32_t>(n), 1, 1, frefs, 9, &cf, sizeof(cf), 256, 1, 1);
+      } else {
+        ctx.dispatch(mod_ops_, kSymPickConfStep,
+                     static_cast<uint32_t>(n), 1, 1, refs, 8, &c, sizeof(c), 256, 1, 1);
+      }
     }
     if (!any_cpu) continue;
     ctx.sync();

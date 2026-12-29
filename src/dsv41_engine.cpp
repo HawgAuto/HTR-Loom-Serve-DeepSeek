@@ -1257,6 +1257,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
 }
 
 void Dsv41Engine::reset_slot(int slot) {
+  ops_.invalidate_comp_kv_cache();
   if (slot < 0 || slot >= max_seqs_) {
     throw std::runtime_error("Dsv41Engine::reset_slot: slot out of range");
   }
@@ -1313,6 +1314,7 @@ void Dsv41Engine::reset_kv() {
 }
 
 void Dsv41Engine::rollback_slot(int slot, int n_tokens) {
+  ops_.invalidate_comp_kv_cache();
   if (slot < 0 || slot >= max_seqs_) {
     throw std::runtime_error("Dsv41Engine::rollback_slot: slot out of range");
   }
@@ -2963,6 +2965,7 @@ void Dsv41Engine::import_kv_pages(int slot, const std::vector<const KvPage128*>&
     st.win_first[0] = have >= 20 ? 0 : resume_at;
     st.win_first[1] = have >= Config::NUM_LAYERS ? 0 : resume_at;
   }
+  ops_.invalidate_comp_kv_cache();
 }
 
 void Dsv41Engine::capture_win_kv(int slot, int num_layers, WinKvSnapshot& dst) const {

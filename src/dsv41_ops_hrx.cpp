@@ -59,6 +59,8 @@ inline constexpr const char* kSymEngramGateFused =
     "k_engram_gate_fused";
 inline constexpr const char* kSymArgmaxF32 =
     "_ZN5dsv4112_GLOBAL__N_112k_argmax_f32EPiPKfi";
+inline constexpr const char* kSymArgmaxF32Part = "k_argmax_f32_part";
+inline constexpr const char* kSymArgmaxF32Finish = "k_argmax_f32_finish";
 inline constexpr const char* kSymBf16LinearBf16 =
     "_ZN5dsv4112_GLOBAL__N_113k_bf16_linearILb1EEEvPvPKtS4_iii";
 inline constexpr const char* kSymBf16LinearF32 =
@@ -182,6 +184,11 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
   }
 
   has_mqa_wmma_ = has_export(mod_, kSymSparseAttnMqaWmma);
+  has_par_argmax_ = has_export(mod_, kSymArgmaxF32Part) && has_export(mod_, kSymArgmaxF32Finish);
+  if (has_par_argmax_ && !argmax_part_val_) {
+    argmax_part_val_ = const_cast<htr::HrxContext&>(ctx).alloc_buffer(128u * sizeof(float), false, false);
+    argmax_part_idx_ = const_cast<htr::HrxContext&>(ctx).alloc_buffer(128u * sizeof(int32_t), false, false);
+  }
   has_mhc_post_f32_ = has_export(mod_, kSymMhcPostF32);
   has_mhc_prefill_ = has_export(mod_, kSymMhcMixesPrefillF32) &&
                      has_export(mod_, kSymMhcMixesPartBf16);
@@ -931,6 +938,7 @@ void Dsv41OpsHrx::comp_write_kv_idx_batched(const htr::HrxContext& ctx,
   ctx.dispatch(mod_, kSymCompWriteKvIdxBatched,
                2, static_cast<uint32_t>(B), 1,
                refs, 7, &c, sizeof(c), 256, 1, 1);
+  ++comp_kv_epoch_;
 }
 
 void Dsv41OpsHrx::pack_nvfp4_kv(const htr::HrxContext& ctx,
@@ -946,6 +954,7 @@ void Dsv41OpsHrx::pack_nvfp4_kv(const htr::HrxContext& ctx,
   ctx.dispatch(mod_, kSymPackNvfp4Kv,
                static_cast<uint32_t>(lat_count), 1, 1,
                refs, 3, &c, sizeof(c), 32, 1, 1);
+  ++comp_kv_epoch_;
 }
 
 void Dsv41OpsHrx::idx_k_norm_rope_pack_fp4(const htr::HrxContext& ctx,
@@ -1426,15 +1435,32 @@ void Dsv41OpsHrx::sparse_attn_mqa_wmma_v2(const htr::HrxContext& ctx,
     throw std::runtime_error(std::string("Dsv41OpsHrx::sparse_attn_mqa_wmma_v2: missing ") + sym);
   }
   if (use_comp_bf16) {
-    // Unpacked on every call: the same buffer and entry count can hold another prompt's history, and the copy is cheap.
+    // Wave 23D: Reuse unpacked BF16 buffer across layers sharing the same kv_source_idx (L2..7, L8..13, L14..19, L20..39 = 34/38 calls skipped!).
+    static const bool no_comp_cache = env_flag_enabled("DSV41_NO_COMP_BF16_CACHE");
     const size_t need = size_t(n_comp_slots) * 1024u;
-    if (!comp_kv_bf16_buf_ || comp_kv_bf16_buf_.size() < need)
-      comp_kv_bf16_buf_ = const_cast<htr::HrxContext&>(ctx).alloc_buffer(need, false, false);
-    hrx_buffer_ref_t urefs[2] = {comp_kv_nvfp4->ref(comp_kv_off), comp_kv_bf16_buf_.ref(0)};
-    int32_t ns_arg = n_comp_slots;
-    ctx.dispatch(mod_prefill_, kSymLoomCompUnpackBf16,
-                 static_cast<uint32_t>((n_comp_slots + 7) / 8), 1u, 1u,
-                 urefs, 2, &ns_arg, sizeof(ns_arg), 256u, 1u, 1u);
+    const bool cache_hit = !no_comp_cache && !ctx.capturing_graph() &&
+                           comp_kv_bf16_buf_ && comp_kv_bf16_buf_.size() >= need &&
+                           comp_kv_cache_buf_ == comp_kv_nvfp4->handle() &&
+                           comp_kv_cache_off_ == comp_kv_off &&
+                           comp_kv_cache_slots_ == n_comp_slots &&
+                           comp_kv_cache_epoch_ == comp_kv_epoch_;
+    if (!cache_hit) {
+      if (!comp_kv_bf16_buf_ || comp_kv_bf16_buf_.size() < need)
+        comp_kv_bf16_buf_ = const_cast<htr::HrxContext&>(ctx).alloc_buffer(need, false, false);
+      hrx_buffer_ref_t urefs[2] = {comp_kv_nvfp4->ref(comp_kv_off), comp_kv_bf16_buf_.ref(0)};
+      int32_t ns_arg = n_comp_slots;
+      ctx.dispatch(mod_prefill_, kSymLoomCompUnpackBf16,
+                   static_cast<uint32_t>((n_comp_slots + 7) / 8), 1u, 1u,
+                   urefs, 2, &ns_arg, sizeof(ns_arg), 256u, 1u, 1u);
+      if (!ctx.capturing_graph()) {
+        comp_kv_cache_buf_ = comp_kv_nvfp4->handle();
+        comp_kv_cache_off_ = comp_kv_off;
+        comp_kv_cache_slots_ = n_comp_slots;
+        comp_kv_cache_epoch_ = comp_kv_epoch_;
+      } else {
+        comp_kv_cache_buf_ = nullptr;
+      }
+    }
   }
   const int eff_comp_sel = has_comp ? n_comp_sel : 0;
   hrx_buffer_ref_t refs[8] = {
@@ -1622,6 +1648,17 @@ void Dsv41OpsHrx::argmax_f32(const htr::HrxContext& ctx,
                              const htr::HrxBuffer& logits_f32,
                              int N) const {
   if (N <= 0) return;
+  static const bool no_par_am = env_flag_enabled("DSV41_NO_PAR_ARGMAX");
+  if (!no_par_am && has_par_argmax_ && N >= 8192 && argmax_part_val_ && argmax_part_idx_) {
+    constexpr int kP = 128;
+    hrx_buffer_ref_t prefs[3] = {argmax_part_val_.ref(), argmax_part_idx_.ref(), logits_f32.ref()};
+    struct __attribute__((packed)) C1 { int32_t N; } c1{N};
+    ctx.dispatch(mod_, kSymArgmaxF32Part, kP, 1, 1, prefs, 3, &c1, sizeof(c1), 256, 1, 1);
+    hrx_buffer_ref_t frefs[3] = {out_id_i32.ref(), argmax_part_val_.ref(), argmax_part_idx_.ref()};
+    struct __attribute__((packed)) C2 { int32_t P; } c2{kP};
+    ctx.dispatch(mod_, kSymArgmaxF32Finish, 1, 1, 1, frefs, 3, &c2, sizeof(c2), 128, 1, 1);
+    return;
+  }
   hrx_buffer_ref_t refs[2] = {out_id_i32.ref(), logits_f32.ref()};
   struct __attribute__((packed)) C { int32_t N; } c{N};
   ctx.dispatch(mod_, kSymArgmaxF32,

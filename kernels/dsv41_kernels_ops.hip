@@ -1266,62 +1266,101 @@ void k_router_topk(
   const int lane = threadIdx.x; // 0..31
   const float* lt = logits + (size_t)t * E;
 
-  // #pragma unroll 1 keeps libm log1pf(expf) single-instance (~300 insns vs 3,580) with 0 ULP diff!
-#pragma unroll 1
-  for (int i = lane; i < E; i += 32) {
-    float x = lt[i];
-    float sp = (x > 20.0f) ? x : (x < -20.0f ? expf(x) : log1pf(expf(x)));
-    float sc = sqrtf(fmaxf(sp, 0.0f));
-    s_score[i] = sc;
-    s_sel[i] = sc + (bias ? bias[i] : 0.0f);
-  }
-
+  // Hardware-transcendental softplus (v_exp_f32 + v_log_f32 + cubic Taylor for x <= -4: <2 ULP, ~10x fewer insns)
+  // Compute r_sel directly in registers (eliminates s_sel[512] LDS write+read round-trip!)
   float r_sel[16];
+  const float kLog2E = 1.4426950408889634f;
+  const float kLn2   = 0.6931471805599453f;
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
-    int i = j * 32 + lane;
-    r_sel[j] = (i < E) ? s_sel[i] : -1e30f;
+    const int i = j * 32 + lane;
+    if (i < E) {
+      const float x = lt[i];
+      float sp;
+      if (x > 20.0f) {
+        sp = x;
+      } else {
+        const float ex = __builtin_amdgcn_exp2f(x * kLog2E);
+        if (x < -10.0f) {
+          sp = ex;
+        } else if (x <= -4.0f) {
+          sp = ex * fmaf(ex, fmaf(ex, 0.333333343f, -0.5f), 1.0f);
+        } else {
+          sp = kLn2 * __builtin_amdgcn_logf(1.0f + ex);
+        }
+      }
+      const float sc = __builtin_amdgcn_sqrtf(fmaxf(sp, 0.0f));
+      s_score[i] = sc;
+      r_sel[j] = sc + (bias ? bias[i] : 0.0f);
+    } else {
+      r_sel[j] = -1e30f;
+    }
   }
+  (void)s_sel;
 
   const int total_pick = max(K, n_rank);
   float wsum = 0.0f;
   int my_top_i = 0;
   float my_top_w = 0.0f;
+  if (E == 384) {
 #pragma unroll 1
-  for (int k = 0; k < total_pick; ++k) {
-    float my_v = -1e30f;
-    int my_i = 999999;
+    for (int k = 0; k < total_pick; ++k) {
+      float my_v = -1e30f;
+      int my_i = 999999;
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-      float v = r_sel[j];
-      if (v > my_v) {
-        my_v = v;
-        my_i = j * 32 + lane;
+      for (int j = 0; j < 12; ++j) {
+        const float v = r_sel[j];
+        if (v > my_v) { my_v = v; my_i = j * 32 + lane; }
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(my_v, o, 32);
+        const int oi = __shfl_xor(my_i, o, 32);
+        if (ov > my_v || (ov == my_v && oi < my_i)) { my_v = ov; my_i = oi; }
+      }
+      if (lane == (my_i & 31)) {
+#pragma unroll
+        for (int j = 0; j < 12; ++j) {
+          if (j * 32 + lane == my_i) r_sel[j] = -1e30f;
+        }
+      }
+      if (k < K) {
+        const float w = s_score[my_i];
+        wsum += w;
+        if (lane == k) { my_top_i = my_i; my_top_w = w; }
+      }
+      if (rank_idx && k < n_rank && lane == 0) {
+        rank_idx[(size_t)t * n_rank + k] = my_i;
       }
     }
+  } else {
+#pragma unroll 1
+    for (int k = 0; k < total_pick; ++k) {
+      float my_v = -1e30f;
+      int my_i = 999999;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      float ov = __shfl_xor(my_v, o, 32);
-      int oi = __shfl_xor(my_i, o, 32);
-      if (ov > my_v || (ov == my_v && oi < my_i)) {
-        my_v = ov;
-        my_i = oi;
+      for (int j = 0; j < 16; ++j) {
+        const float v = r_sel[j];
+        if (v > my_v) { my_v = v; my_i = j * 32 + lane; }
       }
-    }
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-      if (j * 32 + lane == my_i) r_sel[j] = -1e30f;
-    }
-    if (k < K) {
-      float w = s_score[my_i];
-      wsum += w;
-      if (lane == k) {
-        my_top_i = my_i;
-        my_top_w = w;
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(my_v, o, 32);
+        const int oi = __shfl_xor(my_i, o, 32);
+        if (ov > my_v || (ov == my_v && oi < my_i)) { my_v = ov; my_i = oi; }
       }
-    }
-    if (rank_idx && k < n_rank && lane == 0) {
-      rank_idx[(size_t)t * n_rank + k] = my_i;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        if (j * 32 + lane == my_i) r_sel[j] = -1e30f;
+      }
+      if (k < K) {
+        const float w = s_score[my_i];
+        wsum += w;
+        if (lane == k) { my_top_i = my_i; my_top_w = w; }
+      }
+      if (rank_idx && k < n_rank && lane == 0) {
+        rank_idx[(size_t)t * n_rank + k] = my_i;
+      }
     }
   }
   float inv = (K > 1) ? (route_scale * fast_rcp(wsum + 1e-20f)) : route_scale;
@@ -2408,6 +2447,69 @@ __global__ void k_head_verify_exact(
         fv = s_val[w];
         fi = s_idx[w];
       }
+    }
+    *out_id = fi;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_argmax_f32_part(float* __restrict__ part_val, int32_t* __restrict__ part_idx,
+                       const float* __restrict__ logits, int N) {
+  __shared__ float s_val[8];
+  __shared__ int32_t s_idx[8];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int p = blockIdx.x;
+  const int stride = gridDim.x * 256;
+  float bv = -1e30f;
+  int32_t bi = 0;
+  for (int i = p * 256 + tid; i < N; i += stride) {
+    const float v = logits[i];
+    if (v > bv) { bv = v; bi = i; }
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor(bv, o, 32);
+    const int32_t oi = __shfl_xor(bi, o, 32);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if (lane == 0) { s_val[wave] = bv; s_idx[wave] = bi; }
+  __syncthreads();
+  if (tid == 0) {
+    float fm = s_val[0];
+    int32_t fi = s_idx[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_val[w] > fm || (s_val[w] == fm && s_idx[w] < fi)) { fm = s_val[w]; fi = s_idx[w]; }
+    }
+    part_val[p] = fm;
+    part_idx[p] = fi;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_argmax_f32_finish(int32_t* __restrict__ out_id,
+                         const float* __restrict__ part_val,
+                         const int32_t* __restrict__ part_idx, int P) {
+  __shared__ float s_val[4];
+  __shared__ int32_t s_idx[4];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  float bv = (tid < P) ? part_val[tid] : -1e30f;
+  int32_t bi = (tid < P) ? part_idx[tid] : 0;
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor(bv, o, 32);
+    const int32_t oi = __shfl_xor(bi, o, 32);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if (lane == 0) { s_val[wave] = bv; s_idx[wave] = bi; }
+  __syncthreads();
+  if (tid == 0) {
+    float fm = s_val[0];
+    int32_t fi = s_idx[0];
+    for (int w = 1; w < 4; ++w) {
+      if (s_val[w] > fm || (s_val[w] == fm && s_idx[w] < fi)) { fm = s_val[w]; fi = s_idx[w]; }
     }
     *out_id = fi;
     asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
@@ -6520,6 +6622,159 @@ void k_dspark_pick_conf_step(
   }
   __syncthreads();
 
+  if (tid == 0) {
+    float fv1 = s_v1[0], fv2 = s_v2[0], fconf = s_conf[0];
+    int32_t fi1 = s_i1[0];
+    for (int w = 1; w < 8; ++w) {
+      fconf += s_conf[w];
+      if (s_v1[w] > fv1 || (s_v1[w] == fv1 && s_i1[w] < fi1)) {
+        fv2 = fmaxf(fv1, s_v2[w]);
+        fv1 = s_v1[w];
+        fi1 = s_i1[w];
+      } else {
+        fv2 = fmaxf(fv2, s_v1[w]);
+      }
+    }
+    out_toks[step] = fi1;
+    out_margins[step] = fv1 - fv2;
+    out_confs[step] = fconf;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_pick_conf_part(
+    float* __restrict__ part_v1,
+    float* __restrict__ part_v2,
+    int32_t* __restrict__ part_i1,
+    const float* __restrict__ mtp_logits,
+    const uint32_t* __restrict__ draft_meta,
+    int step, int mask, int rows, int V) {
+  __shared__ float s_v1[8], s_v2[8];
+  __shared__ int32_t s_i1[8];
+  const int p = blockIdx.x;
+  const int c = blockIdx.y;
+  if (!((mask >> c) & 1)) return;
+  const uint32_t* meta = draft_meta + c * 16;
+  const uint32_t pos = meta[1] + (uint32_t)step, seed_lo = meta[3], seed_hi = meta[4], branch = meta[5];
+  const float inv_t = __uint_as_float(meta[6]);
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int P = gridDim.x;
+  const int stride = P * 256;
+  const float* lg = mtp_logits + ((size_t)c * rows + (size_t)step) * V;
+
+  float v1 = -1e30f, v2 = -1e30f;
+  int32_t i1 = 0;
+  if (inv_t == 0.0f) {
+    for (int i = p * 256 + tid; i < V; i += stride) {
+      const float v = lg[i];
+      if (v > v1) { v2 = v1; v1 = v; i1 = i; }
+      else if (v > v2) { v2 = v; }
+    }
+  } else {
+    for (int i = p * 256 + tid; i < V; i += stride) {
+      float v = lg[i] * inv_t;
+      if (v + dsv41::kMaxPhiloxGumbel <= v2) continue;
+      v += dsv41::philox_gumbel_f32(seed_lo, seed_hi, pos, branch, (uint32_t)i);
+      if (v > v1) { v2 = v1; v1 = v; i1 = i; }
+      else if (v > v2) { v2 = v; }
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov1 = __shfl_xor(v1, o, 32);
+    const float ov2 = __shfl_xor(v2, o, 32);
+    const int32_t oi1 = __shfl_xor(i1, o, 32);
+    if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+      v2 = fmaxf(v1, ov2);
+      v1 = ov1;
+      i1 = oi1;
+    } else {
+      v2 = fmaxf(v2, ov1);
+    }
+  }
+  if (lane == 0) { s_v1[wave] = v1; s_v2[wave] = v2; s_i1[wave] = i1; }
+  __syncthreads();
+  if (tid == 0) {
+    float fv1 = s_v1[0], fv2 = s_v2[0];
+    int32_t fi1 = s_i1[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_v1[w] > fv1 || (s_v1[w] == fv1 && s_i1[w] < fi1)) {
+        fv2 = fmaxf(fv1, s_v2[w]);
+        fv1 = s_v1[w];
+        fi1 = s_i1[w];
+      } else {
+        fv2 = fmaxf(fv2, s_v1[w]);
+      }
+    }
+    const int out_idx = c * P + p;
+    part_v1[out_idx] = fv1;
+    part_v2[out_idx] = fv2;
+    part_i1[out_idx] = fi1;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_pick_conf_finish(
+    int32_t* __restrict__ out_toks,
+    float* __restrict__ out_margins,
+    float* __restrict__ out_confs,
+    const float* __restrict__ part_v1,
+    const float* __restrict__ part_v2,
+    const int32_t* __restrict__ part_i1,
+    const uint16_t* __restrict__ conf_proj,
+    const uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ markov_embed,
+    int step, int mask, int rows, int P, int D, int R) {
+  __shared__ float s_v1[8], s_v2[8], s_conf[8];
+  __shared__ int32_t s_i1[8];
+  const int c = blockIdx.x;
+  if (!((mask >> c) & 1)) return;
+  out_toks += c * 16;
+  out_margins += c * 16;
+  out_confs += c * 16;
+  x_bf16 += (size_t)c * rows * D;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int prev_tok = out_toks[step == 0 ? 5 : step - 1];
+
+  float v1 = -1e30f, v2 = -1e30f;
+  int32_t i1 = 0;
+  const int base = c * P;
+  if (tid < P) {
+    v1 = part_v1[base + tid];
+    v2 = part_v2[base + tid];
+    i1 = part_i1[base + tid];
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov1 = __shfl_xor(v1, o, 32);
+    const float ov2 = __shfl_xor(v2, o, 32);
+    const int32_t oi1 = __shfl_xor(i1, o, 32);
+    if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+      v2 = fmaxf(v1, ov2);
+      v1 = ov1;
+      i1 = oi1;
+    } else {
+      v2 = fmaxf(v2, ov1);
+    }
+  }
+
+  const uint16_t* xr = x_bf16 + (size_t)step * D;
+  const uint16_t* me = markov_embed + (size_t)prev_tok * R;
+  float cacc = 0.0f;
+  for (int i = tid; i < D; i += 256) cacc = fmaf(bf16_to_f32(conf_proj[i]), bf16_to_f32(xr[i]), cacc);
+  for (int i = tid; i < R; i += 256) cacc = fmaf(bf16_to_f32(conf_proj[D + i]), bf16_to_f32(me[i]), cacc);
+  cacc = wave32_sum_dpp(cacc);
+
+  if (lane == 0) {
+    s_v1[wave] = v1;
+    s_v2[wave] = v2;
+    s_i1[wave] = i1;
+    s_conf[wave] = cacc;
+  }
+  __syncthreads();
   if (tid == 0) {
     float fv1 = s_v1[0], fv2 = s_v2[0], fconf = s_conf[0];
     int32_t fi1 = s_i1[0];

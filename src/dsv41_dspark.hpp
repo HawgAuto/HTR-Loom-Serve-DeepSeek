@@ -269,6 +269,10 @@ class Dsv41DSpark {
   bool use_markov_q4_v2_ = false;
   bool has_single_graph_ops_ = false;
   bool has_tree_graph_ops_ = false;
+  bool has_par_pick_conf_ = false;
+  htr::HrxBuffer b_pick_v1_;
+  htr::HrxBuffer b_pick_v2_;
+  htr::HrxBuffer b_pick_i1_;
   htr::HrxBuffer b_row_max_;       // F32  [5] highest logit after the Markov head, chat 0
   htr::HrxBuffer b_cand_;          // I32  [VOCAB_SIZE] tokens worth a look
   htr::HrxBuffer b_cand_count_;    // I32  [5]

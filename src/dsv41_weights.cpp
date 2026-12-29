@@ -1174,10 +1174,15 @@ void Dsv41Weights::load(const htr::HrxContext& ctx, const std::string& model_dir
         dlist.push_back(&w);
       }
     };
+    static const bool no_soa_engram = []() {
+      const char* e = std::getenv("DSV41_NO_SOA_ENGRAM");
+      return e && *e && std::atoi(e) != 0;
+    }();
     for (auto& lw : layers_) {
       push_if_ok(lw.wo_b);
       if (!no_soa_wqb && lw.wq_b.k4 == 16) push_if_ok(lw.wq_b);
       if (soa_dense_mode >= 2) push_if_ok(lw.sh_w2);
+      if (!no_soa_engram && lw.has_engram) push_if_ok(lw.eng_wkv);
       if (soa_dense_mode >= 3) {
         push_if_ok(lw.wq_a);
         push_if_ok(lw.wkv);

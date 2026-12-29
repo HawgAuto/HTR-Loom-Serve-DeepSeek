@@ -115,6 +115,7 @@ class Dsv41OpsHrx {
                                           const htr::HrxBuffer* pre_in_override = nullptr) const;
   bool has_mhc_post_comb6() const { return has_loom_mhc_comb6_; }
   bool has_mhc_post_comb6_bf16() const { return has_loom_mhc_comb6_bf16_; }
+  void invalidate_comp_kv_cache() const { ++comp_kv_epoch_; comp_kv_cache_buf_ = nullptr; }
 
   void mhc_pre_rmsnorm(const htr::HrxContext& ctx,
                        const htr::HrxBuffer& out_bf16,
@@ -498,6 +499,14 @@ class Dsv41OpsHrx {
   bool has_loom_mqa_v6_bf16_ = false;
   bool has_loom_comp_unpack_ = false;
   mutable htr::HrxBuffer comp_kv_bf16_buf_;
+  mutable uint64_t comp_kv_epoch_ = 1;
+  mutable hrx_buffer_t comp_kv_cache_buf_ = nullptr;
+  mutable size_t comp_kv_cache_off_ = 0;
+  mutable int comp_kv_cache_slots_ = 0;
+  mutable uint64_t comp_kv_cache_epoch_ = 0;
+  bool has_par_argmax_ = false;
+  mutable htr::HrxBuffer argmax_part_val_;
+  mutable htr::HrxBuffer argmax_part_idx_;
   bool has_loom_snapshot_carry_ring_ = false;
   bool has_loom_qkv_fused_ = false;
   bool has_idx_wmma_ = false;
