@@ -449,6 +449,10 @@ class Dsv41Engine {
   htr::HrxBuffer b_k3p_ssl_;
   htr::HrxBuffer b_k3p_stk_;
   htr::HrxBuffer b_k3p_ngrp_;
+  // 16 KiB host-mapped Hit/Miss split decode plan buffer (Wave 5B HBM overlap)
+  htr::HrxBuffer b_dec_hbm_plan_;
+  // 1.77 MiB device-only scratch_mid for Wave 5B HBM Pass B (avoids b_moe_mid_[22..23] vs b_moe_out_[24..25] arena alias!)
+  htr::HrxBuffer b_dec_hbm_mid_;
   htr::HrxBuffer b_k3p_sc_tok_ids_;
   htr::HrxBuffer b_k3p_sc_tok_off_;
   htr::HrxBuffer b_k3p_sc_tok_cnt_;

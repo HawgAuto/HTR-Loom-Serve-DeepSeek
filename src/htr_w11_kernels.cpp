@@ -3616,6 +3616,139 @@ void HtrW11Kernels::moe_routed_decode_k3p_w2(const htr::HrxContext& ctx,
                crefs, 3, &cc, sizeof(cc), 256u, 1u, 1u);
 }
 
+void HtrW11Kernels::moe_routed_decode_k3p_rht_x(const htr::HrxContext& ctx,
+                                                const htr::HrxBuffer& x_bf16,
+                                                const HtrW11MoeLayer& layer,
+                                                const htr::HrxBuffer& topk_ids_i32,
+                                                const htr::HrxBuffer& scratch_x_rot,
+                                                int T, int top_k,
+                                                bool skip_rht_x) const {
+  if (!has_moe_k3p_) throw std::runtime_error("moe_routed_decode_k3p_rht_x: k3p module not loaded");
+  if (T <= 0 || top_k <= 0) return;
+  const HtrW11MoePool& w13 = layer.w13;
+  if (w13.shared_layer_su) {
+    if (!skip_rht_x) {
+      rht128_bf16(ctx, scratch_x_rot, 0, x_bf16, 0, w13.su, 0, T, w13.N, /*out_f16=*/true);
+    }
+  } else {
+    hrx_buffer_ref_t rrefs[4] = {
+        x_bf16.ref(), topk_ids_i32.ref(), w13.su.ref(), scratch_x_rot.ref(),
+    };
+    MoeRhtPerExpConsts rc{w13.N, top_k};
+    ctx.dispatch(mod_moe_, "htr_w11_moe_rht128_per_expert_f16",
+                 static_cast<uint32_t>(w13.N / 128), static_cast<uint32_t>(top_k), static_cast<uint32_t>(T),
+                 rrefs, 4, &rc, sizeof(rc), 32u, 1u, 1u);
+  }
+}
+
+void HtrW11Kernels::moe_routed_decode_k3p_plan_w13(const htr::HrxContext& ctx,
+                                                   const HtrW11MoeLayer& layer,
+                                                   const htr::HrxBuffer& topk_ids_i32,
+                                                   const htr::HrxBuffer& scratch_x_rot,
+                                                   const htr::HrxBuffer& scratch_mid,
+                                                   const htr::HrxBuffer& scratch_h,
+                                                   const htr::HrxBuffer& plan_grp_e,
+                                                   const htr::HrxBuffer& plan_grp_off,
+                                                   const htr::HrxBuffer& plan_grp_cnt,
+                                                   const htr::HrxBuffer& plan_sorted_sl,
+                                                   const htr::HrxBuffer& plan_sorted_tk,
+                                                   const htr::HrxBuffer& plan_num_grp,
+                                                   uint32_t ng_host, int max_cnt,
+                                                   int T, int top_k,
+                                                   float swiglu_limit) const {
+  if (!has_moe_k3p_) throw std::runtime_error("moe_routed_decode_k3p_plan_w13: k3p module not loaded");
+  if (ng_host == 0 || T <= 0 || top_k <= 0) return;
+  const HtrW11MoePool& w13 = layer.w13;
+  const HtrW11MoePool& w2 = layer.w2;
+  const int32_t w13_x_per_slot = w13.shared_layer_su ? 0 : 1;
+  hrx_buffer_ref_t refs[12] = {
+      w13.qweight_pool.ref(), w13.meta.ref(), scratch_x_rot.ref(),
+      plan_grp_e.ref(), plan_grp_off.ref(), plan_grp_cnt.ref(),
+      plan_sorted_sl.ref(),
+      w13_x_per_slot ? plan_sorted_sl.ref() : plan_sorted_tk.ref(),
+      plan_num_grp.ref(),
+      w13.scales.ref(), w13.sv.ref(), scratch_mid.ref(),
+  };
+  MoeDedupConsts dc{w13.M, w13.N, w13_x_per_slot};
+  static const bool no_d8 = []() {
+    const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
+    return e && *e && std::atoi(e) != 0;
+  }();
+  if (!no_d8 && has_moe_k3p_d8_ && max_cnt >= 3) {
+    ctx.dispatch(mod_moe_k3p_d8_, "k3p_soa_moe_dedup8_k12",
+                 static_cast<uint32_t>(w13.M / 128), ng_host, 1u,
+                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  } else {
+    ctx.dispatch(mod_moe_k3p_, "k3p_soa_moe_dedup_k12",
+                 static_cast<uint32_t>(w13.M / 128), ng_host, 1u,
+                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  }
+  const uint32_t limit_bits = std::bit_cast<uint32_t>(swiglu_limit);
+  hrx_buffer_ref_t srefs[4] = {
+      scratch_mid.ref(), topk_ids_i32.ref(), w2.su.ref(), scratch_h.ref(),
+  };
+  MoeSwigluConsts sc{w2.N, top_k, limit_bits};
+  ctx.dispatch(mod_moe_, "htr_w11_moe_swiglu_rht128_f16",
+               static_cast<uint32_t>(((w2.N / 128) + 7) / 8),
+               static_cast<uint32_t>(top_k), static_cast<uint32_t>(T),
+               srefs, 4, &sc, sizeof(sc), 256u, 1u, 1u);
+}
+
+void HtrW11Kernels::moe_routed_decode_k3p_plan_w2(const htr::HrxContext& ctx,
+                                                  const HtrW11MoeLayer& layer,
+                                                  const htr::HrxBuffer& scratch_h,
+                                                  const htr::HrxBuffer& scratch_out,
+                                                  const htr::HrxBuffer& plan_grp_e,
+                                                  const htr::HrxBuffer& plan_grp_off,
+                                                  const htr::HrxBuffer& plan_grp_cnt,
+                                                  const htr::HrxBuffer& plan_sorted_sl,
+                                                  const htr::HrxBuffer& plan_num_grp,
+                                                  uint32_t ng_host, int max_cnt) const {
+  if (!has_moe_k3p_) throw std::runtime_error("moe_routed_decode_k3p_plan_w2: k3p module not loaded");
+  if (ng_host == 0) return;
+  const HtrW11MoePool& w2 = layer.w2;
+  const bool is_k16 = ((w2.k4_mask >> 16) & 1u) != 0u;
+  hrx_buffer_ref_t refs[12] = {
+      w2.qweight_pool.ref(), w2.meta.ref(), scratch_h.ref(),
+      plan_grp_e.ref(), plan_grp_off.ref(), plan_grp_cnt.ref(),
+      plan_sorted_sl.ref(), plan_sorted_sl.ref(), plan_num_grp.ref(),
+      w2.scales.ref(), w2.sv.ref(), scratch_out.ref(),
+  };
+  MoeDedupConsts dc{w2.M, w2.N, 1};
+  static const bool no_d8 = []() {
+    const char* e = std::getenv("DSV41_NO_K3P_DEDUP8");
+    return e && *e && std::atoi(e) != 0;
+  }();
+  if (!no_d8 && has_moe_k3p_d8_ && max_cnt >= 3) {
+    ctx.dispatch(mod_moe_k3p_d8_, is_k16 ? "k3p_soa_moe_dedup8_k16" : "k3p_soa_moe_dedup8_k12",
+                 static_cast<uint32_t>(w2.M / 128), ng_host, 1u,
+                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  } else {
+    ctx.dispatch(mod_moe_k3p_, is_k16 ? "k3p_soa_moe_dedup_k16" : "k3p_soa_moe_dedup_k12",
+                 static_cast<uint32_t>(w2.M / 128), ng_host, 1u,
+                 refs, 12, &dc, sizeof(dc), 256u, 1u, 1u);
+  }
+}
+
+void HtrW11Kernels::moe_routed_decode_k3p_combine(const htr::HrxContext& ctx,
+                                                  const htr::HrxBuffer& y_acc_f32,
+                                                  const HtrW11MoeLayer& layer,
+                                                  const htr::HrxBuffer& topk_wts_f32,
+                                                  const htr::HrxBuffer& scratch_out,
+                                                  int T, int top_k,
+                                                  float route_scale) const {
+  if (T <= 0 || top_k <= 0) return;
+  const HtrW11MoePool& w2 = layer.w2;
+  hrx_buffer_ref_t crefs[3] = {
+      scratch_out.ref(), topk_wts_f32.ref(), y_acc_f32.ref(),
+  };
+  MoeCombineConsts cc{w2.M, top_k, std::bit_cast<uint32_t>(route_scale)};
+  ctx.graph_lanes_end();
+  ctx.dispatch(mod_moe_, "htr_w11_moe_combine_acc_f32",
+               static_cast<uint32_t>(w2.M / 256), static_cast<uint32_t>(T), 1u,
+               crefs, 3, &cc, sizeof(cc), 256u, 1u, 1u);
+}
+
 void HtrW11Kernels::moe_k3p_prefill_groups(const htr::HrxContext& ctx,
                                            const HtrW11MoeLayer& layer,
                                            const htr::HrxBuffer& scratch_x_rot,

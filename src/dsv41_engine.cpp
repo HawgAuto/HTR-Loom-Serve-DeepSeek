@@ -1064,6 +1064,8 @@ void Dsv41Engine::alloc_runtime_buffers() {
     const size_t max_pairs = std::max<size_t>(T * K, 16384u);
     const size_t max_k3p_groups = std::max<size_t>(2048u, static_cast<size_t>(E) + max_pairs / 256u + 64u);
     b_k3p_grp_e_      = alloc(max_k3p_groups * sizeof(int32_t));
+    b_dec_hbm_plan_   = alloc(16384u);
+    b_dec_hbm_mid_    = alloc_dev(48u * static_cast<size_t>(K) * 2u * static_cast<size_t>(INTER) * sizeof(float));
     b_k3p_grp_off_    = alloc(max_k3p_groups * sizeof(int32_t));
     b_k3p_grp_cnt_    = alloc(max_k3p_groups * sizeof(int32_t));
     b_k3p_ssl_        = alloc(max_pairs * sizeof(int32_t));
@@ -6649,7 +6651,149 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       return;
     }
 
-    // Flush Shared Expert GPU work immediately so it executes IN PARALLEL with w13 NVMe DMA!
+    // Wave 5B: Hits-Before-Misses Decode GPU/NVMe Overlap!
+    // Check live completion: any miss that already landed during Shared Expert joins Pass A (Hits).
+    static const bool no_hbm = env_flag_enabled("DSV41_NO_HBM_OVERLAP");
+    uint8_t exp_ready[E] = {};
+    int n_hit_exp = 0;
+    int n_miss_exp = 0;
+    for (const auto& r : streaming_pinned_cur_) {
+      const int le = r.expert_id % E;
+      if (r.already_ready || expert_cache_.is_all_ready(r.slot_id)) {
+        exp_ready[le] = 1;
+        n_hit_exp++;
+      } else {
+        n_miss_exp++;
+      }
+    }
+    if (!no_hbm && n_miss_exp == 0) {
+      // Every miss already landed during Shared Expert — take zero-wait single pass!
+      htr_.moe_routed_decode_k3p_w13(*ctx_, b_x_, lw.moe, b_topk_idx_,
+                                     b_moe_xrot_, b_moe_mid_, b_moe_h_,
+                                     T, K, Config::SWIGLU_LIMIT, skip_rht_x);
+      htr_.moe_routed_decode_k3p_w2(*ctx_, b_ffn_acc_, lw.moe, b_topk_idx_, b_topk_w_,
+                                    b_moe_h_, b_moe_out_,
+                                    T, K, Config::ROUTED_SCALING_FACTOR);
+      streaming_pinned_prev_.swap(streaming_pinned_cur_);
+      streaming_pinned_cur_.clear();
+      return;
+    }
+
+    if (!no_hbm && n_hit_exp > 0 && b_dec_hbm_plan_.host_ptr() != nullptr) {
+      // Partition T*K <= 288 slots into disjoint Hit (Pass A) and Miss (Pass B) expert groups (<=8 toks/grp).
+      // Pass A runs ALL cached hit experts' w13 + SwiGLU + w2 on GPU IN PARALLEL with 2x NVMe DMA for misses!
+      const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
+      const int n_pairs = T * K;
+      int16_t e_head[E];
+      int16_t e_tail[E];
+      int16_t p_next[288];
+      for (int e = 0; e < E; ++e) { e_head[e] = -1; e_tail[e] = -1; }
+      int touched[E];
+      int n_touched = 0;
+      for (int s = 0; s < n_pairs; ++s) {
+        const int le = ids[s];
+        if (le < 0 || le >= E) continue;
+        p_next[s] = -1;
+        if (e_head[le] < 0) {
+          e_head[le] = static_cast<int16_t>(s);
+          e_tail[le] = static_cast<int16_t>(s);
+          touched[n_touched++] = le;
+        } else {
+          p_next[e_tail[le]] = static_cast<int16_t>(s);
+          e_tail[le] = static_cast<int16_t>(s);
+        }
+      }
+
+      // Slice 16 KiB host-mapped plan buffer: [0..8192) = Hit plan, [8192..16384) = Miss plan
+      constexpr size_t kArrBytes = 1280u; // 320 * int32 (> 288), 256-byte aligned
+      constexpr size_t kHalfOff  = 8192u;
+      auto* base = static_cast<uint8_t*>(b_dec_hbm_plan_.host_ptr());
+      auto fill_plan = [&](size_t base_off, uint8_t want_ready, uint32_t& out_ng, int& out_max_c) {
+        auto* ge   = reinterpret_cast<int32_t*>(base + base_off + 0u * kArrBytes);
+        auto* goff = reinterpret_cast<int32_t*>(base + base_off + 1u * kArrBytes);
+        auto* gcnt = reinterpret_cast<int32_t*>(base + base_off + 2u * kArrBytes);
+        auto* ssl  = reinterpret_cast<int32_t*>(base + base_off + 3u * kArrBytes);
+        auto* stk  = reinterpret_cast<int32_t*>(base + base_off + 4u * kArrBytes);
+        auto* ngrp = reinterpret_cast<int32_t*>(base + base_off + 5u * kArrBytes);
+        int ng = 0, cur = 0, max_c = 0;
+        for (int ti = 0; ti < n_touched; ++ti) {
+          const int le = touched[ti];
+          if (exp_ready[le] != want_ready) continue;
+          int s = e_head[le];
+          while (s >= 0) {
+            ge[ng] = le;
+            goff[ng] = cur;
+            int c = 0;
+            while (s >= 0 && c < 8) {
+              ssl[cur] = s;
+              stk[cur] = s / K;
+              cur++;
+              c++;
+              s = p_next[s];
+            }
+            gcnt[ng] = c;
+            if (c > max_c) max_c = c;
+            ng++;
+          }
+        }
+        *ngrp = ng;
+        out_ng = static_cast<uint32_t>(ng);
+        out_max_c = max_c;
+      };
+
+      uint32_t ng_hit = 0, ng_miss = 0;
+      int max_c_hit = 0, max_c_miss = 0;
+      fill_plan(0u,       1u, ng_hit,  max_c_hit);
+      fill_plan(kHalfOff, 0u, ng_miss, max_c_miss);
+
+      auto h_ge   = b_dec_hbm_plan_.alias_slice(0u * kArrBytes, kArrBytes);
+      auto h_goff = b_dec_hbm_plan_.alias_slice(1u * kArrBytes, kArrBytes);
+      auto h_gcnt = b_dec_hbm_plan_.alias_slice(2u * kArrBytes, kArrBytes);
+      auto h_ssl  = b_dec_hbm_plan_.alias_slice(3u * kArrBytes, kArrBytes);
+      auto h_stk  = b_dec_hbm_plan_.alias_slice(4u * kArrBytes, kArrBytes);
+      auto h_ng   = b_dec_hbm_plan_.alias_slice(5u * kArrBytes, 64u);
+
+      auto m_ge   = b_dec_hbm_plan_.alias_slice(kHalfOff + 0u * kArrBytes, kArrBytes);
+      auto m_goff = b_dec_hbm_plan_.alias_slice(kHalfOff + 1u * kArrBytes, kArrBytes);
+      auto m_gcnt = b_dec_hbm_plan_.alias_slice(kHalfOff + 2u * kArrBytes, kArrBytes);
+      auto m_ssl  = b_dec_hbm_plan_.alias_slice(kHalfOff + 3u * kArrBytes, kArrBytes);
+      auto m_stk  = b_dec_hbm_plan_.alias_slice(kHalfOff + 4u * kArrBytes, kArrBytes);
+      auto m_ng   = b_dec_hbm_plan_.alias_slice(kHalfOff + 5u * kArrBytes, 64u);
+
+      // PASS A (Hits — ZERO NVMe wait! Overlaps ~1.5 ms GPU compute with missed experts' NVMe DMA!)
+      htr_.moe_routed_decode_k3p_rht_x(*ctx_, b_x_, lw.moe, b_topk_idx_, b_moe_xrot_, T, K, skip_rht_x);
+      htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_topk_idx_, b_moe_xrot_, b_moe_mid_, b_moe_h_,
+                                          h_ge, h_goff, h_gcnt, h_ssl, h_stk, h_ng,
+                                          ng_hit, max_c_hit, T, K, Config::SWIGLU_LIMIT);
+      htr_.moe_routed_decode_k3p_plan_w2(*ctx_, lw.moe, b_moe_h_, b_moe_out_,
+                                         h_ge, h_goff, h_gcnt, h_ssl, h_ng,
+                                         ng_hit, max_c_hit);
+      ctx_->flush();
+
+      // PASS B (Misses — wait ONLY for missed experts; overlap miss w13 with miss w2 DMA!)
+      for (const auto& r : streaming_pinned_cur_) {
+        if (!exp_ready[r.expert_id % E]) expert_cache_.wait_gu_ready(r.slot_id);
+      }
+      htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_topk_idx_, b_moe_xrot_, b_dec_hbm_mid_, b_moe_h_,
+                                          m_ge, m_goff, m_gcnt, m_ssl, m_stk, m_ng,
+                                          ng_miss, max_c_miss, T, K, Config::SWIGLU_LIMIT);
+      ctx_->flush();
+      for (const auto& r : streaming_pinned_cur_) {
+        if (!exp_ready[r.expert_id % E]) expert_cache_.wait_all_ready(r.slot_id);
+      }
+      htr_.moe_routed_decode_k3p_plan_w2(*ctx_, lw.moe, b_moe_h_, b_moe_out_,
+                                         m_ge, m_goff, m_gcnt, m_ssl, m_ng,
+                                         ng_miss, max_c_miss);
+
+      // Single bit-exact k=0..top_k-1 combine into b_ffn_acc_
+      htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
+                                         T, K, Config::ROUTED_SCALING_FACTOR);
+      streaming_pinned_prev_.swap(streaming_pinned_cur_);
+      streaming_pinned_cur_.clear();
+      return;
+    }
+
+    // Fallback (all misses or DSV41_NO_HBM_OVERLAP=1): wait gu_ready -> w13 -> wait all_ready -> w2
     ctx_->flush();
     for (const auto& r : streaming_pinned_cur_) expert_cache_.wait_gu_ready(r.slot_id);
     htr_.moe_routed_decode_k3p_w13(*ctx_, b_x_, lw.moe, b_topk_idx_,

@@ -289,6 +289,49 @@ class HtrW11Kernels {
                                 int T, int top_k,
                                 float route_scale = 1.5f) const;
 
+  // Plan-driven subset K3P decode/verify primitives for Hits-Before-Misses GPU/NVMe overlap:
+  // Run cached hit experts (Pass A) on GPU in parallel with 2x NVMe DMA for missed experts (Pass B),
+  // then execute one identical k=0..top_k-1 combine (bit-exact with single-pass).
+  void moe_routed_decode_k3p_rht_x(const htr::HrxContext& ctx,
+                                   const htr::HrxBuffer& x_bf16,
+                                   const HtrW11MoeLayer& layer,
+                                   const htr::HrxBuffer& topk_ids_i32,
+                                   const htr::HrxBuffer& scratch_x_rot,
+                                   int T, int top_k,
+                                   bool skip_rht_x = false) const;
+  void moe_routed_decode_k3p_plan_w13(const htr::HrxContext& ctx,
+                                      const HtrW11MoeLayer& layer,
+                                      const htr::HrxBuffer& topk_ids_i32,
+                                      const htr::HrxBuffer& scratch_x_rot,
+                                      const htr::HrxBuffer& scratch_mid,
+                                      const htr::HrxBuffer& scratch_h,
+                                      const htr::HrxBuffer& plan_grp_e,
+                                      const htr::HrxBuffer& plan_grp_off,
+                                      const htr::HrxBuffer& plan_grp_cnt,
+                                      const htr::HrxBuffer& plan_sorted_sl,
+                                      const htr::HrxBuffer& plan_sorted_tk,
+                                      const htr::HrxBuffer& plan_num_grp,
+                                      uint32_t ng_host, int max_cnt,
+                                      int T, int top_k,
+                                      float swiglu_limit = 10.0f) const;
+  void moe_routed_decode_k3p_plan_w2(const htr::HrxContext& ctx,
+                                     const HtrW11MoeLayer& layer,
+                                     const htr::HrxBuffer& scratch_h,
+                                     const htr::HrxBuffer& scratch_out,
+                                     const htr::HrxBuffer& plan_grp_e,
+                                     const htr::HrxBuffer& plan_grp_off,
+                                     const htr::HrxBuffer& plan_grp_cnt,
+                                     const htr::HrxBuffer& plan_sorted_sl,
+                                     const htr::HrxBuffer& plan_num_grp,
+                                     uint32_t ng_host, int max_cnt) const;
+  void moe_routed_decode_k3p_combine(const htr::HrxContext& ctx,
+                                     const htr::HrxBuffer& y_acc_f32,
+                                     const HtrW11MoeLayer& layer,
+                                     const htr::HrxBuffer& topk_wts_f32,
+                                     const htr::HrxBuffer& scratch_out,
+                                     int T, int top_k,
+                                     float route_scale = 1.5f) const;
+
   // Streaming Layer-First K3P prefill on a caller-provided subset of expert groups (e.g. hits or a miss batch).
   // Caller runs rht128_bf16 once into scratch_x_rot, then invokes this for hits + each miss batch,
   // and finally calls moe_combine_bf16_to_f32() once for the whole chunk!
