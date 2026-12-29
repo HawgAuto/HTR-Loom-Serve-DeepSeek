@@ -317,8 +317,13 @@ struct GraphSetT {
   bool batch_attn = false;
   bool batch_comp = false;
   bool batch_moe_wmma = false;
+  bool streaming = false;
+  std::array<uint8_t, Config::NUM_LAYERS> stream_use_msu3_f16{};
   std::array<htr::HrxGraph, Config::NUM_LAYERS> pre_g;
   std::array<htr::HrxGraph, Config::NUM_LAYERS> post_g;
+  std::array<htr::HrxGraph, Config::NUM_LAYERS> stream_route_g;
+  std::array<htr::HrxGraph, Config::NUM_LAYERS> stream_sh_g;
+  std::array<htr::HrxGraph, Config::NUM_LAYERS> stream_tail_g;
   // 3 unbroken Super-Segment graphs with batched compressors (L00 | L01..L13 | L14..L39+head),
   // or 7-segment fallback when DSV41_NO_BATCH_COMP=1.
   std::array<htr::HrxGraph, 7> super_g;
@@ -1140,6 +1145,7 @@ void Dsv41Engine::alloc_runtime_buffers() {
     gs.layers = 0;
     gs.engram = false;
     gs.dspark = false;
+    gs.streaming = false;
   }
   aux.batch_graph_map.clear();
   aux.batch_graph_lru.clear();
@@ -1407,15 +1413,16 @@ void Dsv41Engine::ensure_graphs_slot0() {
   const int T = aux.pending_graph_t;
   aux.pending_graph_t = 1;
   if (T < 1 || T > kMaxVerifyGraphT) return;
-  // T>=2 HrxGraph capture requires GPU-planned dedup MoE (zero host syncs inside moe_routed_decode).
-  if (T >= 2 && !htr_.has_moe_dedup()) return;
+  // T>=2 non-streaming HrxGraph capture requires GPU-planned dedup MoE.
+  if (T >= 2 && !moe_streaming_ && !htr_.has_moe_dedup()) return;
 
   auto& gs = aux.verify_graphs[static_cast<size_t>(T)];
   const int n_layers = weights_.loaded_layers();
   const bool eng_on = engram_.ready();
   const bool dsp_on = dspark_ready();
   if (gs.ready && gs.layers == n_layers &&
-      gs.engram == eng_on && gs.dspark == dsp_on) {
+      gs.engram == eng_on && gs.dspark == dsp_on &&
+      gs.streaming == moe_streaming_) {
     return;
   }
 
@@ -1427,7 +1434,7 @@ void Dsv41Engine::ensure_graphs_slot0() {
   constexpr int K = Config::TOP_K;
 
   const bool use_fused_mhc = fused_mhc_enabled(ops_);
-  const bool lanes = T >= 9;  // makes these steps up to 6% faster, and shorter ones slightly slower
+  const bool lanes = !moe_streaming_ && (T >= 9);  // makes these steps up to 6% faster, and shorter ones slightly slower
   if (lanes && !aux.b_lane_sh_gate) {
     const size_t rows = static_cast<size_t>(kMaxVerifyGraphT);
     aux.b_lane_rlogits = ctx_->alloc_buffer(rows * E * sizeof(float), false, false);
@@ -1501,7 +1508,109 @@ void Dsv41Engine::ensure_graphs_slot0() {
       g.instantiate(ctx_->compute_queue());
     }
 
-    {
+    if (moe_streaming_) {
+      static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
+      const size_t x_f16_stride = static_cast<size_t>(T) * static_cast<size_t>(D) * 2u;
+      const bool use_msu3_f16 = !no_msu_f16 && htr_.has_multi_su_f16() && D == 5120 &&
+                                lw.moe.w13.shared_layer_su &&
+                                b_htr_sx_.size() >= 2u * x_f16_stride &&
+                                b_moe_xrot_.size() >= x_f16_stride;
+      gs.stream_use_msu3_f16[static_cast<size_t>(l)] = use_msu3_f16 ? 1u : 0u;
+
+      // Sub-graph A: wo_a + wo_b + post-attn mHC + ffn_norm + Router (stops cleanly for host router prefetch)
+      {
+        auto& g = gs.stream_route_g[static_cast<size_t>(l)];
+        g.begin(ctx_->gpu());
+        {
+          CaptureGuard cg(*ctx_, &g);
+          dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, T);
+          htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, T, true);
+          if (use_fused_mhc) {
+            ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+                                   b_mhc_pmix_, b_mhc_pss_,
+                                   b_sub_, b_h_, b_mhc_post_, b_mhc_comb_,
+                                   lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                   T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                                   /*sub_is_f32=*/false);
+          } else {
+            ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
+            ops_.mhc_mixes_part(*ctx_, b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_ffn_fn, T, D);
+            ops_.mhc_sinkhorn_finish(*ctx_, b_mhc_pre_, b_mhc_post_, b_mhc_comb_,
+                                     b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                     T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+          }
+          ops_.mhc_pre_rmsnorm(*ctx_, b_x_, b_h_, b_mhc_pre_next_, lw.ffn_norm, T, D, Config::RMS_EPS);
+          ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, T, E, D, false);
+          ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
+                           T, E, K, 0, /*route_scale=*/1.0f);
+        }
+        g.instantiate(ctx_->compute_queue());
+      }
+
+      // Sub-graph B: RHT128(x) + Shared Expert (overlaps with io_uring NVMe demand misses!)
+      {
+        auto& g = gs.stream_sh_g[static_cast<size_t>(l)];
+        g.begin(ctx_->gpu());
+        {
+          CaptureGuard cg(*ctx_, &g);
+          if (use_msu3_f16) {
+            htr_.rht128_multi_su_3_f16(*ctx_, b_x_, 0,
+                                       lw.sh_w1.su, b_htr_sx_, 0,
+                                       lw.sh_w3.su, b_htr_sx_, x_f16_stride,
+                                       lw.moe.w13.su, b_moe_xrot_, 0, T, D);
+            static const bool no_b1_sh_fus = env_flag_enabled("DSV41_NO_B1_FUSIONS");
+            if (!no_b1_sh_fus && T == 1 && htr_.has_b1_fusions() &&
+                lw.sh_w1.is_soa && lw.sh_w3.is_soa && lw.sh_w1.k4 == 20 && lw.sh_w3.k4 == 20) {
+              auto sx_w3 = b_htr_sx_.alias_slice(x_f16_stride, x_f16_stride);
+              htr_.b1_sh_w1w3_swiglu_rht128_f16(*ctx_, b_sh_mid_, b_htr_sx_, sx_w3,
+                                                lw.sh_w1, lw.sh_w3, lw.sh_w2.su, Config::SWIGLU_LIMIT);
+              htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, T, false);
+            } else {
+              htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
+              htr_.dense_linear_prequant_f16(*ctx_, b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+              ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
+              htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
+            }
+          } else {
+            htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
+            htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
+            ops_.swiglu_bf16(*ctx_, b_sh_mid_, b_sh_gate_, b_sh_up_, nullptr, T, INTER, Config::SWIGLU_LIMIT);
+            htr_.dense_linear(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, b_htr_sx_, b_logits_, T, false);
+          }
+        }
+        g.instantiate(ctx_->compute_queue());
+      }
+
+      // Sub-graph C: post-FFN mHC (+ final norm / lm_head / argmax on L39)
+      {
+        auto& g = gs.stream_tail_g[static_cast<size_t>(l)];
+        g.begin(ctx_->gpu());
+        {
+          CaptureGuard cg(*ctx_, &g);
+          if (fuse_next_attn) {
+            const auto& nlw = weights_.layer(l + 1);
+            ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
+                                   b_mhc_pmix_, b_mhc_pss_,
+                                   b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
+                                   nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
+                                   T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                                   /*sub_is_f32=*/true);
+          } else if (ops_.has_mhc_post_f32()) {
+            ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
+          } else {
+            ops_.f32_to_bf16(*ctx_, b_sub_, b_ffn_acc_, static_cast<size_t>(T) * D);
+            ops_.mhc_post(*ctx_, b_h_, b_sub_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
+          }
+          if (l == n_layers - 1 && weights_.head().valid()) {
+            ops_.mhc_pre_rmsnorm(*ctx_, b_final_x_, b_h_, b_mhc_pre_, weights_.final_norm(), T, D, Config::RMS_EPS);
+            htr_.dense_linear(*ctx_, b_logits_, 0, b_final_x_, 0, weights_.head(),
+                              b_htr_sx_, b_logits_, T, /*out_bf16=*/false);
+            ops_.argmax_f32(*ctx_, b_argmax_, b_logits_, Config::VOCAB_SIZE);
+          }
+        }
+        g.instantiate(ctx_->compute_queue());
+      }
+    } else {
       auto& g = gs.post_g[static_cast<size_t>(l)];
       g.begin(ctx_->gpu());
       {
@@ -1613,6 +1722,7 @@ void Dsv41Engine::ensure_graphs_slot0() {
   gs.layers = n_layers;
   gs.engram = eng_on;
   gs.dspark = dsp_on;
+  gs.streaming = moe_streaming_;
   if (T == 1) {
     graphs_ready_ = true;
     graph_pos_ = -1; // position-independent -> 0 recaptures across all positions
@@ -2115,7 +2225,18 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
   }
 
   if (use_g) {
-    aux.verify_graphs[static_cast<size_t>(T)].post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    auto& gs = aux.verify_graphs[static_cast<size_t>(T)];
+    if (moe_streaming_) {
+      gs.stream_route_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false);
+      gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
+                             /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
+                             /*use_prefill_groups=*/false);
+      gs.stream_tail_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    } else {
+      gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    }
   } else {
     if (do_prof) pr.attn += prof_ms(*ctx_, pt0);
     if (fuse_inv_rope_woa) {
@@ -2327,7 +2448,7 @@ void Dsv41Engine::forward_layer_range_slot(int slot, int l0, int l1, int T, int 
   for (int l = l0; l < l1; ++l) {
     forward_layer_slot(slot, l, T, start_pos, use_engram_l0, hook, skip_l20_comp_write);
   }
-  if (moe_streaming_) {
+  if (moe_streaming_ && (!use_engram_l0 || l1 == weights_.loaded_layers())) {
     const bool is_dec = (T <= 16) && (l1 == weights_.loaded_layers());
     finish_streaming_step(is_dec, T);
   }
@@ -2414,9 +2535,10 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
   }
 
   const int n_layers = weights_.loaded_layers();
+  const bool stream_g_ok = moe_streaming_ && !env_flag_enabled("DSV41_NO_STREAMING_GRAPH");
   const bool graph_t1 = (T == 1);
-  const bool graph_tv = (T >= 2 && T <= kMaxVerifyGraphT && all_logits && htr_.has_moe_dedup());
-  const bool use_graph_3seg = (opts_.use_graph && !hook && !aux.vl_active && slot >= 0 &&
+  const bool graph_tv = (T >= 2 && T <= kMaxVerifyGraphT && all_logits && (htr_.has_moe_dedup() || stream_g_ok));
+  const bool use_graph_3seg = ((opts_.use_graph || stream_g_ok) && !hook && !aux.vl_active && slot >= 0 &&
                                compute_logits && weights_.head().valid() &&
                                !LayerProf::get().enabled &&
                                (graph_t1 || graph_tv));
@@ -5186,8 +5308,9 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
   static const bool no_msu_f16 = env_flag_enabled("DSV41_NO_MULTI_SU_F16");
   const size_t x_f16_stride = static_cast<size_t>(total_T) * static_cast<size_t>(D) * 2u;
 
-  const bool use_vg = (opts_.use_graph && total_T >= 2 && total_T <= kMaxVerifyGraphT &&
-                       htr_.has_moe_dedup() && !LayerProf::get().enabled);
+  const bool stream_vg_ok = moe_streaming_ && !env_flag_enabled("DSV41_NO_STREAMING_GRAPH");
+  const bool use_vg = ((opts_.use_graph || stream_vg_ok) && total_T >= 2 && total_T <= kMaxVerifyGraphT &&
+                       (htr_.has_moe_dedup() || stream_vg_ok) && !LayerProf::get().enabled);
   if (use_vg) {
     aux.pending_graph_t = total_T;
     ensure_graphs_slot0();
@@ -5466,7 +5589,18 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
     }
 
     if (vg_ready) {
-      aux.verify_graphs[static_cast<size_t>(total_T)].post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      auto& gs = aux.verify_graphs[static_cast<size_t>(total_T)];
+      if (moe_streaming_) {
+        gs.stream_route_g[static_cast<size_t>(l)].launch(ctx_->stream());
+        prefetch_streaming_moe_after_router(l, total_T, /*is_prefill_chunk=*/false);
+        gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+        dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
+                               /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
+                               /*use_prefill_groups=*/false);
+        gs.stream_tail_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      } else {
+        gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      }
     } else {
       dispatch_woa8(htr_, *ctx_, b_oa_, b_attn_o_, lw, b_htr_sx_, b_logits_, total_T);
       htr_.dense_linear(*ctx_, b_sub_, 0, b_oa_, 0, lw.wo_b, b_htr_sx_, b_logits_, total_T, true);
@@ -5883,9 +6017,6 @@ void Dsv41Engine::prefill_slot_vl_from_prefix(int slot,
 
 void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_t* parents,
                                    const int32_t* depths, int T, float* out_logits_t) {
-  if (moe_streaming_) {
-    throw std::runtime_error("Dsv41Engine::verify_tree_slot: unsupported in MoE streaming mode (use linear verify_slot)");
-  }
   if (slot < 0 || slot >= max_seqs_ || T < 1 || T > 16) {
     throw std::runtime_error("Dsv41Engine::verify_tree_slot: requires valid slot and 1 <= T <= 16");
   }
@@ -6198,7 +6329,17 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
                      refs, 4, &rc, sizeof(rc), 32u, 1u, 1u);
     }
 
-    gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    if (moe_streaming_) {
+      gs.stream_route_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/false);
+      gs.stream_sh_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      dispatch_streaming_moe(l, T, /*skip_rht_x=*/(gs.stream_use_msu3_f16[static_cast<size_t>(l)] != 0),
+                             /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
+                             /*use_prefill_groups=*/false);
+      gs.stream_tail_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    } else {
+      gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
+    }
   };
 
   if (n_layers > 0) run_layer_tree(0);
@@ -6219,6 +6360,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
   }
   for (int l = 14; l < n_layers; ++l) run_layer_tree(l);
 
+  if (moe_streaming_) finish_streaming_step(true, T);
   ctx_->sync();
   if (out_logits_t) {
     std::memcpy(out_logits_t, b_logits_.host_ptr(),

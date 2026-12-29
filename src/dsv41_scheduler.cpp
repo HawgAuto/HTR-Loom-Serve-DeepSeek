@@ -1576,10 +1576,12 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
   if (use_crys_pf) {
     crys_res = global_crystal_drafter().draft(job->recent_toks.data(), job->recent_len);
   }
+  bool engram_prefetched = false;
   if (engram_draft_prefetch_enabled() && eng_.engram_ready()) {
     if (crys_res.n_mask > 0) {
       eng_.prefetch_engram_drafts(job->slot, job->next_tok, crys_res.tokens.data(), crys_res.n_mask);
       CrystalDraftTelemetry::get().engram_draft_prefetches.fetch_add(1, std::memory_order_relaxed);
+      engram_prefetched = true;
     } else if (job->sam) {
       std::vector<int32_t> pf_toks;
       int mlen = 0;
@@ -1587,6 +1589,7 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
       if (n_pf > 0) {
         eng_.prefetch_engram_drafts(job->slot, job->next_tok, pf_toks.data(), n_pf);
         CrystalDraftTelemetry::get().engram_draft_prefetches.fetch_add(1, std::memory_order_relaxed);
+        engram_prefetched = true;
       }
     }
   }
@@ -1605,6 +1608,17 @@ bool Dsv41Scheduler::run_tree_verify(const std::shared_ptr<Job>& job,
                             job->slot, job->next_tok, eng_.slot_pos(job->slot) - 1, K,
                             eng_.rope_freq(0), how, chain.data())) {
     return false;
+  }
+  if (!engram_prefetched && engram_draft_prefetch_enabled() && eng_.engram_ready()) {
+    int32_t chain_toks[5]{};
+    int n_ct = 0;
+    for (int d = 0; d < K; ++d) {
+      chain_toks[n_ct++] = chain[static_cast<size_t>(d)].id[0];
+    }
+    if (n_ct > 0) {
+      eng_.prefetch_engram_drafts(job->slot, job->next_tok, chain_toks, n_ct);
+      CrystalDraftTelemetry::get().engram_draft_prefetches.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   struct Frontier {
@@ -2434,7 +2448,11 @@ void Dsv41Scheduler::worker_loop() {
       }
       // Tier-3: DSpark-5 (WMMA Post-Markov Adaptive Tree T=6/T=8 default when B=1; linear fallback if budget=0)
       const int tree_bud = configured_tree_budget();
-      if (!did_spec && !eng_.moe_streaming() && k_tier >= 2 && room >= 2 && eng_.dspark_ready() &&
+      const bool allow_stream_tree = []() {
+        const char* v = std::getenv("DSV41_STREAMING_TREE");
+        return !(v && *v && std::atoi(v) == 0);
+      }();
+      if (!did_spec && (!eng_.moe_streaming() || allow_stream_tree) && k_tier >= 2 && room >= 2 && eng_.dspark_ready() &&
           tree_bud >= 2 &&
           (!job->is_prob() || dice_enabled())) {
         const int k_req = std::min(k_tier, room);
