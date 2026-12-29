@@ -319,14 +319,14 @@ class Dsv41Scheduler {
 
 // Measured time (ms) to check `rows` tokens in one step, all chats together. Not smooth: some kernels work in blocks of 8 or 16.
 inline float tree_verify_latency_ms(int rows, int chats = 1) {
-  static constexpr float kLatMs[17] = {37.5f, 37.5f, 48.0f, 54.8f, 61.0f, 66.7f, 71.8f, 76.0f, 80.5f,
-                                       94.0f, 99.0f, 107.0f, 112.0f, 116.0f, 120.0f, 126.5f, 128.4f};
-  const float ms = rows <= 16 ? kLatMs[std::max(rows, 1)] : kLatMs[16] + 6.0f * static_cast<float>(rows - 16);
+  static constexpr float kLatMs[17] = {36.3f, 36.3f, 43.2f, 48.0f, 52.5f, 57.2f, 61.8f, 66.4f, 71.0f,
+                                       76.0f, 81.0f, 86.0f, 91.0f, 96.0f, 101.0f, 106.0f, 111.0f};
+  const float ms = rows <= 16 ? kLatMs[std::max(rows, 1)] : kLatMs[16] + 5.0f * static_cast<float>(rows - 16);
   return ms + 4.5f * static_cast<float>(chats - 1);
 }
 
-// Measured time (ms) to draft three tokens for each chat, all chats together.
-inline float draft_latency_ms(int chats = 1) { return 6.8f + 2.0f * static_cast<float>(chats - 1); }
+// Measured time (ms) to draft tokens for each chat, all chats together.
+inline float draft_latency_ms(int chats = 1) { return 5.1f + 2.0f * static_cast<float>(chats - 1); }
 
 // True when checking one more drafted token would lower the expected tokens per second.
 // rows: tokens in the step so far; expected_tokens: how many of them should be kept; cand_p_hat: chance the next one is.
@@ -341,8 +341,8 @@ inline bool tree_shrink_dp_should_stop(int rows, int min_t, float expected_token
 // plus marginal NVMe miss stall driven by live EMA misses/tok (`ema_mpt`).
 inline float streaming_verify_latency_ms(int rows, float ema_mpt, float ms_per_miss = 0.85f) {
   static constexpr float kStreamLatMs[17] = {
-      41.1f, 41.1f, 54.0f, 65.1f, 71.6f, 78.0f, 84.3f, 92.6f, 101.0f,
-      109.5f, 117.5f, 125.0f, 132.5f, 140.0f, 147.5f, 155.0f, 162.5f};
+      40.4f, 40.4f, 52.4f, 59.1f, 65.8f, 71.9f, 77.9f, 84.0f, 90.2f,
+      96.4f, 102.6f, 108.8f, 115.0f, 121.2f, 127.4f, 133.6f, 139.8f};
   // Empirical expert-dedup growth factor u(T) from real routing traces (6.0 -> 9.8 -> 13.2 -> 16.1 -> 18.7 -> 21.4):
   static constexpr float kDedupScale[17] = {
       1.00f, 1.00f, 1.63f, 2.20f, 2.69f, 3.12f, 3.56f, 3.95f, 4.30f,
@@ -364,7 +364,7 @@ inline bool streaming_tree_shrink_dp_should_stop(int rows, int min_t, float expe
                                                  float cand_p_hat, float ema_mpt,
                                                  float ms_per_miss = 0.85f) {
   if (rows < min_t) return false;
-  constexpr float kDraftMs = 6.1f;
+  constexpr float kDraftMs = 5.0f;
   const float cur_rate = expected_tokens / (kDraftMs + streaming_verify_latency_ms(rows, ema_mpt, ms_per_miss));
   const float next_rate = (expected_tokens + cand_p_hat) /
                           (kDraftMs + streaming_verify_latency_ms(rows + 1, ema_mpt, ms_per_miss));

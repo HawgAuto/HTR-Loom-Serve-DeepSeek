@@ -132,7 +132,7 @@ $(BUILD)/htr_w11_moe_k3p_f16.hsaco: kernels/htr_w11_moe_k3p_f16.loom | $(BUILD)
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 # EXP-14 AlphaEvolve schedule (opt-in): dsv41_prefill (104 -> 80 VGPRs, 0 spills)
-EXP14_PREFILL ?= 0
+EXP14_PREFILL ?= 1
 ifeq ($(EXP14_PREFILL),1)
 DSV41_PREFILL_LOOM_ENV := LOOM_TARGET_VGPR_CEILING=64 LOOM_RA_WIDE_FIRST=1
 else
