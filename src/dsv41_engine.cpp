@@ -6813,7 +6813,9 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
   constexpr size_t kXBytes    = static_cast<size_t>(D) * sizeof(uint16_t);
   constexpr size_t kAccBytes  = static_cast<size_t>(D) * sizeof(float);
   constexpr size_t kCidsBytes = static_cast<size_t>(Config::INDEX_TOPK) * sizeof(int32_t);
-  const size_t kPerTokScratch = kRowBytes + kPreBytes + kPostBytes + kCombBytes + kXBytes + kAccBytes + kCidsBytes; // ~79.5 KiB/tok
+  const size_t kTopkIdxBytes = static_cast<size_t>(K) * sizeof(int32_t);
+  const size_t kTopkWBytes   = static_cast<size_t>(K) * sizeof(float);
+  const size_t kPerTokScratch = kRowBytes + kPreBytes + kPostBytes + kCombBytes + kXBytes + kAccBytes + kCidsBytes + kTopkIdxBytes + kTopkWBytes; // ~79.5 KiB/tok
 
   const int ub = std::min(max_t_, 2048);
   const int rem_total = T - prefix_len;
@@ -6852,6 +6854,8 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
   const size_t off_x    = align_up(off_comb + static_cast<size_t>(sb_max) * kCombBytes, 256u);
   const size_t off_acc  = align_up(off_x    + static_cast<size_t>(sb_max) * kXBytes, 256u);
   const size_t off_cids = align_up(off_acc  + static_cast<size_t>(sb_max) * kAccBytes, 256u);
+  const size_t off_tidx = align_up(off_cids + static_cast<size_t>(sb_max) * kCidsBytes, 256u);
+  const size_t off_tw   = align_up(off_tidx + static_cast<size_t>(sb_max) * kTopkIdxBytes, 256u);
 
   const auto& lw20 = weights_.layer(20);
   const int kv_src20 = Config::kv_source_idx(20);
@@ -6935,6 +6939,7 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
     auto lf_now = []() { return std::chrono::steady_clock::now(); };
     auto lf_ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
 
+    int cached_cids_pos = -1, cached_cids_tc = -1;
     // 1. Layer-First loop: ONE layer l = 0..19 at a time across ALL S tokens!
     for (int l = 0; l < 20; ++l) {
       if (cancelled && cancelled->load(std::memory_order_relaxed)) {
@@ -6964,22 +6969,25 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
           ctx_->copy_d2d(arena, off_pre + static_cast<size_t>(mc) * kPreBytes,
                          b_mhc_pre_, 0, static_cast<size_t>(tc) * kPreBytes);
         }
-        // Prepare causal cids for cr=2 if needed
+        // Prepare causal cids for cr=2 only when this layer uses cr=2 (and skip redundant CPU refills!)
+        const int cr_l = Config::compress_ratio(l);
         aux.prefill_cids_cr2_ready = false;
         aux.prefill_cids_cr1_ready = false;
         const int comp_len2 = (pos_mc + tc) / 2;
-        if (comp_len2 > 0 && comp_len2 <= Config::INDEX_TOPK && aux.b_prefill_cids_cr2.host_ptr()) {
-          ctx_->sync();
-          auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
-          for (int t = 0; t < tc; ++t) {
-            const int clen = std::min(comp_len2, (pos_mc + t + 1) / 2);
-            int32_t* row = cids + static_cast<size_t>(t) * comp_len2;
-            for (int j = 0; j < comp_len2; ++j) row[j] = (j < clen) ? j : -1;
+        if (cr_l == 2 && comp_len2 > 0 && comp_len2 <= Config::INDEX_TOPK && aux.b_prefill_cids_cr2.host_ptr()) {
+          if (cached_cids_pos != pos_mc || cached_cids_tc != tc) {
+            ctx_->sync();
+            auto* cids = static_cast<int32_t*>(aux.b_prefill_cids_cr2.host_ptr());
+            for (int t = 0; t < tc; ++t) {
+              const int clen = std::min(comp_len2, (pos_mc + t + 1) / 2);
+              int32_t* row = cids + static_cast<size_t>(t) * comp_len2;
+              for (int j = 0; j < comp_len2; ++j) row[j] = (j < clen) ? j : -1;
+            }
+            cached_cids_pos = pos_mc;
+            cached_cids_tc = tc;
           }
           aux.prefill_cids_cr2_ready = true;
         }
-
-        const int cr_l = Config::compress_ratio(l);
         const bool need_cids_save = (cr_l > 0 && comp_len2 > Config::INDEX_TOPK);
         if (need_cids_save && !Config::is_index_source(l)) {
           ctx_->copy_d2d(arena, off_cids + static_cast<size_t>(mc) * kCidsBytes,
@@ -7003,17 +7011,22 @@ bool Dsv41Engine::prefill_slot_streaming_layer_first(
                        static_cast<size_t>(tc) * kCombBytes);
         ctx_->copy_d2d(b_ffn_acc_, 0, arena, off_acc + static_cast<size_t>(mc) * kAccBytes,
                        static_cast<size_t>(tc) * kAccBytes);
-        htr_.rht128_bf16(*ctx_, b_moe_xrot_, 0, b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
-        ctx_->copy_d2d(b_moe_xrot_, 0, arena, off_x + static_cast<size_t>(mc) * kXBytes,
-                       static_cast<size_t>(tc) * kXBytes);
-        ctx_->sync();
-
-        std::memcpy(sb_topk_idx.data() + static_cast<size_t>(mc) * K,
-                    b_topk_idx_.host_ptr(), static_cast<size_t>(tc) * K * sizeof(int32_t));
-        std::memcpy(sb_topk_w.data() + static_cast<size_t>(mc) * K,
-                    b_topk_w_.host_ptr(), static_cast<size_t>(tc) * K * sizeof(float));
+        htr_.rht128_bf16(*ctx_, arena, off_x + static_cast<size_t>(mc) * kXBytes,
+                         b_x_, 0, lw.moe.w13.su, 0, tc, D, /*out_f16=*/true);
+        ctx_->copy_d2d(b_topk_idx_, 0, arena, off_tidx + static_cast<size_t>(mc) * kTopkIdxBytes,
+                       static_cast<size_t>(tc) * kTopkIdxBytes);
+        ctx_->copy_d2d(b_topk_w_, 0, arena, off_tw + static_cast<size_t>(mc) * kTopkWBytes,
+                       static_cast<size_t>(tc) * kTopkWBytes);
+        if (has_eng) ctx_->sync(); // Engram direct output buffer b_eng_in_ is reused by next mc!
       }
+      if (!has_eng) ctx_->sync();
       if (has_eng) engram_.set_direct_outputs(nullptr, 0, nullptr, 0);
+      std::memcpy(sb_topk_idx.data(),
+                  static_cast<const uint8_t*>(arena.host_ptr()) + off_tidx,
+                  static_cast<size_t>(S) * kTopkIdxBytes);
+      std::memcpy(sb_topk_w.data(),
+                  static_cast<const uint8_t*>(arena.host_ptr()) + off_tw,
+                  static_cast<size_t>(S) * kTopkWBytes);
 
       if (lf_prof) p_sub1_ms += lf_ms(t_s1_0, lf_now());
       // Sub-pass 2: Layer-First Routed MoE across ALL S tokens (each expert read <= ONCE!)
