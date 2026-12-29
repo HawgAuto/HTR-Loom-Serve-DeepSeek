@@ -173,7 +173,8 @@ class HtrW11Kernels {
 
 
   bool has_multi_su_f16() const { return has_multi_su_f16_; }
-  bool has_dual_soa_k16_t16() const { return has_dual_soa_k16_t16_; }
+  bool has_dual_soa_k16_t16() const { return has_dual_soa_k16_t16_ || has_dual_soa_k16_t16_ks4_; }
+  bool has_dual_soa_k20_t16_ks4() const { return has_dual_soa_k20_t16_ks4_; }
   void dual_dense_linear_prequant_f16(const htr::HrxContext& ctx,
                                       const htr::HrxBuffer& yA, size_t yA_off,
                                       const htr::HrxBuffer& xA_f16, size_t xA_off,
@@ -429,6 +430,8 @@ class HtrW11Kernels {
   bool has_soa_k16_t16_ks4_ = false;
   bool has_soa_k20_t16_ks4_ = false;
   bool has_dual_soa_k16_t16_ = false;
+  bool has_dual_soa_k16_t16_ks4_ = false;
+  bool has_dual_soa_k20_t16_ks4_ = false;
   bool has_woa8_soa_k12_t16_ = false;
   bool has_woa8_soa_t16_ = false;
   bool has_woa8_soa_pf_ = false;

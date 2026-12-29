@@ -7410,6 +7410,134 @@ DEF_BF16_GEMV_MT(7)
 DEF_BF16_GEMV_MT(8)
 #undef DEF_BF16_GEMV_MT
 
+// Wave 22C: Zero-mov VOPD v_dual_dot2acc_f32_bf16 + 2-way in-WG K-split for small-N BF16 GEMV
+// (DSpark router N=128,K=5120 & idx_w N=8,K=5120: +21% throughput, 0 spills, 0 scratch, cos=1.00000000)
+template <int IDX>
+__device__ __forceinline__ void bf16_vopd_dot8_mt(
+    float& a0, float& a1, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3);
+
+#define DEF_BF16_VOPD_SLOT(IDX, RA0, RA1, RX0, RX1, RX2, RX3) \
+template <> __device__ __forceinline__ void bf16_vopd_dot8_mt<IDX>( \
+    float& a0, float& a1, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, \
+    uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3) { \
+  asm volatile( \
+      "v_dual_dot2acc_f32_bf16 %0, %2, %3 :: v_dual_dot2acc_f32_bf16 %1, %4, %5\n\t" \
+      "v_dual_dot2acc_f32_bf16 %0, %6, %7 :: v_dual_dot2acc_f32_bf16 %1, %8, %9" \
+      : "+" RA0(a0), "+" RA1(a1) \
+      : "{v4}"(w0), RX0(x0), "{v5}"(w1), RX1(x1), \
+        "{v6}"(w2), RX2(x2), "{v7}"(w3), RX3(x3)); \
+}
+DEF_BF16_VOPD_SLOT(0, "{v0}",  "{v1}",  "{v8}",  "{v9}",  "{v10}", "{v11}")
+DEF_BF16_VOPD_SLOT(1, "{v2}",  "{v3}",  "{v24}", "{v25}", "{v26}", "{v27}")
+DEF_BF16_VOPD_SLOT(2, "{v12}", "{v13}", "{v28}", "{v29}", "{v30}", "{v31}")
+DEF_BF16_VOPD_SLOT(3, "{v14}", "{v15}", "{v32}", "{v33}", "{v34}", "{v35}")
+DEF_BF16_VOPD_SLOT(4, "{v16}", "{v17}", "{v36}", "{v37}", "{v38}", "{v39}")
+DEF_BF16_VOPD_SLOT(5, "{v18}", "{v19}", "{v40}", "{v41}", "{v42}", "{v43}")
+DEF_BF16_VOPD_SLOT(6, "{v20}", "{v21}", "{v44}", "{v45}", "{v46}", "{v47}")
+DEF_BF16_VOPD_SLOT(7, "{v22}", "{v23}", "{v48}", "{v49}", "{v50}", "{v51}")
+#undef DEF_BF16_VOPD_SLOT
+
+template <int NT>
+__device__ __forceinline__ void bf16_vopd_all_mt(float (&a0)[NT], float (&a1)[NT], u32x4 wv, const u32x4 (&xvs)[NT]) {
+  if constexpr (NT > 0) bf16_vopd_dot8_mt<0>(a0[0], a1[0], wv[0], wv[1], wv[2], wv[3], xvs[0][0], xvs[0][1], xvs[0][2], xvs[0][3]);
+  if constexpr (NT > 1) bf16_vopd_dot8_mt<1>(a0[1], a1[1], wv[0], wv[1], wv[2], wv[3], xvs[1][0], xvs[1][1], xvs[1][2], xvs[1][3]);
+  if constexpr (NT > 2) bf16_vopd_dot8_mt<2>(a0[2], a1[2], wv[0], wv[1], wv[2], wv[3], xvs[2][0], xvs[2][1], xvs[2][2], xvs[2][3]);
+  if constexpr (NT > 3) bf16_vopd_dot8_mt<3>(a0[3], a1[3], wv[0], wv[1], wv[2], wv[3], xvs[3][0], xvs[3][1], xvs[3][2], xvs[3][3]);
+  if constexpr (NT > 4) bf16_vopd_dot8_mt<4>(a0[4], a1[4], wv[0], wv[1], wv[2], wv[3], xvs[4][0], xvs[4][1], xvs[4][2], xvs[4][3]);
+  if constexpr (NT > 5) bf16_vopd_dot8_mt<5>(a0[5], a1[5], wv[0], wv[1], wv[2], wv[3], xvs[5][0], xvs[5][1], xvs[5][2], xvs[5][3]);
+  if constexpr (NT > 6) bf16_vopd_dot8_mt<6>(a0[6], a1[6], wv[0], wv[1], wv[2], wv[3], xvs[6][0], xvs[6][1], xvs[6][2], xvs[6][3]);
+  if constexpr (NT > 7) bf16_vopd_dot8_mt<7>(a0[7], a1[7], wv[0], wv[1], wv[2], wv[3], xvs[7][0], xvs[7][1], xvs[7][2], xvs[7][3]);
+}
+
+template <int NT>
+__device__ __forceinline__ void d_bf16_gemv_mt_ks2_f32_impl(
+    float* __restrict__ y_out,
+    const uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ w_bf16,
+    int N, int K) {
+  const int lane = threadIdx.x & 31;
+  const int kpart = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int row = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x));
+  if (row >= N) return;
+
+  const int nvec = K >> 3;
+  const int full_chunks = nvec >> 5;
+  const u32x4* wp_row = reinterpret_cast<const u32x4*>(w_bf16 + (size_t)row * K);
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+
+  float a0[NT], a1[NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+
+  const int half_c = full_chunks >> 1;
+  const int c_beg = (kpart == 0) ? 0 : half_c;
+  const int c_end = (kpart == 0) ? half_c : full_chunks;
+  if (c_beg < c_end) {
+    const int phase = (full_chunks >= 8) ? (row & 7) : ((full_chunks >= 4) ? (row & 3) : ((full_chunks >= 2) ? (row & 1) : 0));
+    auto cbase = [&](int c) -> int {
+      int v = c + phase;
+      if (v >= full_chunks) v -= full_chunks;
+      return v << 5;
+    };
+    int base = cbase(c_beg);
+    u32x4 wv = __builtin_nontemporal_load(wp_row + base + lane);
+#pragma unroll 1
+    for (int c = c_beg; c < c_end - 1; ++c) {
+      int nbase = cbase(c + 1);
+      u32x4 wv_n = __builtin_nontemporal_load(wp_row + nbase + lane);
+      u32x4 xvs[NT];
+#pragma unroll
+      for (int t = 0; t < NT; ++t) xvs[t] = (x4 + (size_t)t * nvec + base)[lane];
+      bf16_vopd_all_mt<NT>(a0, a1, wv, xvs);
+      base = nbase;
+      wv = wv_n;
+    }
+    u32x4 xvs[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) xvs[t] = (x4 + (size_t)t * nvec + base)[lane];
+    bf16_vopd_all_mt<NT>(a0, a1, wv, xvs);
+  }
+  if (kpart == 0) {
+    const int tail_start = full_chunks << 5;
+    if (tail_start + lane < nvec) {
+      u32x4 wv = __builtin_nontemporal_load(wp_row + tail_start + lane);
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        u32x4 xv = (x4 + (size_t)t * nvec + tail_start)[lane];
+        a0[t] = dot2_bf16(wv[0], xv[0], a0[t]); a1[t] = dot2_bf16(wv[1], xv[1], a1[t]);
+        a0[t] = dot2_bf16(wv[2], xv[2], a0[t]); a1[t] = dot2_bf16(wv[3], xv[3], a1[t]);
+      }
+    }
+  }
+  __shared__ float s_part[2][NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    float sum = wave32_sum_dpp(a0[t] + a1[t]);
+    if (lane == 0) s_part[kpart][t] = sum;
+  }
+  __syncthreads();
+  if (kpart == 0 && lane < NT) {
+    y_out[(size_t)lane * N + row] = s_part[0][lane] + s_part[1][lane];
+  }
+}
+
+#define DEF_BF16_GEMV_MT_KS2(NT_VAL) \
+extern "C" __global__ __launch_bounds__(64, 4) \
+void k_bf16_gemv_mt_##NT_VAL##_ks2_f32(void* __restrict__ y, const uint16_t* __restrict__ x, \
+                                       const uint16_t* __restrict__ w, int N, int K) { \
+  d_bf16_gemv_mt_ks2_f32_impl<NT_VAL>(reinterpret_cast<float*>(y), x, w, N, K); \
+}
+DEF_BF16_GEMV_MT_KS2(1)
+DEF_BF16_GEMV_MT_KS2(2)
+DEF_BF16_GEMV_MT_KS2(3)
+DEF_BF16_GEMV_MT_KS2(4)
+DEF_BF16_GEMV_MT_KS2(5)
+DEF_BF16_GEMV_MT_KS2(6)
+DEF_BF16_GEMV_MT_KS2(7)
+DEF_BF16_GEMV_MT_KS2(8)
+#undef DEF_BF16_GEMV_MT_KS2
+
 // ---------------------------------------------------------------------------
 // 19. Wave-3 Fused FP8 ActQuant Epilogues + ERNIE v24 Zero-Reread NT mHC
 //     Eliminates ~300 GPU kernel launches + DRAM round-trips per decode pass

@@ -1518,9 +1518,19 @@ void Dsv41Engine::ensure_graphs_slot0() {
     if (!no_msu_f16 && htr_.has_multi_su_f16() && D == 5120 &&
         b_htr_sx_.size() >= 2u * x_f16_stride) {
       htr_.rht128_multi_su_2_f16(*ctx_, b_x_, 0, llw.wq_a.su, b_htr_sx_, 0, llw.wkv.su, b_htr_sx_, x_f16_stride, T, D);
+      static const bool no_dual_qkv = env_flag_enabled("DSV41_NO_DUAL_QKV");
       if (!no_b1_fus && T == 1 && htr_.has_b1_fusions() &&
           llw.wq_a.is_soa && llw.wkv.is_soa && llw.wq_a.k4 == 20 && llw.wkv.k4 == 20) {
         auto sx_k = b_htr_sx_.alias_slice(x_f16_stride, x_f16_stride); htr_.b1_wqa_wkv_fused(*ctx_, b_qr_, b_kv_, b_htr_sx_, sx_k, llw.wq_a, llw.wkv);
+      } else if (!no_dual_qkv && T >= 2 && T <= 16 && htr_.has_dual_soa_k20_t16_ks4() &&
+                 llw.wq_a.is_soa && llw.wkv.is_soa && llw.wq_a.k4 == 20 && llw.wkv.k4 == 20 &&
+                 (llw.wq_a.M % 128) == 0 && (llw.wkv.M % 128) == 0) {
+        htr_.dual_dense_linear_prequant_f16(*ctx_, b_qr_, 0, b_htr_sx_, 0, llw.wq_a,
+                                            b_kv_, 0, b_htr_sx_, x_f16_stride, llw.wkv, T, true);
+        if (lanes) {
+          ctx_->graph_lanes_begin();
+          ctx_->graph_lane(0);
+        }
       } else {
         if (lanes) {
           ctx_->graph_lanes_begin();
@@ -1620,7 +1630,13 @@ void Dsv41Engine::ensure_graphs_slot0() {
                                                 lw.sh_w1, lw.sh_w3, lw.sh_w2.su, Config::SWIGLU_LIMIT);
               htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, b_sh_mid_, 0, lw.sh_w2, T, false);
             } else {
-              if (stream_lanes) {
+              static const bool no_dual_sh = env_flag_enabled("DSV41_NO_DUAL_SH");
+              if (!no_dual_sh && T >= 2 && T <= 16 && htr_.has_dual_soa_k20_t16_ks4() &&
+                  lw.sh_w1.is_soa && lw.sh_w3.is_soa && lw.sh_w1.k4 == 20 && lw.sh_w3.k4 == 20 &&
+                  (lw.sh_w1.M % 128) == 0 && (lw.sh_w3.M % 128) == 0) {
+                htr_.dual_dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1,
+                                                    b_sh_up_, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+              } else if (stream_lanes) {
                 ctx_->graph_lanes_begin();
                 ctx_->graph_lane(0);
                 htr_.dense_linear_prequant_f16(*ctx_, b_sh_gate_, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
@@ -1743,12 +1759,20 @@ void Dsv41Engine::ensure_graphs_slot0() {
                                               lw.sh_w1, lw.sh_w3, lw.sh_w2.su, Config::SWIGLU_LIMIT);
             htr_.dense_linear_prequant_f16(*ctx_, b_ffn_acc_, 0, sh_mid, 0, lw.sh_w2, T, false);
           } else {
-            htr_.dense_linear_prequant_f16(*ctx_, sh_gate, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
-            ctx_->graph_lane(2);
-            if (side_by_side) htr_.swap_partial();
-            htr_.dense_linear_prequant_f16(*ctx_, sh_up, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
-            if (side_by_side) htr_.swap_partial();
-            ctx_->graph_lane(3, {1, 2});
+            static const bool no_dual_sh_ns = env_flag_enabled("DSV41_NO_DUAL_SH");
+            if (!no_dual_sh_ns && T >= 2 && T <= 16 && htr_.has_dual_soa_k20_t16_ks4() &&
+                lw.sh_w1.is_soa && lw.sh_w3.is_soa && lw.sh_w1.k4 == 20 && lw.sh_w3.k4 == 20 &&
+                (lw.sh_w1.M % 128) == 0 && (lw.sh_w3.M % 128) == 0) {
+              htr_.dual_dense_linear_prequant_f16(*ctx_, sh_gate, 0, b_htr_sx_, 0, lw.sh_w1,
+                                                  sh_up, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+            } else {
+              htr_.dense_linear_prequant_f16(*ctx_, sh_gate, 0, b_htr_sx_, 0, lw.sh_w1, T, false);
+              ctx_->graph_lane(2);
+              if (side_by_side) htr_.swap_partial();
+              htr_.dense_linear_prequant_f16(*ctx_, sh_up, 0, b_htr_sx_, x_f16_stride, lw.sh_w3, T, false);
+              if (side_by_side) htr_.swap_partial();
+              ctx_->graph_lane(3, {1, 2});
+            }
             static const bool no_swiglu_rht_p = env_flag_enabled("DSV41_NO_SWIGLU_RHT");
             if (!no_swiglu_rht_p && htr_.has_swiglu_rht128_f16() && T < 128 &&
                 lw.sh_w2.is_soa && (lw.sh_w2.k4 == 20 || lw.sh_w2.k4 == 16)) {

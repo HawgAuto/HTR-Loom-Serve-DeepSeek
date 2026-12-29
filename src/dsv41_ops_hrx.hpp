@@ -507,6 +507,7 @@ class Dsv41OpsHrx {
   bool has_idx_bmw_ = false;
   bool has_bf16_wmma128_ = false;
   bool has_bf16_mt_ = false;
+  bool has_bf16_mt_ks2_ = false;
   bool has_k3p_ssl_swiglu_ = false;
   bool force_bf16_wmma64_ = false;
   htr::HrxModule mod_;

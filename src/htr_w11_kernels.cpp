@@ -612,6 +612,8 @@ void HtrW11Kernels::init(const htr::HrxContext& ctx,
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k16_ks4"); has_soa_k16_t16_ks4_ = true; } catch (...) { has_soa_k16_t16_ks4_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_qraw_wmma_t16_soa_k20_ks4"); has_soa_k20_t16_ks4_ = true; } catch (...) { has_soa_k20_t16_ks4_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_dual_qraw_wmma_t16_soa_k16"); has_dual_soa_k16_t16_ = true; } catch (...) { has_dual_soa_k16_t16_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_dual_qraw_wmma_t16_soa_k16_ks4"); has_dual_soa_k16_t16_ks4_ = true; } catch (...) { has_dual_soa_k16_t16_ks4_ = false; }
+  try { (void)mod_dense_.get_export("htr_w11_dual_qraw_wmma_t16_soa_k20_ks4"); has_dual_soa_k20_t16_ks4_ = true; } catch (...) { has_dual_soa_k20_t16_ks4_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k12"); has_woa8_soa_k12_t16_ = true; } catch (...) { has_woa8_soa_k12_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t16_soa_k16"); has_woa8_soa_t16_ = true; } catch (...) { has_woa8_soa_t16_ = false; }
   try { (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t128_iu8_soa_k16"); (void)mod_dense_.get_export("htr_w11_woa8_qraw_wmma_t256_iu8_soa_k16"); has_woa8_soa_pf_ = true; } catch (...) { has_woa8_soa_pf_ = false; }
@@ -2512,10 +2514,23 @@ void HtrW11Kernels::dual_dense_linear_prequant_f16(const htr::HrxContext& ctx,
         wA.qweight.ref(), xA_f16.ref(txA), wA.scales.ref(), wA.sv.ref(), yA.ref(tyA),
         wB.qweight.ref(), xB_f16.ref(txB), wB.scales.ref(), wB.sv.ref(), yB.ref(tyB),
     };
+    static const bool no_dual_ks4 = []() {
+      const char* e = std::getenv("DSV41_NO_DUAL_KS4");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    const char* sym = "htr_w11_dual_qraw_wmma_t16_soa_k16";
+    uint32_t wg_sz = 256u;
+    if (wA.k4 == 20 && wB.k4 == 20 && has_dual_soa_k20_t16_ks4_) {
+      sym = "htr_w11_dual_qraw_wmma_t16_soa_k20_ks4";
+      wg_sz = 1024u;
+    } else if (!no_dual_ks4 && wA.k4 == 16 && wB.k4 == 16 && has_dual_soa_k16_t16_ks4_) {
+      sym = "htr_w11_dual_qraw_wmma_t16_soa_k16_ks4";
+      wg_sz = 1024u;
+    }
     DualT16C dc{tc, wA.M, wB.M, wA.N, out_bf16 ? 1 : 0, wA.M / 128};
-    ctx.dispatch(mod_dense_, "htr_w11_dual_qraw_wmma_t16_soa_k16",
+    ctx.dispatch(mod_dense_, sym,
                  1u, static_cast<uint32_t>((wA.M + wB.M) / 128), 1u,
-                 rf, 10, &dc, sizeof(dc), 256u, 1u, 1u);
+                 rf, 10, &dc, sizeof(dc), wg_sz, 1u, 1u);
   }
 }
 

@@ -81,6 +81,12 @@ inline constexpr const char* kSymBf16GemvMtF32[8] = {
     "k_bf16_gemv_mt_5_f32", "k_bf16_gemv_mt_6_f32",
     "k_bf16_gemv_mt_7_f32", "k_bf16_gemv_mt_8_f32",
 };
+inline constexpr const char* kSymBf16GemvMtKs2F32[8] = {
+    "k_bf16_gemv_mt_1_ks2_f32", "k_bf16_gemv_mt_2_ks2_f32",
+    "k_bf16_gemv_mt_3_ks2_f32", "k_bf16_gemv_mt_4_ks2_f32",
+    "k_bf16_gemv_mt_5_ks2_f32", "k_bf16_gemv_mt_6_ks2_f32",
+    "k_bf16_gemv_mt_7_ks2_f32", "k_bf16_gemv_mt_8_ks2_f32",
+};
 inline constexpr const char* kSymMhcMixesPartBf16          = "k_mhc_mixes_part_bf16";
 inline constexpr const char* kSymMhcMixesPrefillF32        = "k_mhc_mixes_prefill_f32";
 inline constexpr const char* kSymMhcPostF32                = "k_mhc_post_f32";
@@ -318,6 +324,13 @@ void Dsv41OpsHrx::init(const htr::HrxContext& ctx, const std::string& hsaco_path
       break;
     }
   }
+  has_bf16_mt_ks2_ = true;
+  for (int i = 0; i < 8; ++i) {
+    if (!has_export(mod_, kSymBf16GemvMtKs2F32[i])) {
+      has_bf16_mt_ks2_ = false;
+      break;
+    }
+  }
 
   dummy_buf_ = ctx.alloc_buffer(4096, true, true);
   std::memset(dummy_buf_.host_ptr(), 0, 4096);
@@ -342,6 +355,13 @@ void Dsv41OpsHrx::bf16_linear(const htr::HrxContext& ctx,
   hrx_buffer_ref_t refs[3] = {y.ref(y_off), x_bf16.ref(x_off), w_bf16.ref(w_off)};
   if (!no_bf16_opt && T >= 1 && T <= 8 && (K & 7) == 0 && (has_bf16_mt_ || T == 1)) {
     struct __attribute__((packed)) C { int32_t N, K; } c{N, K};
+    static const bool no_bf16_ks2 = (std::getenv("DSV41_NO_BF16_KS2") != nullptr);
+    if (!out_bf16 && has_bf16_mt_ks2_ && !no_bf16_ks2 && N <= 128 && K >= 2048) {
+      ctx.dispatch(mod_, kSymBf16GemvMtKs2F32[T - 1],
+                   static_cast<uint32_t>(N), 1, 1,
+                   refs, 3, &c, sizeof(c), 64u, 1, 1);
+      return;
+    }
     const int wpg = (N <= 512) ? 2 : 8;
     const char* sym = has_bf16_mt_
         ? (out_bf16 ? kSymBf16GemvMtBf16[T - 1] : kSymBf16GemvMtF32[T - 1])
