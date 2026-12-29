@@ -1570,7 +1570,7 @@ void Dsv41OpsHrx::k3p_scatter_add_bf16_to_f32(const htr::HrxContext& ctx,
   struct __attribute__((packed)) C { int32_t n_toks, D; float scale; } c{n_toks, D, scale};
   ctx.dispatch(mod_, "dsv41_k3p_scatter_add_bf16_to_f32",
                static_cast<uint32_t>(n_toks), 1u, 1u,
-               refs, 7, &c, sizeof(c), 256u, 1u, 1u);
+               refs, 7, &c, sizeof(c), 128u, 1u, 1u);
 }
 
 void Dsv41OpsHrx::f32_to_bf16(const htr::HrxContext& ctx,

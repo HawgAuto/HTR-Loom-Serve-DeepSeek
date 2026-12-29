@@ -11255,28 +11255,35 @@ void dsv41_k3p_scatter_add_bf16_to_f32(
   float* __restrict__ yrow = dst_f32 + static_cast<size_t>(tok) * static_cast<size_t>(D);
   if ((D & 7) == 0) {
     const int n8 = D >> 3;
-    for (int i8 = static_cast<int>(threadIdx.x); i8 < n8; i8 += 256) {
+    const int stride = static_cast<int>(blockDim.x);
+    for (int i8 = static_cast<int>(threadIdx.x); i8 < n8; i8 += stride) {
       const int d = i8 << 3;
       float4 a0 = *reinterpret_cast<const float4*>(yrow + d);
       float4 a1 = *reinterpret_cast<const float4*>(yrow + d + 4);
       for (int j = 0; j < cnt; ++j) {
         const int p = pair_idx[off + j];
         const float w = pair_w[off + j] * scale;
-        const uint4 raw = *reinterpret_cast<const uint4*>(src_bf16 + static_cast<size_t>(p) * static_cast<size_t>(D) + d);
-        a0.x += w * __uint_as_float((raw.x & 0xFFFFu) << 16);
-        a0.y += w * __uint_as_float(raw.x & 0xFFFF0000u);
-        a0.z += w * __uint_as_float((raw.y & 0xFFFFu) << 16);
-        a0.w += w * __uint_as_float(raw.y & 0xFFFF0000u);
-        a1.x += w * __uint_as_float((raw.z & 0xFFFFu) << 16);
-        a1.y += w * __uint_as_float(raw.z & 0xFFFF0000u);
-        a1.z += w * __uint_as_float((raw.w & 0xFFFFu) << 16);
-        a1.w += w * __uint_as_float(raw.w & 0xFFFF0000u);
+        const uint32_t* sp = reinterpret_cast<const uint32_t*>(
+            src_bf16 + static_cast<size_t>(p) * static_cast<size_t>(D) + d);
+        const uint32_t r0 = __builtin_nontemporal_load(sp + 0);
+        const uint32_t r1 = __builtin_nontemporal_load(sp + 1);
+        const uint32_t r2 = __builtin_nontemporal_load(sp + 2);
+        const uint32_t r3 = __builtin_nontemporal_load(sp + 3);
+        a0.x += w * __uint_as_float((r0 & 0xFFFFu) << 16);
+        a0.y += w * __uint_as_float(r0 & 0xFFFF0000u);
+        a0.z += w * __uint_as_float((r1 & 0xFFFFu) << 16);
+        a0.w += w * __uint_as_float(r1 & 0xFFFF0000u);
+        a1.x += w * __uint_as_float((r2 & 0xFFFFu) << 16);
+        a1.y += w * __uint_as_float(r2 & 0xFFFF0000u);
+        a1.z += w * __uint_as_float((r3 & 0xFFFFu) << 16);
+        a1.w += w * __uint_as_float(r3 & 0xFFFF0000u);
       }
       *reinterpret_cast<float4*>(yrow + d) = a0;
       *reinterpret_cast<float4*>(yrow + d + 4) = a1;
     }
   } else {
-    for (int d = static_cast<int>(threadIdx.x); d < D; d += 256) {
+    const int stride = static_cast<int>(blockDim.x);
+    for (int d = static_cast<int>(threadIdx.x); d < D; d += stride) {
       float acc = yrow[d];
       for (int j = 0; j < cnt; ++j) {
         const int p = pair_idx[off + j];
