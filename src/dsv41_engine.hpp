@@ -45,7 +45,7 @@ struct Dsv41EngineOptions {
   std::string moe_streaming_mode = "auto"; // "auto" | "on" | "off"
   double expert_cache_gb = 0.0;            // 0 = auto (MemAvailable - headroom_gb)
   double headroom_gb = 6.0;                // host OS + scratch safety headroom (GiB)
-  float pool_a_frac = 0.60f;               // Pool A (K3/K3, 25 layers) fraction of expert cache bytes
+  float pool_a_frac = 0.58f;               // Pool A (K3/K3, 25 layers) fraction of expert cache bytes
   std::vector<std::string> packed_dirs;    // --packed-dirs (1..8 stripe dirs containing k3p_index.bin)
   int io_qd = 64;                          // io_uring queue depth for HtrExpertCache
   std::string load_hot_experts;            // optional preload hot-expert list on boot
@@ -235,7 +235,7 @@ class Dsv41Engine {
   Dsv41DSpark* dspark_raw() { return dspark_.get(); }
   bool npu_shared_ready() const;
   void npu_touch() const;  // a request arrived: start waking the NPU (any thread)
-  bool graph_enabled() const { return opts_.use_graph; }
+  bool graph_enabled() const { return opts_.use_graph || (moe_streaming_ && !std::getenv("DSV41_NO_STREAMING_GRAPH")); }
   bool moe_streaming() const { return moe_streaming_; }
   HtrExpertCache* expert_cache() { return moe_streaming_ ? &expert_cache_ : nullptr; }
   const HtrExpertCache* expert_cache() const { return moe_streaming_ ? &expert_cache_ : nullptr; }

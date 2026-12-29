@@ -93,7 +93,7 @@ void print_usage(const char* prog) {
       "       --moe-streaming MODE   MoE streaming mode: auto | on | off (default: auto)\n"
       "       --expert-cache-gb F    Expert UMA cache budget in GiB (default: 0 = auto MemAvailable - headroom)\n"
       "       --headroom-gb F        Host OS + scratch UMA headroom in GiB (default: 6.0)\n"
-      "       --pool-a-frac F        Pool A (K3/K3, 25L) byte share of expert cache (default: 0.60)\n"
+      "       --pool-a-frac F        Pool A (K3/K3, 25L) byte share of expert cache (default: 0.58)\n"
       "       --packed-dirs D0,D1    Comma-separated 1..8 stripe dirs created by dsv41-repack-htr\n"
       "       --io-qd N              io_uring O_DIRECT queue depth (default: 64)\n"
       "       --load-hot-experts P   Preload saved hot-expert list on startup\n"
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
   opts.max_seqs = 2;
   opts.max_seq_len = 1048576;
   opts.max_prefill_t = 11264;
-  opts.super_chunk_t = 16384;
+  opts.super_chunk_t = 32768;
   opts.engram_lru_mib = 2048;
   opts.dspark_k = 5;
   opts.vision_max_tokens = 1024;

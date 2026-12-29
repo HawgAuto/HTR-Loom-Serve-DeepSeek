@@ -2361,7 +2361,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                          T, E, K, 0, /*route_scale=*/1.0f);
       }
 
-      if (routing_trace_cb_) {
+      if (routing_trace_cb_ && !(moe_streaming_ && !stop_before_moe && T <= 48)) {
         ctx_->sync();
         std::vector<int32_t> rt_tmp(static_cast<size_t>(T) * K);
         ctx_->copy_d2h(b_topk_idx_, 0, rt_tmp.data(), rt_tmp.size() * sizeof(int32_t));
@@ -2382,8 +2382,12 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
           ops_.can_mhc_post_mixes_pre_chunked(T, D, weights_.layer(l + 1).hc_attn_fn);
       static const bool no_sh_w2_bf16 = env_flag_enabled("DSV41_NO_COMB6_BF16");
       sh_w2_bf16 = want_mhc_comb6 && !no_sh_w2_bf16 && ops_.has_mhc_post_comb6_bf16();
+      static const int pf_demote_t = []() {
+        const char* e = std::getenv("DSV41_PREFILL_DEMOTE_T");
+        return (e && *e) ? std::max(1, std::atoi(e)) : 128;
+      }();
       if (moe_streaming_ && !stop_before_moe && T <= 48) {
-        prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/(T > 16));
+        prefetch_streaming_moe_after_router(l, T, /*is_prefill_chunk=*/(T > pf_demote_t));
       }
       htr_.dense_linear(*ctx_, b_sh_gate_, 0, b_x_, 0, lw.sh_w1, b_htr_sx_, b_logits_, T, false);
       htr_.dense_linear(*ctx_, b_sh_up_, 0, b_x_, 0, lw.sh_w3, b_htr_sx_, b_logits_, T, false);
@@ -2394,7 +2398,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       if (stop_before_moe) return;
       bool moe_skipped_comb = false;
       if (moe_streaming_) {
-        dispatch_streaming_moe(l, T, /*skip_rht_x=*/false, /*is_prefill_chunk=*/(T > 16),
+        dispatch_streaming_moe(l, T, /*skip_rht_x=*/false, /*is_prefill_chunk=*/(T > pf_demote_t),
                                /*overwrite_y=*/false, /*use_prefill_groups=*/(T > 48));
       } else if (T <= dedup_max_t) {
         htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
@@ -3763,7 +3767,11 @@ void Dsv41Engine::forward_shared(const std::vector<SharedSeq>& seqs, int total_T
 
       if (do_prof) pr.shared += prof_ms(*ctx_, pt0);
       if (moe_streaming_) {
-        dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/false, /*is_prefill_chunk=*/(total_T > 16),
+        static const int pf_demote_t_b = []() {
+          const char* e = std::getenv("DSV41_PREFILL_DEMOTE_T");
+          return (e && *e) ? std::max(1, std::atoi(e)) : 128;
+        }();
+        dispatch_streaming_moe(l, total_T, /*skip_rht_x=*/false, /*is_prefill_chunk=*/(total_T > pf_demote_t_b),
                                /*overwrite_y=*/false, /*use_prefill_groups=*/(total_T > 48));
       } else if (total_T <= dedup_max_t_b) {
         htr_.moe_routed_decode(*ctx_, b_ffn_acc_, b_x_, lw.moe, b_topk_idx_, b_topk_w_,
@@ -6546,6 +6554,7 @@ void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_pref
 
   ctx_->sync();
   const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
+  if (routing_trace_cb_) routing_trace_cb_(l, T, ids);
   const int n_pairs = T * K;
   if (T <= 16 && crystal_prefetch_.loaded()) {
     const bool nvme_idle = (ema_moe_misses_per_tok_ < 12.0f) && expert_cache_.demand_nvme_idle();
@@ -6688,7 +6697,9 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
 
   std::vector<HtrExpertReq> hit_reqs;
   std::vector<int> miss_gids;
-  expert_cache_.partition_prefill_layer(l, active_gids, hit_reqs, miss_gids, &active_utils);
+  const bool use_ring_for_chunk = is_prefill_chunk;
+  expert_cache_.partition_prefill_layer(l, active_gids, hit_reqs, miss_gids, &active_utils,
+                                        /*count_misses=*/use_ring_for_chunk);
 
   auto run_group_subset = [&](const std::vector<int>& local_eids) {
     if (local_eids.empty()) return;
@@ -6739,20 +6750,26 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
   };
 
   int ring_n = 0;
-  if (!miss_gids.empty()) ring_n = expert_cache_.acquire_prefill_ring(32);
+  if (use_ring_for_chunk && !miss_gids.empty()) ring_n = expert_cache_.acquire_prefill_ring(32);
 
   expert_cache_.interleave_by_drive(miss_gids);
   // Submit initial misses to saturate 2x NVMe while GPU computes hits!
   std::vector<HtrExpertReq> ring_inflight;
+  std::vector<HtrExpertReq> direct_first_reqs;
   size_t next_miss = 0;
   if (ring_n > 0) {
     ring_inflight.resize(static_cast<size_t>(ring_n));
     for (int r = 0; r < ring_n && next_miss < miss_gids.size(); ++r) {
       ring_inflight[static_cast<size_t>(r)] = expert_cache_.prefill_ring_submit(r, l, miss_gids[next_miss++]);
     }
+  } else if (!use_ring_for_chunk && !miss_gids.empty()) {
+    const int nb = static_cast<int>(std::min<size_t>(32, miss_gids.size()));
+    expert_cache_.request_layer_into(l, miss_gids.data(), nb, nullptr, 0, /*is_prefill=*/false,
+                                     nullptr, direct_first_reqs, nullptr);
+    next_miss = static_cast<size_t>(nb);
   }
 
-  // Execute all cached hits on GPU
+  // Execute all cached hits on GPU (in parallel with initial NVMe DMA!)
   if (!hit_reqs.empty()) {
     std::vector<int> hit_locals;
     hit_locals.reserve(hit_reqs.size());
@@ -6762,7 +6779,7 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     expert_cache_.unpin_slots(hit_reqs);
   }
 
-  // Pipeline misses through borrowed prefill_ring (or direct fallback if ring unavailable)
+  // Pipeline misses through borrowed prefill_ring (long chunks) or direct S3-FIFO slots (short prompts)
   if (!miss_gids.empty()) {
     if (ring_n > 0) {
       const int half = std::max(1, ring_n / 2);
@@ -6797,12 +6814,25 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       }
       expert_cache_.release_prefill_ring();
     } else {
-      // Fallback: batch through regular cache slots
-      for (size_t off = 0; off < miss_gids.size(); off += 16) {
-        int nb = static_cast<int>(std::min<size_t>(16, miss_gids.size() - off));
-        std::vector<HtrExpertReq> reqs;
-        expert_cache_.request_layer_into(l, miss_gids.data() + off, nb, nullptr, 0, true, nullptr, reqs, nullptr);
+      // Direct cache slots: short prompts (!is_prefill_chunk) warm S3-FIFO Small/Main directly!
+      if (!direct_first_reqs.empty()) {
         std::vector<int> locals;
+        locals.reserve(direct_first_reqs.size());
+        for (const auto& r : direct_first_reqs) {
+          expert_cache_.wait_all_ready(r.slot_id);
+          locals.push_back(r.expert_id % E);
+        }
+        run_group_subset(locals);
+        ctx_->sync();
+        expert_cache_.unpin_slots(direct_first_reqs);
+      }
+      for (size_t off = next_miss; off < miss_gids.size(); off += 32) {
+        int nb = static_cast<int>(std::min<size_t>(32, miss_gids.size() - off));
+        std::vector<HtrExpertReq> reqs;
+        expert_cache_.request_layer_into(l, miss_gids.data() + off, nb, nullptr, 0, is_prefill_chunk,
+                                         nullptr, reqs, nullptr);
+        std::vector<int> locals;
+        locals.reserve(reqs.size());
         for (const auto& r : reqs) {
           expert_cache_.wait_all_ready(r.slot_id);
           locals.push_back(r.expert_id % E);

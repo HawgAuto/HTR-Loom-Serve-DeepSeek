@@ -56,7 +56,7 @@ class HtrExpertCache {
   struct Options {
     double cache_gib = 0.0;       // 0 = auto-size from MemAvailable - headroom_gib
     double headroom_gib = 6.0;    // OS/transient safety margin when cache_gib == 0
-    float pool_a_frac = 0.60f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
+    float pool_a_frac = 0.58f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
     int num_slots_a = 0;          // Optional explicit Pool A slot override (tests)
     int num_slots_b = 0;          // Optional explicit Pool B slot override (tests)
     int io_qd = 64;
@@ -157,7 +157,8 @@ class HtrExpertCache {
                                const std::vector<int>& expert_ids,
                                std::vector<HtrExpertReq>& out_hits,
                                std::vector<int>& out_misses,
-                               const std::vector<float>* utilities = nullptr);
+                               const std::vector<float>* utilities = nullptr,
+                               bool count_misses = true);
   void sort_by_disk_offset(std::vector<int>& expert_ids) const;
   int acquire_prefill_ring(int want_slots = 80);
   void release_prefill_ring();
@@ -256,7 +257,15 @@ class HtrExpertCache {
     uint64_t last_prompt_id = 0;
     bool promoted = false;
     bool demoted = false;
+    uint8_t s3_q = 0;       // 0=none, 1=Small, 2=Main, 3=Demoted
+    uint8_t s3_freq = 0;    // 2-bit saturating CLOCK counter [0..3]
+    uint32_t s3_gen = 0;    // generation counter for O(1) lazy deque invalidation
     std::shared_ptr<Job> job;
+  };
+
+  struct S3Entry {
+    int sid = -1;
+    uint32_t gen = 0;
   };
 
   struct LayerMetaBinding {
@@ -278,6 +287,11 @@ class HtrExpertCache {
   void free_slot_locked(int slot_id);
   void record_a1out_locked(int eid);
   bool consume_a1out_locked(int eid);
+  void s3_detach_locked(int sid);
+  void s3_attach_locked(int sid, uint8_t q, uint8_t freq);
+  void s3_record_ghost_locked(uint8_t pool_id, int eid);
+  bool s3_consume_ghost_locked(int eid);
+  void seed_hot_l20_l39_from_routing_stats(const std::string& model_dir);
 
   inline int find_slot_locked(int eid) const {
     return (eid >= 0 && eid < kMaxExperts) ? expert_to_slot_[eid] : -1;
@@ -330,6 +344,16 @@ class HtrExpertCache {
   std::array<uint8_t, kMaxExperts> a1out_present_;
   int a1out_pos_ = 0;
   float a1_target_frac_ = 0.20f;
+  bool use_s3fifo_ = true;
+  float s3_small_frac_ = 0.16f;
+  std::deque<S3Entry> s3_small_q_[2];
+  std::deque<S3Entry> s3_main_q_[2];
+  std::deque<S3Entry> s3_dem_q_[2];
+  int s3_small_cnt_[2] = {0, 0};
+  int s3_main_cnt_[2] = {0, 0};
+  int s3_dem_cnt_[2] = {0, 0};
+  std::deque<int> s3_ghost_q_[2];
+  std::array<uint8_t, kMaxExperts> s3_ghost_set_{};
   uint64_t lru_clock_ = 0;
   float decay_scale_ = 1.0f;
   uint64_t cur_prompt_id_ = 0;
