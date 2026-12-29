@@ -283,7 +283,11 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
           std::to_string(avail_gib) + " GiB, headroom=" + std::to_string(opts_.headroom_gib) + " GiB)");
     }
     const size_t target_bytes = static_cast<size_t>(target_gib * (1024.0 * 1024.0 * 1024.0));
-    const float paf = std::clamp(opts_.pool_a_frac, 0.05f, 0.95f);
+    float paf_raw = opts_.pool_a_frac;
+    if (const char* ep = std::getenv("DSV41_POOL_A_FRAC"); ep && *ep) {
+      paf_raw = static_cast<float>(std::atof(ep));
+    }
+    const float paf = std::clamp(paf_raw, 0.05f, 0.95f);
     if (found_a == 0) {
       num_slots_a_ = 0;
       num_slots_b_ = std::max(16, static_cast<int>(target_bytes / K3P_POOL_B_BYTES));
@@ -367,13 +371,23 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
   if (const char* sf = std::getenv("DSV41_S3_SMALL_FRAC"); sf && *sf) {
     s3_small_frac_ = std::clamp(static_cast<float>(std::atof(sf)), 0.05f, 0.45f);
   }
-  hyp_prior_w_ = 1.5f;
+  hyp_prior_w_ = 0.5f;
   if (const char* pw = std::getenv("DSV41_HYP_PW"); pw && *pw) {
     hyp_prior_w_ = std::clamp(static_cast<float>(std::atof(pw)), 0.0f, 50.0f);
   }
   hyp_decay_ = 0.9998f;
   if (const char* hd = std::getenv("DSV41_HYP_DECAY"); hd && *hd) {
     hyp_decay_ = std::clamp(static_cast<float>(std::atof(hd)), 0.90f, 1.0f);
+  }
+  hyp_burst_decay_ = 0.940f;
+  if (const char* hbd = std::getenv("DSV41_HYP_BURST_DECAY"); hbd && *hbd) {
+    hyp_burst_decay_ = std::clamp(static_cast<float>(std::atof(hbd)), 0.80f, 1.0f);
+  }
+  hyp_ema_mpt_ = 8.0f;
+  hyp_log_age_ = true;
+  if (const char* am = std::getenv("DSV41_HYP_AGE_MODE"); am && *am) {
+    if (std::strcmp(am, "pow125") == 0 || std::strcmp(am, "POW125") == 0) hyp_log_age_ = false;
+    else if (std::strcmp(am, "log25") == 0 || std::strcmp(am, "LOG25") == 0) hyp_log_age_ = true;
   }
   hyp_scale_ = 1.0;
   hyp_step_ = 0;
@@ -405,7 +419,7 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
                "NOHUGEPAGE), policy=%s(%.2f) experts A=%d B=%d, packed=%d stripes=%d qd=%d hotL20=%zu\n",
                num_slots_, num_slots_a_, num_slots_b_,
                static_cast<double>(total_bytes_) / (1024.0 * 1024.0 * 1024.0),
-               use_eb_hyp_ ? "ebhyp" : (use_s3fifo_ ? "s3fifo" : "2q"),
+               use_eb_hyp_ ? (hyp_log_age_ ? "ebhyp-log25" : "ebhyp-pow125") : (use_s3fifo_ ? "s3fifo" : "2q"),
                use_eb_hyp_ ? hyp_prior_w_ : s3_small_frac_,
                found_a, found_b, (int)used_packed_, num_stripes_, opts_.io_qd,
                hot_l20_l39_order_.size());
@@ -949,7 +963,15 @@ int HtrExpertCache::alloc_slot_locked(uint8_t pool_id, bool is_prefill, bool all
       return claim_victim(ent.sid);
     }
     if (!allow_evict_am) return -1;
-    // Precomputed 1/(age+1)^1.25 LUT (32 KiB L1-hot): replaces double-sqrt + fdiv with 1 mul!
+    // Precomputed 1/log2(age+2)^2.5 (default ADAPT_LOG) & 1/(age+1)^1.25 LUTs (32 KiB L1-hot, 1 mul!)
+    static const std::array<float, 8192> kInvAgeLog25 = []() {
+      std::array<float, 8192> lut{};
+      for (int a = 0; a < 8192; ++a) {
+        const double lg = std::log2(static_cast<double>(a) + 2.0);
+        lut[static_cast<size_t>(a)] = static_cast<float>(1.0 / (lg * lg * std::sqrt(lg)));
+      }
+      return lut;
+    }();
     static const std::array<float, 8192> kInvAgePow125 = []() {
       std::array<float, 8192> lut{};
       for (int a = 0; a < 8192; ++a) {
@@ -958,13 +980,18 @@ int HtrExpertCache::alloc_slot_locked(uint8_t pool_id, bool is_prefill, bool all
       }
       return lut;
     }();
-    const float* __restrict__ lut = kInvAgePow125.data();
+    const bool log_age = hyp_log_age_;
+    const float* __restrict__ lut = log_age ? kInvAgeLog25.data() : kInvAgePow125.data();
     const float* __restrict__ fp = hyp_slot_f_.data();
     const int32_t* __restrict__ lp = hyp_slot_lt_.data();
     const int32_t cur_t = hyp_step_;
-    auto inv_age = [lut](int32_t age_i) noexcept -> float {
+    auto inv_age = [lut, log_age](int32_t age_i) noexcept -> float {
       if (age_i <= 0) return 1.0f;
       if (age_i < 8192) return lut[age_i];
+      if (log_age) {
+        const float lg = std::log2(static_cast<float>(age_i) + 2.0f);
+        return 1.0f / (lg * lg * std::sqrt(lg));
+      }
       const float d = static_cast<float>(age_i) + 1.0f;
       return 1.0f / (d * std::sqrt(std::sqrt(d)));
     };
@@ -1684,7 +1711,7 @@ int HtrExpertCache::pending_demand_pieces() const {
   return demand_pending_pieces_.load(std::memory_order_relaxed);
 }
 
-void HtrExpertCache::step_decay(int steps) {
+void HtrExpertCache::step_decay(int steps, int step_misses) {
   std::lock_guard<std::mutex> lk(mu_);
   int n = std::max(1, steps);
   for (int i = 0; i < n; ++i) decay_scale_ /= opts_.use_decay;
@@ -1695,8 +1722,14 @@ void HtrExpertCache::step_decay(int steps) {
   }
   if (use_eb_hyp_) {
     hyp_step_++;
-    if (hyp_decay_ < 1.0f) {
-      hyp_scale_ /= static_cast<double>(hyp_decay_);
+    if (step_misses >= 0) {
+      const float mpt = static_cast<float>(step_misses) / static_cast<float>(n);
+      hyp_ema_mpt_ = 0.80f * hyp_ema_mpt_ + 0.20f * mpt;
+    }
+    const float t_burst = std::clamp((hyp_ema_mpt_ - 12.0f) / 8.0f, 0.0f, 1.0f);
+    const float eff_decay = hyp_decay_ + t_burst * (hyp_burst_decay_ - hyp_decay_);
+    if (eff_decay < 1.0f) {
+      hyp_scale_ /= static_cast<double>(eff_decay);
       if (hyp_scale_ > 1e20) {
         const float inv = static_cast<float>(1.0 / hyp_scale_);
         for (float& f : hyp_global_freq_) f *= inv;

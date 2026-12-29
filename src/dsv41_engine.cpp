@@ -755,7 +755,11 @@ void Dsv41Engine::init(const htr::HrxContext& ctx, const Dsv41EngineOptions& opt
                    opts_.expert_cache_gb, target_gib, avail_gib, safe_headroom);
     }
     const double target_bytes = target_gib * 1024.0 * 1024.0 * 1024.0;
-    const float pa_frac = std::clamp(opts_.pool_a_frac, 0.25f, 0.85f);
+    float pa_raw = opts_.pool_a_frac;
+    if (const char* ep = std::getenv("DSV41_POOL_A_FRAC"); ep && *ep) {
+      pa_raw = static_cast<float>(std::atof(ep));
+    }
+    const float pa_frac = std::clamp(pa_raw, 0.25f, 0.85f);
     const int max_a_experts = std::max(384, num_pool_a_layers * Config::N_ROUTED_EXPERTS);
     const int max_b_experts = std::max(384, num_pool_b_layers * Config::N_ROUTED_EXPERTS);
     int slots_a = static_cast<int>((target_bytes * pa_frac) / static_cast<double>(K3P_POOL_A_BYTES));
@@ -6747,7 +6751,7 @@ void Dsv41Engine::finish_streaming_step(bool is_decode_step, int n_toks) {
   if (is_decode_step && n_toks > 0) {
     const float mpt = static_cast<float>(step_moe_misses_) / static_cast<float>(n_toks);
     ema_moe_misses_per_tok_ = 0.80f * ema_moe_misses_per_tok_ + 0.20f * mpt;
-    expert_cache_.step_decay(n_toks);
+    expert_cache_.step_decay(n_toks, step_moe_misses_);
   }
   step_moe_misses_ = 0;
 }

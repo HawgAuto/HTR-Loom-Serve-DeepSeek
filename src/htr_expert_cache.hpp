@@ -58,7 +58,7 @@ class HtrExpertCache {
   struct Options {
     double cache_gib = 0.0;       // 0 = auto-size from MemAvailable - headroom_gib
     double headroom_gib = 6.0;    // OS/transient safety margin when cache_gib == 0
-    float pool_a_frac = 0.55f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
+    float pool_a_frac = 0.57f;    // Fraction of cache bytes assigned to Pool A (K3/K3)
     int num_slots_a = 0;          // Optional explicit Pool A slot override (tests)
     int num_slots_b = 0;          // Optional explicit Pool B slot override (tests)
     int io_qd = 64;
@@ -137,7 +137,7 @@ class HtrExpertCache {
   void set_prefill_bg_mode(bool on) { prefill_bg_mode_.store(on, std::memory_order_release); }
 
   // 2Q/ARC epoch, decay, warm-set save/restore
-  void step_decay(int steps = 1);
+  void step_decay(int steps = 1, int step_misses = -1);
   void begin_prefill_epoch();
   void begin_decode_turn() { begin_prefill_epoch(); }
   bool is_quiescent() const;
@@ -354,8 +354,11 @@ class HtrExpertCache {
   bool use_eb_hyp_ = true;
   bool use_s3fifo_ = false;
   float s3_small_frac_ = 0.16f;
-  float hyp_prior_w_ = 1.5f;
+  float hyp_prior_w_ = 0.5f;
   float hyp_decay_ = 0.9998f;
+  float hyp_burst_decay_ = 0.940f;
+  float hyp_ema_mpt_ = 8.0f;
+  bool hyp_log_age_ = true;
   double hyp_scale_ = 1.0;
   int32_t hyp_step_ = 0;
   std::array<float, kMaxExperts> hyp_prior_{};
