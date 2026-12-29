@@ -59,9 +59,10 @@ def emit_woa8_inv_rope(e):
     e.insn(f"{l_x8} = v_lshlrev_b32_src0_inline %lane, 3")
     e.insn(f"{x_ad} = v_add_u32 {x_b_v}, {l_x8}")
     e.insn(f"{o_ad} = v_add_u32 {o_b_v}, {l_x8}")
-    x_lo = e.tmp("wxlo"); x_hi = e.tmp("wxhi")
-    e.insn(f"{x_lo} = global_load_b32_saddr {x_ad}, %x_base")
-    e.insn(f"{x_hi} = global_load_b32_saddr {x_ad}, %x_base {{offset = 4}}")
+    x64 = e.tmp("wx64"); x_lo = e.tmp("wxlo"); x_hi = e.tmp("wxhi")
+    e.insn(f"{x64} = global_load_b64_saddr {x_ad}, %x_base")
+    e.insn(f"{x_lo} = slice {x64}[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
+    e.insn(f"{x_hi} = slice {x64}[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>")
     c_hi16 = e.v_mov(U32_HI16, "whi16")
     f = [e.tmp(f"wf{i}") for i in range(4)]
     e.insn(f"{f[0]} = v_lshlrev_b32_src0_inline {x_lo}, 16")
@@ -104,8 +105,9 @@ def emit_woa8_inv_rope(e):
     sel = e.v_mov(SEL_F16_PK, "wsf16")
     pk0 = e.pack_f16x2_rne(ys[0], ys[1], sel)
     pk1 = e.pack_f16x2_rne(ys[2], ys[3], sel)
-    e.insn(f"global_store_b32_saddr {o_ad}, {pk0}, %out_base")
-    e.insn(f"global_store_b32_saddr {o_ad}, {pk1}, %out_base {{offset = 4}}")
+    opk = e.tmp("wopk")
+    e.insn(f"{opk} = concat({pk0}, {pk1}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>")
+    e.insn(f"global_store_b64_saddr {o_ad}, {opk}, %out_base")
     e.insn("low.br ^wr_exit")
     e.label("^wr_exit")
     e.insn("return")
@@ -259,9 +261,9 @@ def main(path):
                 base = e.ptr_add_s_u64(qw_row, off)
             else: base = e.ptr_add_s_u64(qw_row, I(f"wo{tag}", f"s_mul_i32 {kg}, {e.s_mov(tile_b, f'{p}sst{tag}')}"))
             if k4 == 16:
-                v = I(f"w64{tag}", f"global_load_b64_saddr {w_ads[0]}, {base}")
+                v = I(f"w64{tag}", f"global_load_b64_saddr {w_ads[0]}, {base} {{dlc = 1}}")
                 return [I(f"w{j}{tag}", f"slice {v}[{j}] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>") for j in range(2)]
-            return [I(f"w{j}{tag}", f"global_load_b32_saddr {a}, {base}") for j, a in enumerate(w_ads)]
+            return [I(f"w{j}{tag}", f"global_load_b32_saddr {a}, {base} {{dlc = 1}}") for j, a in enumerate(w_ads)]
         last_kg = I("lkg", f"s_sub_u32 {nt_s}, {qs2}")
 
         def emit_loop(c_mode):
@@ -419,13 +421,14 @@ def main(path):
                 hf = e.fwht128_wave4([I(f"ysc{batch}{h}{j}", f"v_mul_f32 {yr[h][j]}, {sfs[h][j]}") for j in range(4)], "%lane")
                 ys.append([I(f"yf{batch}{h}{j}", f"v_mul_f32 {hf[j]}, {cis[h][j]}") for j in range(4)])
             if f32:
-                for j, y in enumerate(ys[0]):
-                    e.insn(f"global_store_b32_saddr {oad}, {y}, {out}" + (f" {{offset = {4 * j}}}" if j else ""))
+                y4 = I(f"y4_{batch}", f"concat({ys[0][0]}, {ys[0][1]}, {ys[0][2]}, {ys[0][3]}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>")
+                e.insn(f"global_store_b128_saddr {oad}, {y4}, {out}")
             else:
                 rs = [rne(y, f"r{batch}{j}") for j, y in enumerate(ys[0])]
-                for j in range(2):
-                    pk = I(f"pk{batch}{j}", f"v_perm_b32 {rs[2 * j + 1]}, {rs[2 * j]}, {c_bs}")
-                    e.insn(f"global_store_b32_saddr {oad}, {pk}, {out}" + (" {offset = 4}" if j else ""))
+                pk0 = I(f"pk{batch}0", f"v_perm_b32 {rs[1]}, {rs[0]}, {c_bs}")
+                pk1 = I(f"pk{batch}1", f"v_perm_b32 {rs[3]}, {rs[2]}, {c_bs}")
+                pk64 = I(f"pk64_{batch}", f"concat({pk0}, {pk1}) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x2>")
+                e.insn(f"global_store_b64_saddr {oad}, {pk64}, {out}")
             e.insn(f"low.br {b_nx}")
             e.label(b_nx)
         ci_n = I("ecin", f"s_add_u32 %{p}_eci, {qs1}")

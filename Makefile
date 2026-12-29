@@ -113,22 +113,22 @@ $(BUILD)/%.o: src/%.cpp | $(BUILD)
 
 $(BUILD)/htr_w11_moe.hsaco: kernels/htr_w11_moe.loom | $(BUILD)
 	$(loom_prepare)
-	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	LOOM_TARGET_VGPR_CEILING=96 LOOM_TARGET_VGPR_CEILING=192 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 $(BUILD)/htr_w11_moe_k3p.hsaco: kernels/htr_w11_moe_k3p.loom | $(BUILD)
 	$(loom_prepare)
-	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	LOOM_TARGET_VGPR_CEILING=96 LOOM_TARGET_VGPR_CEILING=192 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 $(BUILD)/htr_w11_moe_k3p_d8.hsaco: kernels/htr_w11_moe_k3p_d8.loom | $(BUILD)
 	$(loom_prepare)
-	LOOM_TARGET_VGPR_CEILING=240 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	LOOM_TARGET_VGPR_CEILING=240 LOOM_TARGET_VGPR_CEILING=192 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 $(BUILD)/htr_w11_moe_k3p_f16.hsaco: kernels/htr_w11_moe_k3p_f16.loom | $(BUILD)
 	$(loom_prepare)
-	LOOM_TARGET_VGPR_CEILING=96 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	LOOM_TARGET_VGPR_CEILING=96 LOOM_TARGET_VGPR_CEILING=192 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 # EXP-14 AlphaEvolve schedule (opt-in): dsv41_prefill (104 -> 80 VGPRs, 0 spills)
@@ -141,6 +141,11 @@ endif
 $(BUILD)/dsv41_prefill.hsaco: kernels/dsv41_prefill.loom | $(BUILD)
 	$(loom_prepare)
 	$(DSV41_PREFILL_LOOM_ENV) $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
+	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
+
+$(BUILD)/dsv41_idx_loom.hsaco: kernels/dsv41_idx_loom.loom | $(BUILD)
+	$(loom_prepare)
+	LOOM_TARGET_VGPR_CEILING=192 LOOM_RA_WIDE_FIRST=1 $(LOOM_COMP) --target=amdgpu:$(GPU_ARCH) --format=amdgpu-hsaco $(loom_input) --output=$@
 	@if [ "$(AUDIT_ISA)" = "1" ]; then $(PYTHON) audit_isa.py $@ --strict; fi
 
 $(BUILD)/%.hsaco: kernels/%.loom | $(BUILD)

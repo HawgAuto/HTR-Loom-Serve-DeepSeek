@@ -1005,8 +1005,11 @@ void Dsv41Engine::alloc_runtime_buffers() {
   const size_t moe_out_b = (lean_moe || moe_streaming_)
       ? std::max<size_t>(48u * K * D * sizeof(float), moe_t * K * D * sizeof(uint16_t))
       : (moe_t * K * D * sizeof(float));
-  // Rotated input: one INT8 pass over all 8 attention-output groups, or two FP16 passes of half the tokens.
-  const size_t sx_bytes = std::max(T * 8u * 4352u, max_logits_t * 2u * static_cast<size_t>(D) * sizeof(uint16_t));
+  // Rotated input: fit one full FP16 woa8 pass up to T=2048 (132 MiB) to halve wo_a weight reads & dispatches.
+  const size_t woa8_f16_1pass = env_flag_enabled("DSV41_NO_WOA8_1PASS")
+      ? 0u : (std::min<size_t>(T, 2048u) * 8u * (4096u + 128u) * sizeof(uint16_t));
+  const size_t sx_bytes = std::max({T * 8u * 4352u, woa8_f16_1pass,
+                                    max_logits_t * 2u * static_cast<size_t>(D) * sizeof(uint16_t)});
   const size_t idx_scores_bytes = idx_t * static_cast<size_t>(max_comp_cap_) * sizeof(float);
   if (idx_strip_ < 512) {
     std::printf("[IDX_STRIP] max_comp_cap=%d idx_strip=%d b_idx_scores=%.1f MiB\n",
