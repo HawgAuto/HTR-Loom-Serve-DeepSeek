@@ -9,7 +9,7 @@ Before comparing numbers:
 - **Prefill uses the default shortened tail** (`ced_tail=256`), which is an approximation. `DSV41_CED_TAIL=0` runs all 40 layers over the whole prompt.
 - **Results are for a warmed-up machine.** Right after a cold load the SSD can be far slower; see [First requests after a cold start](#first-requests-after-a-cold-start).
 
-The charts in the main README are drawn from the [version 0.0.6](#version-006) tables by [`assets/charts.py`](../assets/charts.py).
+The charts in the main README are drawn from the [version 0.0.7](#version-007--3125-bpw-k3plus-ssd-streamed--165-bpw-waves-12a24) tables by [`assets/charts.py`](../assets/charts.py).
 
 ## Version 0.0.7 — 3.125 bpw (`K3Plus` SSD-streamed) & 1.65 bpw (Waves 12A–24)
 
@@ -64,6 +64,38 @@ All Wave 21A–23D-2 dense/MoE/indexer/prefill/DSpark/Pure-Loom optimizations ca
 | Prefill `4,096` tok (`1M` ctx) | `3,529 ms` (`1,160.6 tok/s`) | `2,911–3,000 ms` | **`2,911–3,000 ms` (`1,365–1,407 tok/s`)** | **`+17.6–21.2%`** |
 | Prefill `8,192` tok (`1M` ctx) | — | `5,877–5,895 ms` | **`5,877–5,895 ms` (`1,390–1,394 tok/s`)** | `-73 ms` vs W20C |
 | Prefill `16,384` tok (`1M` ctx) | — | `11,465–11,504 ms` | **`11,465–11,504 ms` (`1,424–1,429 tok/s`)** | `-225 ms` vs W20C |
+
+### 1.55 bpw & 1.65 bpw live HTTP, batched decode & prefill (`v0.0.7`, `1M` ctx, Engram ON)
+
+Measured on 2026-12-29 on `v0.0.7` (`-c 1048576 -np 2 -ub 2048 --engram-cache-mib 1024 -cram 256 --cache-disk-gb 0 --dspark-k 5`, default opt-in `DSV41_ENGRAM_DRAFT_PREFETCH=0`, `SwapDelta <= 0.02 GiB`, `MemAvailable = 117.6 GiB` post-run). Uses the exact `v0.0.6` prompt corpus (`512` tok single requests; `8 × 256` tok suites):
+
+| Workload (HTTP end-to-end, prefill included) | `1.55 bpw` (`v0.0.7`) | `1.65 bpw` (`v0.0.7`) | vs `v0.0.6` (`1.55` / `1.65`) |
+|---|---:|---:|---:|
+| Python code, greedy | **`55.9 tok/s`** (`9.16 s`) | **`57.2 tok/s`** (`8.95 s`) | `+5.3%` / **`+8.5%`** |
+| Python code, temperature `1.0` | **`53.9 tok/s`** (`9.51 s`) | **`53.3 tok/s`** (`9.60 s`) | **`+12.0%`** / `+1.1%` |
+| 8-prompt suite, greedy | **`48.0 tok/s`** (`42.71 s`) | **`46.2 tok/s`** (`43.05 s`) | **`+9.4%`** / **`+10.1%`** |
+| 8-prompt suite, temperature `1.0` | **`44.3 tok/s`** (`45.75 s`) | **`44.8 tok/s`** (`45.69 s`) | `+6.5%` / **`+11.4%`** |
+| Technical explanation, greedy | **`42.1 tok/s`** (`12.15 s`) | **`44.0 tok/s`** (`11.63 s`) | `+3.0%` / `-1.0%` |
+| Reasoning, temperature `0.6` (`<think>`) | **`38.1 tok/s`** (`13.43 s`) | **`41.0 tok/s`** (`12.49 s`) | `-1.0%` / **`+14.5%`** |
+| Creative prose, temperature `0.7` | **`29.8 tok/s`** (`17.19 s`) | **`28.4 tok/s`** (`18.01 s`) | **`+9.8%`** / **`+10.6%`** |
+| No drafting (`test_dsv41_batch_graph`, `B = 1`) | **`28.5 tok/s`** (`35.09 ms`) | **`27.8 tok/s`** (`35.98 ms`) | `+2.3%` / `+1.6%` |
+
+Batched decode (`test_dsv41_batch_graph`, `512 MiB` Engram cache, no draft model; `B=16, 32` show steady-state GPU argmax) and `1M`-context real-text prefill (`1,024 MiB` Engram cache, `ced_tail=256`, `max_prefill_t=4096`):
+
+| Test (`v0.0.7`, Engram ON) | `1.55 bpw` | `1.65 bpw` |
+|---|---:|---:|
+| Decode, `1` sequence (`HrxGraph`) | **`35.09 ms` (`28.5 tok/s`)** | **`35.98 ms` (`27.8 tok/s`)** |
+| Decode, `4` sequences (`SuperGraph`) | **`54.56 ms` (`73.3 tok/s`)** | **`55.27 ms` (`72.4 tok/s`)** |
+| Decode, `8` sequences (`SuperGraph`) | **`76.89 ms` (`104.0 tok/s`)** | **`78.57 ms` (`101.8 tok/s`)** |
+| Decode, `16` sequences (steady-state / 1-step `SuperGraph`) | **`112.31 ms` (`142.5 tok/s`)** / `134.3` | **`115.51 ms` (`138.5 tok/s`)** / `130.5` |
+| Decode, `32` sequences (steady-state / 1-step `SuperGraph`) | **`180.76 ms` (`177.0 tok/s`)** / `161.5` | **`188.45 ms` (`169.8 tok/s`)** / `151.4` |
+| Verify `T = 6` (`HrxGraph`, `test_dsv41_batch_graph`) | **`60.44 ms`** | **`61.77 ms`** (`59.01 ms` W23D-2) |
+| Prefill, `512` tokens (`1M` ctx, real text) | **`709.7 ms` (`721 tok/s`)** | **`719.1 ms` (`712 tok/s`)** |
+| Prefill, `1,024` tokens (`1M` ctx, real text) | **`1,027.4 ms` (`997 tok/s`)** | **`1,038.2 ms` (`986 tok/s`)** |
+| Prefill, `2,048` tokens (`1M` ctx, real text) | **`1,711.9 ms` (`1,196 tok/s`)** | **`1,727.1 ms` (`1,186 tok/s`)** |
+| Prefill, `4,096` tokens (`1M` ctx, real text) | **`2,956.4 ms` (`1,385 tok/s`)** | **`2,977.4 ms` (`1,376 tok/s`)** |
+| Prefill, `8,192` tokens (`1M` ctx, real text) | **`5,792.1 ms` (`1,414 tok/s`)** | **`5,811.9 ms` (`1,410 tok/s`)** |
+| Prefill, `16,384` tokens (`1M` ctx, real text) | **`11,160.6 ms` (`1,468 tok/s`)** | **`11,207.9 ms` (`1,462 tok/s`)** |
 
 ## Version 0.0.6
 

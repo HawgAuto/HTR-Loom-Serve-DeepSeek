@@ -360,8 +360,11 @@ CrystalDraftDsv41Runtime& global_crystal_drafter() {
 }
 
 bool engram_draft_prefetch_enabled() {
+  // Opt-in: speculative Engram draft prefetch reads unverified draft n-grams
+  // (up to 6x32 random 4K O_DIRECT reads/step), which amplifies NVMe read load
+  // and stalls high-entropy prompts on DRAM-less drives when enabled by default.
   const char* e = std::getenv("DSV41_ENGRAM_DRAFT_PREFETCH");
-  return !(e && std::atoi(e) == 0);
+  return e && std::atoi(e) != 0;
 }
 
 bool crystal_mode_b1_b2_enabled() {

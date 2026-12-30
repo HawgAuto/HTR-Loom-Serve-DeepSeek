@@ -23,7 +23,7 @@ The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<ver
   - Added llama.cpp-style aliases (`-m`, `-a`, `-np`, `-c`, `-ub`, `-b`, `-to`, `-cram`); legacy flags remain accepted.
   - NVMe Tier-2 KV disk caching is now **opt-in** (`--cache-disk-gb 0` default) to prevent unsolicited SSD writes.
   - Added client disconnect detection during prefill/decode/queue, per-request `X-Request-Id` & `--timeout`, `GET /v1/requests`, `POST /v1/requests/{id}/cancel`, and granular cancellation Prometheus counters on `GET /metrics`.
-- **Crystal runtime hooks:** merged opt-in live Engram draft prefetch, Crystal-Draft Mode B1/B2 runtime hooks, and `--crystal-moe-prefetch` with strict NVMe-idle gating.
+- **Crystal runtime hooks:** merged opt-in live Engram draft prefetch (`DSV41_ENGRAM_DRAFT_PREFETCH=1`, default off to prevent NVMe read amplification on high-entropy prompts), Crystal-Draft Mode B1/B2 runtime hooks, and `--crystal-moe-prefetch` with strict NVMe-idle gating.
 - **Packaging & tests:** `make dist` bundles both `build/dsv41-loom-serve` and `build/dsv41-repack-htr` alongside all `27` `.hsaco` and `2` `.xdna` binaries; added `test_k3p_kernels`, `test_htr_expert_cache`, `test_e2e_3125bpw`, `test_phase3b_hardening`, `test_prefix_cache_disk`, and `test_dsv41_crystal_wiring`.
 
 ## 0.0.6 — 2026-12-26

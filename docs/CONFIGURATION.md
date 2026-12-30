@@ -86,6 +86,7 @@ These are the most useful runtime switches. The source reads additional switches
 | `DSV41_ENGRAM_PACKED_LM4` | `1` | Keep cached rows packed (144 bytes, not 512) |
 | `DSV41_ENGRAM_CACHE_POLICY` | `wtinylfu` | `lru` uses a plain LRU cache |
 | `DSV41_ENGRAM_L14_PCT` | `40` | Share of the Engram cache given to layer 14 |
+| `DSV41_ENGRAM_DRAFT_PREFETCH` | `0` | `1` prefetches Engram rows for speculative draft tokens (opt-in; off by default to avoid extra random NVMe reads on high-entropy prompts) |
 | `DSV41_ENABLE_NPU` | `0` | `1` runs shared experts on the XDNA2 NPU during prefill. About `4–5%` faster on 2K-token prompts, but uses INT8 so output can differ from the GPU |
 | `DSV41_NPU_SH_MIN_T` | `512` | Shortest prefill sent to the NPU |
 | `DSV41_NPU_KEEP_AWAKE_S` | `30` | Seconds to keep the NPU awake after the last request (`0` leaves it to the driver) |
