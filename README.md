@@ -14,21 +14,14 @@ Version 0.0.7 on a GMKtec EVO-X2 (Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, 128
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/workloads-dark.svg">
-  <img src="assets/workloads-light.svg" alt="Version 0.0.7 end-to-end tokens per second at 1.55 and 1.65 bpw: Python code, greedy, 55.9 and 57.2; Python code, temperature 1.0, 53.9 and 53.3; 8-prompt suite, greedy, 48.0 and 46.2; 8-prompt suite, temperature 1.0, 44.3 and 44.8; Technical explanation, greedy, 42.1 and 44.0; Reasoning, temperature 0.6, 38.1 and 41.0; Creative prose, temperature 0.7, 29.8 and 28.4; without drafting 28.5 and 27.8" width="100%">
+  <img src="assets/workloads-light.svg" alt="Version 0.0.7 end-to-end tokens per second at 1.55, 1.65, and 3.125 bpw (1x NVMe): Python code greedy 55.9, 57.2, 13.0; Python code temperature 1.0 53.9, 53.3, 17.0; 8-prompt suite greedy 48.0, 46.2, 10.6; 8-prompt suite temperature 1.0 44.3, 44.8, 11.0; Technical explanation greedy 42.1, 44.0, 12.4; Reasoning temperature 0.6 38.1, 41.0, 9.5; Creative prose temperature 0.7 29.8, 28.4, 8.6; without drafting 28.5, 27.8, and 25.5 all-hit" width="100%">
 </picture>
 
-With DSpark-5 tree speculation and `0-TV` DICE, every tested workload beats undrafted decode (including creative prose), with structured code reaching `55.9–57.2 tok/s`.
+With DSpark-5 tree speculation and `0-TV` DICE, every resident `1.55` and `1.65 bpw` workload beats undrafted decode (including creative prose), with code reaching `55.9–57.2 tok/s`. The `3.125 bpw` (`208.1 GiB`, `96.47%` QuantMark Fidelity) bars above are measured on a **single `~2.58 GB/s` Gen4 NVMe** switching across unrelated domains; on **2× Gen4 NVMe** (or a faster Gen4 drive) in settled multi-turn chats, `3.125 bpw` reaches **`29.5 tok/s` avg / `35.4 tok/s` peak** (`26.6 / 29.3 tok/s` with `<think>`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/scaling-dark.svg">
-  <img src="assets/scaling-light.svg" alt="Version 0.0.7 batched decode at 1.55 bpw rises from 28.5 tokens per second for 1 sequence to 177.0 for 32 steady-state, and at 1.65 bpw from 27.8 to 169.8; 1M-context real-text prefill from 512 to 16,384 tokens rises from 721 to 1,468 at 1.55 bpw and from 712 to 1,462 at 1.65 bpw" width="100%">
-</picture>
-
-For near-lossless quality (`96.47%` QuantMark Fidelity, `0.0390` exact `fp64` KL), `3.125 bpw` (`208.1 GiB`) streams cold experts from 2× Gen4 NVMe through a `~100–103 GiB` UMA cache with zero swap:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/streaming-3125-dark.svg">
-  <img src="assets/streaming-3125-light.svg" alt="Version 0.0.7 3.125 bpw SSD-streamed decode on 2x Gen4 NVMe: Settled C++20 coding 29.5 avg / 35.4 peak, Settled C++20 reasoning 26.6 avg / 29.3 peak, Unseen C++20 24.0, Unseen Python 21.4, Unseen prose 14.9, all-hit T=1 ceiling 25.5 tok/s; Layer-First Super-Block prefill reaches 1,268 at 4K, 1,083 at 7K, 1,296 at 16K, 1,100 cold and 1,489 tok/s warm at 24.7K" width="100%">
+  <img src="assets/scaling-light.svg" alt="Version 0.0.7 batched decode rises from 28.5 to 177.0 tokens per second at 1.55 bpw and from 27.8 to 169.8 at 1.65 bpw (3.125 bpw single-slot all-hit ceiling 25.5); 1M-context real-text prefill from 512 to 16,384 tokens reaches 721 to 1,468 at 1.55 bpw, 712 to 1,462 at 1.65 bpw, and 616 to 1,365 at 8K / 1,160 at 16K / 1,446 at 24.7K on 3.125 bpw (1x NVMe)" width="100%">
 </picture>
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the full tables and test conditions.

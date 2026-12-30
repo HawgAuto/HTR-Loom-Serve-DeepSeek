@@ -65,37 +65,38 @@ All Wave 21A–23D-2 dense/MoE/indexer/prefill/DSpark/Pure-Loom optimizations ca
 | Prefill `8,192` tok (`1M` ctx) | — | `5,877–5,895 ms` | **`5,877–5,895 ms` (`1,390–1,394 tok/s`)** | `-73 ms` vs W20C |
 | Prefill `16,384` tok (`1M` ctx) | — | `11,465–11,504 ms` | **`11,465–11,504 ms` (`1,424–1,429 tok/s`)** | `-225 ms` vs W20C |
 
-### 1.55 bpw & 1.65 bpw live HTTP, batched decode & prefill (`v0.0.7`, `1M` ctx, Engram ON)
+### 3-way comparison: `1.55`, `1.65`, and `3.125 bpw` live HTTP, batched decode & prefill (`v0.0.7`, `1M` ctx, Engram ON)
 
-Measured on 2026-12-29 on `v0.0.7` (`-c 1048576 -np 2 -ub 2048 --engram-cache-mib 1024 -cram 256 --cache-disk-gb 0 --dspark-k 5`, default opt-in `DSV41_ENGRAM_DRAFT_PREFETCH=0`, `SwapDelta <= 0.02 GiB`, `MemAvailable = 117.6 GiB` post-run). Uses the exact `v0.0.6` prompt corpus (`512` tok single requests; `8 × 256` tok suites):
+Measured on 2026-12-29 on `v0.0.7` (`-c 1048576 --engram-cache-mib 1024 --cache-disk-gb 0 --dspark-k 5`, default opt-in `DSV41_ENGRAM_DRAFT_PREFETCH=0`, `SwapDelta <= 0.02 GiB`, `MemAvailable >= 7.3 GiB` during run / `116.2–117.6 GiB` post-run). Uses the exact `v0.0.6` prompt corpus (`512` tok single requests; `8 × 256` tok suites). The `3.125 bpw` column runs on a **single `~2.58 GB/s` Gen4 NVMe** (PNY CS2340, `-np 1 --headroom-gb 8 -cram 0`, `97.8–101.3 GiB` UMA cache, warm expert cache); faster single Gen4 drives or 2× NVMe striping roughly double–triple `3.125 bpw` cold/switching decode (see the 2× NVMe multi-turn table above, **`29.5–35.4 tok/s`**):
 
-| Workload (HTTP end-to-end, prefill included) | `1.55 bpw` (`v0.0.7`) | `1.65 bpw` (`v0.0.7`) | vs `v0.0.6` (`1.55` / `1.65`) |
+| Workload (HTTP end-to-end, prefill included) | `1.55 bpw` (`v0.0.7`) | `1.65 bpw` (`v0.0.7`) | `3.125 bpw` (`1× NVMe`) | vs `v0.0.6` (`1.55` / `1.65`) |
+|---|---:|---:|---:|---:|
+| Python code, greedy | **`55.9 tok/s`** (`9.16 s`) | **`57.2 tok/s`** (`8.95 s`) | **`13.0 tok/s`** (`39.30 s`) | `+5.3%` / **`+8.5%`** |
+| Python code, temperature `1.0` | **`53.9 tok/s`** (`9.51 s`) | **`53.3 tok/s`** (`9.60 s`) | **`17.0 tok/s`** (`30.15 s`) | **`+12.0%`** / `+1.1%` |
+| 8-prompt suite, greedy | **`48.0 tok/s`** (`42.71 s`) | **`46.2 tok/s`** (`43.05 s`) | **`10.6 tok/s`** (`194.18 s`) | **`+9.4%`** / **`+10.1%`** |
+| 8-prompt suite, temperature `1.0` | **`44.3 tok/s`** (`45.75 s`) | **`44.8 tok/s`** (`45.69 s`) | **`11.0 tok/s`** (`186.83 s`) | `+6.5%` / **`+11.4%`** |
+| Technical explanation, greedy | **`42.1 tok/s`** (`12.15 s`) | **`44.0 tok/s`** (`11.63 s`) | **`12.45 tok/s`** (`41.14 s`) | `+3.0%` / `-1.0%` |
+| Reasoning, temperature `0.6` (`<think>`) | **`38.1 tok/s`** (`13.43 s`) | **`41.0 tok/s`** (`12.49 s`) | **`9.5 tok/s`** (`53.84 s`) | `-1.0%` / **`+14.5%`** |
+| Creative prose, temperature `0.7` | **`29.8 tok/s`** (`17.19 s`) | **`28.4 tok/s`** (`18.01 s`) | **`8.6 tok/s`** (`59.27 s`) | **`+9.8%`** / **`+10.6%`** |
+| No drafting (`B = 1` / `3.125` all-hit ceiling) | **`28.5 tok/s`** (`35.09 ms`) | **`27.8 tok/s`** (`35.98 ms`) | **`25.5 tok/s`** (`39.27 ms`) | `+2.3%` / `+1.6%` |
+
+Batched decode (`test_dsv41_batch_graph`, `512 MiB` Engram cache, no draft model; `B=16, 32` show steady-state GPU argmax) and `1M`-context real-text prefill (`1,024 MiB` Engram cache, `ced_tail=256`, `max_prefill_t=4096` for resident / `2048` Layer-First for `3.125 bpw` on 1× PNY):
+
+| Test (`v0.0.7`, Engram ON) | `1.55 bpw` | `1.65 bpw` | `3.125 bpw` (`1× NVMe`) |
 |---|---:|---:|---:|
-| Python code, greedy | **`55.9 tok/s`** (`9.16 s`) | **`57.2 tok/s`** (`8.95 s`) | `+5.3%` / **`+8.5%`** |
-| Python code, temperature `1.0` | **`53.9 tok/s`** (`9.51 s`) | **`53.3 tok/s`** (`9.60 s`) | **`+12.0%`** / `+1.1%` |
-| 8-prompt suite, greedy | **`48.0 tok/s`** (`42.71 s`) | **`46.2 tok/s`** (`43.05 s`) | **`+9.4%`** / **`+10.1%`** |
-| 8-prompt suite, temperature `1.0` | **`44.3 tok/s`** (`45.75 s`) | **`44.8 tok/s`** (`45.69 s`) | `+6.5%` / **`+11.4%`** |
-| Technical explanation, greedy | **`42.1 tok/s`** (`12.15 s`) | **`44.0 tok/s`** (`11.63 s`) | `+3.0%` / `-1.0%` |
-| Reasoning, temperature `0.6` (`<think>`) | **`38.1 tok/s`** (`13.43 s`) | **`41.0 tok/s`** (`12.49 s`) | `-1.0%` / **`+14.5%`** |
-| Creative prose, temperature `0.7` | **`29.8 tok/s`** (`17.19 s`) | **`28.4 tok/s`** (`18.01 s`) | **`+9.8%`** / **`+10.6%`** |
-| No drafting (`test_dsv41_batch_graph`, `B = 1`) | **`28.5 tok/s`** (`35.09 ms`) | **`27.8 tok/s`** (`35.98 ms`) | `+2.3%` / `+1.6%` |
-
-Batched decode (`test_dsv41_batch_graph`, `512 MiB` Engram cache, no draft model; `B=16, 32` show steady-state GPU argmax) and `1M`-context real-text prefill (`1,024 MiB` Engram cache, `ced_tail=256`, `max_prefill_t=4096`):
-
-| Test (`v0.0.7`, Engram ON) | `1.55 bpw` | `1.65 bpw` |
-|---|---:|---:|
-| Decode, `1` sequence (`HrxGraph`) | **`35.09 ms` (`28.5 tok/s`)** | **`35.98 ms` (`27.8 tok/s`)** |
-| Decode, `4` sequences (`SuperGraph`) | **`54.56 ms` (`73.3 tok/s`)** | **`55.27 ms` (`72.4 tok/s`)** |
-| Decode, `8` sequences (`SuperGraph`) | **`76.89 ms` (`104.0 tok/s`)** | **`78.57 ms` (`101.8 tok/s`)** |
-| Decode, `16` sequences (steady-state / 1-step `SuperGraph`) | **`112.31 ms` (`142.5 tok/s`)** / `134.3` | **`115.51 ms` (`138.5 tok/s`)** / `130.5` |
-| Decode, `32` sequences (steady-state / 1-step `SuperGraph`) | **`180.76 ms` (`177.0 tok/s`)** / `161.5` | **`188.45 ms` (`169.8 tok/s`)** / `151.4` |
-| Verify `T = 6` (`HrxGraph`, `test_dsv41_batch_graph`) | **`60.44 ms`** | **`61.77 ms`** (`59.01 ms` W23D-2) |
-| Prefill, `512` tokens (`1M` ctx, real text) | **`709.7 ms` (`721 tok/s`)** | **`719.1 ms` (`712 tok/s`)** |
-| Prefill, `1,024` tokens (`1M` ctx, real text) | **`1,027.4 ms` (`997 tok/s`)** | **`1,038.2 ms` (`986 tok/s`)** |
-| Prefill, `2,048` tokens (`1M` ctx, real text) | **`1,711.9 ms` (`1,196 tok/s`)** | **`1,727.1 ms` (`1,186 tok/s`)** |
-| Prefill, `4,096` tokens (`1M` ctx, real text) | **`2,956.4 ms` (`1,385 tok/s`)** | **`2,977.4 ms` (`1,376 tok/s`)** |
-| Prefill, `8,192` tokens (`1M` ctx, real text) | **`5,792.1 ms` (`1,414 tok/s`)** | **`5,811.9 ms` (`1,410 tok/s`)** |
-| Prefill, `16,384` tokens (`1M` ctx, real text) | **`11,160.6 ms` (`1,468 tok/s`)** | **`11,207.9 ms` (`1,462 tok/s`)** |
+| Decode, `1` sequence (`HrxGraph`) | **`35.09 ms` (`28.5 tok/s`)** | **`35.98 ms` (`27.8 tok/s`)** | **`39.27 ms` (`25.5 tok/s`, all-hit)** |
+| Decode, `4` sequences (`SuperGraph`) | **`54.56 ms` (`73.3 tok/s`)** | **`55.27 ms` (`72.4 tok/s`)** | — *(single-slot)* |
+| Decode, `8` sequences (`SuperGraph`) | **`76.89 ms` (`104.0 tok/s`)** | **`78.57 ms` (`101.8 tok/s`)** | — *(single-slot)* |
+| Decode, `16` sequences (steady-state / 1-step `SuperGraph`) | **`112.31 ms` (`142.5 tok/s`)** / `134.3` | **`115.51 ms` (`138.5 tok/s`)** / `130.5` | — *(single-slot)* |
+| Decode, `32` sequences (steady-state / 1-step `SuperGraph`) | **`180.76 ms` (`177.0 tok/s`)** / `161.5` | **`188.45 ms` (`169.8 tok/s`)** / `151.4` | — *(single-slot)* |
+| Verify `T = 6` (`HrxGraph`) | **`60.44 ms`** | **`61.77 ms`** (`59.01 ms` W23D-2) | **`75.66 ms`** (`pos=4096`, all-hit) |
+| Prefill, `512` tokens (`1M` ctx, real text) | **`709.7 ms` (`721 tok/s`)** | **`719.1 ms` (`712 tok/s`)** | **`830.4 ms` (`616.5 tok/s`)** |
+| Prefill, `1,024` tokens (`1M` ctx, real text) | **`1,027.4 ms` (`997 tok/s`)** | **`1,038.2 ms` (`986 tok/s`)** | **`1,154.8 ms` (`886.7 tok/s`)** |
+| Prefill, `2,048` tokens (`1M` ctx, real text) | **`1,711.9 ms` (`1,196 tok/s`)** | **`1,727.1 ms` (`1,186 tok/s`)** | **`1,866.2 ms` (`1,097.4 tok/s`)** |
+| Prefill, `4,096` tokens (`1M` ctx, real text) | **`2,956.4 ms` (`1,385 tok/s`)** | **`2,977.4 ms` (`1,376 tok/s`)** | **`3,338.7 ms` (`1,226.8 tok/s`)** |
+| Prefill, `8,192` tokens (`1M` ctx, real text) | **`5,792.1 ms` (`1,414 tok/s`)** | **`5,811.9 ms` (`1,410 tok/s`)** | **`6,001.9 ms` (`1,364.9 tok/s`)** |
+| Prefill, `16,384` tokens (`1M` ctx, real text) | **`11,160.6 ms` (`1,468 tok/s`)** | **`11,207.9 ms` (`1,462 tok/s`)** | **`14,119.7 ms` (`1,160.4 tok/s`)** |
+| Prefill, `24,662` tokens (`1M` ctx, real text) | — | — | **`17,053.1 ms` (`1,446.2 tok/s`)** |
 
 ## Version 0.0.6
 

@@ -1,69 +1,86 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" width="880" height="330" font-family="ui-sans-serif,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img"><title>Batched decode and prefill throughput (v0.0.7)</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 342" width="880" height="342" font-family="ui-sans-serif,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img"><title>Batched decode and prefill throughput (v0.0.7)</title>
 <text x="0.0" y="20.0" fill="#1f2328" font-size="17" text-anchor="start" font-weight="600">Batched decode (v0.0.7)</text>
-<text x="0.0" y="42.0" fill="#59636e" font-size="13" text-anchor="start" font-weight="400">Aggregate tokens/s by concurrent sequences, Engram on</text>
-<text x="452.0" y="20.0" fill="#1f2328" font-size="17" text-anchor="start" font-weight="600">Prefill (v0.0.7)</text>
-<text x="452.0" y="42.0" fill="#59636e" font-size="13" text-anchor="start" font-weight="400">Tokens/s by prompt length, 1M ctx, Engram on</text>
-<rect x="0.0" y="56.0" width="10.0" height="10.0" rx="3" fill="#d9480f"/>
+<text x="0.0" y="42.0" fill="#59636e" font-size="13" text-anchor="start" font-weight="400">Aggregate tokens/s, Engram on</text>
+<text x="366.0" y="20.0" fill="#1f2328" font-size="17" text-anchor="start" font-weight="600">Prefill (v0.0.7)</text>
+<text x="366.0" y="42.0" fill="#59636e" font-size="13" text-anchor="start" font-weight="400">Tokens/s by prompt length, 1M ctx, Engram on (3.125 bpw: 1,446 at 24.7K)</text>
+<rect x="0.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#d9480f"/>
 <text x="16.0" y="65.0" fill="#59636e" font-size="12" text-anchor="start" font-weight="400">1.55 bpw</text>
-<rect x="84.0" y="56.0" width="10.0" height="10.0" rx="3" fill="#8c959f"/>
+<rect x="84.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#8c959f"/>
 <text x="100.0" y="65.0" fill="#59636e" font-size="12" text-anchor="start" font-weight="400">1.65 bpw</text>
-<rect x="6.0" y="247.6" width="33.0" height="26.4" rx="3" fill="#d9480f"/>
-<text x="22.5" y="240.6" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">28</text>
-<rect x="41.0" y="248.2" width="33.0" height="25.8" rx="3" fill="#8c959f"/>
-<text x="57.5" y="241.2" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">28</text>
-<text x="40.0" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">1</text>
-<rect x="88.0" y="206.0" width="33.0" height="68.0" rx="3" fill="#d9480f"/>
-<text x="104.5" y="199.0" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">73</text>
-<rect x="123.0" y="206.9" width="33.0" height="67.1" rx="3" fill="#8c959f"/>
-<text x="139.5" y="199.9" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">72</text>
-<text x="122.0" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">4</text>
-<rect x="170.0" y="177.5" width="33.0" height="96.5" rx="3" fill="#d9480f"/>
-<text x="186.5" y="170.5" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">104</text>
-<rect x="205.0" y="179.6" width="33.0" height="94.4" rx="3" fill="#8c959f"/>
-<text x="221.5" y="172.6" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">102</text>
-<text x="204.0" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">8</text>
-<rect x="252.0" y="141.9" width="33.0" height="132.1" rx="3" fill="#d9480f"/>
-<text x="268.5" y="134.9" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">142</text>
-<rect x="287.0" y="145.6" width="33.0" height="128.4" rx="3" fill="#8c959f"/>
-<text x="303.5" y="138.6" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">139</text>
-<text x="286.0" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">16</text>
-<rect x="334.0" y="109.9" width="33.0" height="164.1" rx="3" fill="#d9480f"/>
-<text x="350.5" y="102.9" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">177</text>
-<rect x="369.0" y="116.6" width="33.0" height="157.4" rx="3" fill="#8c959f"/>
-<text x="385.5" y="109.6" fill="#1f2328" font-size="11.5" text-anchor="middle" font-weight="600">170</text>
-<text x="368.0" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">32</text>
-<line x1="0" x2="412" y1="274" y2="274" stroke="#d8dee4"/>
-<text x="206.0" y="316.0" fill="#59636e" font-size="12" text-anchor="middle" font-weight="400">concurrent sequences (steady-state at 16, 32)</text>
-<rect x="454.0" y="193.7" width="26.0" height="80.3" rx="3" fill="#d9480f"/>
-<text x="465.0" y="186.7" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">721</text>
-<rect x="483.0" y="194.8" width="26.0" height="79.2" rx="3" fill="#8c959f"/>
-<text x="498.0" y="187.8" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">712</text>
-<text x="481.5" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">512</text>
-<rect x="525.0" y="163.1" width="26.0" height="110.9" rx="3" fill="#d9480f"/>
-<text x="536.0" y="156.1" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">997</text>
-<rect x="554.0" y="164.3" width="26.0" height="109.7" rx="3" fill="#8c959f"/>
-<text x="569.0" y="157.3" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">986</text>
-<text x="552.5" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">1K</text>
-<rect x="596.0" y="140.9" width="26.0" height="133.1" rx="3" fill="#d9480f"/>
-<text x="607.0" y="133.9" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,196</text>
-<rect x="625.0" y="142.1" width="26.0" height="131.9" rx="3" fill="#8c959f"/>
-<text x="640.0" y="135.1" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,186</text>
-<text x="623.5" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">2K</text>
-<rect x="667.0" y="119.9" width="26.0" height="154.1" rx="3" fill="#d9480f"/>
-<text x="678.0" y="112.9" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,385</text>
-<rect x="696.0" y="121.0" width="26.0" height="153.0" rx="3" fill="#8c959f"/>
-<text x="711.0" y="114.0" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,376</text>
-<text x="694.5" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">4K</text>
-<rect x="738.0" y="116.7" width="26.0" height="157.3" rx="3" fill="#d9480f"/>
-<text x="749.0" y="109.7" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,414</text>
-<rect x="767.0" y="117.2" width="26.0" height="156.8" rx="3" fill="#8c959f"/>
-<text x="782.0" y="110.2" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,410</text>
-<text x="765.5" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">8K</text>
-<rect x="809.0" y="110.7" width="26.0" height="163.3" rx="3" fill="#d9480f"/>
-<text x="820.0" y="103.7" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,468</text>
-<rect x="838.0" y="111.4" width="26.0" height="162.6" rx="3" fill="#8c959f"/>
-<text x="853.0" y="104.4" fill="#1f2328" font-size="10.0" text-anchor="middle" font-weight="600">1,462</text>
-<text x="836.5" y="294.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">16K</text>
-<line x1="452" x2="880" y1="274" y2="274" stroke="#d8dee4"/>
-<text x="666.0" y="316.0" fill="#59636e" font-size="12" text-anchor="middle" font-weight="400">prompt tokens</text>
+<rect x="168.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#0f766e"/>
+<text x="184.0" y="65.0" fill="#59636e" font-size="12" text-anchor="start" font-weight="400">3.125 bpw (1× NVMe)</text>
+<rect x="4.0" y="253.0" width="19.0" height="27.0" rx="2.5" fill="#d9480f"/>
+<text x="13.5" y="247.0" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">28</text>
+<rect x="25.0" y="253.7" width="19.0" height="26.3" rx="2.5" fill="#8c959f"/>
+<text x="34.5" y="247.7" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">28</text>
+<rect x="46.0" y="255.8" width="19.0" height="24.2" rx="2.5" fill="#0f766e"/>
+<text x="55.5" y="249.8" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">26</text>
+<text x="34.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">1</text>
+<rect x="76.0" y="210.5" width="25.0" height="69.5" rx="2.5" fill="#d9480f"/>
+<text x="88.5" y="204.5" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">73</text>
+<rect x="103.0" y="211.4" width="25.0" height="68.6" rx="2.5" fill="#8c959f"/>
+<text x="115.5" y="205.4" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">72</text>
+<text x="102.0" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">4</text>
+<rect x="142.0" y="181.4" width="25.0" height="98.6" rx="2.5" fill="#d9480f"/>
+<text x="154.5" y="175.4" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">104</text>
+<rect x="169.0" y="183.5" width="25.0" height="96.5" rx="2.5" fill="#8c959f"/>
+<text x="181.5" y="177.5" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">102</text>
+<text x="168.0" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">8</text>
+<rect x="208.0" y="145.0" width="25.0" height="135.0" rx="2.5" fill="#d9480f"/>
+<text x="220.5" y="139.0" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">142</text>
+<rect x="235.0" y="148.7" width="25.0" height="131.3" rx="2.5" fill="#8c959f"/>
+<text x="247.5" y="142.7" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">139</text>
+<text x="234.0" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">16</text>
+<rect x="274.0" y="112.2" width="25.0" height="167.8" rx="2.5" fill="#d9480f"/>
+<text x="286.5" y="106.2" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">177</text>
+<rect x="301.0" y="119.0" width="25.0" height="161.0" rx="2.5" fill="#8c959f"/>
+<text x="313.5" y="113.0" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">170</text>
+<text x="300.0" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">32</text>
+<line x1="0" x2="334" y1="280" y2="280" stroke="#d8dee4"/>
+<text x="167.0" y="320.0" fill="#59636e" font-size="11.5" text-anchor="middle" font-weight="400">concurrent sequences (3.125: 1-seq all-hit)</text>
+<text x="167.0" y="335.0" fill="#59636e" font-size="11" text-anchor="middle" font-weight="400">steady-state GPU argmax at 16 &amp; 32</text>
+<rect x="372.0" y="199.0" width="23.0" height="81.0" rx="2.5" fill="#d9480f"/>
+<text x="381.0" y="193.0" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">721</text>
+<rect x="397.0" y="200.0" width="23.0" height="80.0" rx="2.5" fill="#8c959f"/>
+<text x="408.5" y="194.0" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">712</text>
+<rect x="422.0" y="210.7" width="23.0" height="69.3" rx="2.5" fill="#0f766e"/>
+<text x="436.0" y="204.7" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">616</text>
+<text x="408.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">512</text>
+<rect x="457.0" y="168.0" width="23.0" height="112.0" rx="2.5" fill="#d9480f"/>
+<text x="466.0" y="162.0" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">997</text>
+<rect x="482.0" y="169.2" width="23.0" height="110.8" rx="2.5" fill="#8c959f"/>
+<text x="493.5" y="163.2" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">986</text>
+<rect x="507.0" y="180.4" width="23.0" height="99.6" rx="2.5" fill="#0f766e"/>
+<text x="521.0" y="174.4" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">887</text>
+<text x="493.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">1K</text>
+<rect x="542.0" y="145.6" width="23.0" height="134.4" rx="2.5" fill="#d9480f"/>
+<text x="551.0" y="139.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.20k</text>
+<rect x="567.0" y="146.8" width="23.0" height="133.2" rx="2.5" fill="#8c959f"/>
+<text x="578.5" y="140.8" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.19k</text>
+<rect x="592.0" y="156.7" width="23.0" height="123.3" rx="2.5" fill="#0f766e"/>
+<text x="606.0" y="150.7" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.10k</text>
+<text x="578.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">2K</text>
+<rect x="627.0" y="124.4" width="23.0" height="155.6" rx="2.5" fill="#d9480f"/>
+<text x="636.0" y="118.4" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.39k</text>
+<rect x="652.0" y="125.4" width="23.0" height="154.6" rx="2.5" fill="#8c959f"/>
+<text x="663.5" y="119.4" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.38k</text>
+<rect x="677.0" y="142.2" width="23.0" height="137.8" rx="2.5" fill="#0f766e"/>
+<text x="691.0" y="136.2" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.23k</text>
+<text x="663.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">4K</text>
+<rect x="712.0" y="121.1" width="23.0" height="158.9" rx="2.5" fill="#d9480f"/>
+<text x="721.0" y="115.1" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.41k</text>
+<rect x="737.0" y="121.6" width="23.0" height="158.4" rx="2.5" fill="#8c959f"/>
+<text x="748.5" y="115.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.41k</text>
+<rect x="762.0" y="126.7" width="23.0" height="153.3" rx="2.5" fill="#0f766e"/>
+<text x="776.0" y="120.7" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.36k</text>
+<text x="748.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">8K</text>
+<rect x="797.0" y="115.1" width="23.0" height="164.9" rx="2.5" fill="#d9480f"/>
+<text x="806.0" y="109.1" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.47k</text>
+<rect x="822.0" y="115.8" width="23.0" height="164.2" rx="2.5" fill="#8c959f"/>
+<text x="833.5" y="109.8" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.46k</text>
+<rect x="847.0" y="149.6" width="23.0" height="130.4" rx="2.5" fill="#0f766e"/>
+<text x="861.0" y="143.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.16k</text>
+<text x="833.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">16K</text>
+<line x1="366" x2="880" y1="280" y2="280" stroke="#d8dee4"/>
+<text x="623.0" y="320.0" fill="#59636e" font-size="11.5" text-anchor="middle" font-weight="400">prompt tokens (1× Gen4 NVMe for 3.125 bpw)</text>
 </svg>
