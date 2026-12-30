@@ -10,7 +10,7 @@ There is no Docker, PyTorch or Python in the serving path. The GPU kernels are w
 
 ## Performance
 
-Version 0.0.6 on a GMKtec EVO-X2 with default clocks. Each bar is the best of 4 rounds (1.55 bpw) or 3 rounds (1.65 bpw), because the test SSD sometimes slows down sharply; [the benchmarks page](docs/BENCHMARKS.md#version-006) shows what that does to speed.
+Charts below are from version 0.0.6 on a GMKtec EVO-X2 with default clocks (best of 4 rounds at 1.55 bpw or 3 rounds at 1.65 bpw, because the test SSD sometimes slows down sharply). Version 0.0.7 adds `3.125 bpw` SSD-streamed MoE and further lifts `1.65 bpw` (`+4.8%` `T=1`, `+10.9%` `Verify T=6`, `+17.6–21.2%` prefill); see [the benchmarks page](docs/BENCHMARKS.md) for full `v0.0.7` and `v0.0.6` tables.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/workloads-dark.svg">
@@ -55,12 +55,12 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ### 2. Get the server
 
 ```bash
-curl -LO https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases/download/v0.0.6/HTR-Loom-Serve-DeepSeek-v0.0.6-linux-x86_64-gfx1151.tar.gz
-tar xf HTR-Loom-Serve-DeepSeek-v0.0.6-linux-x86_64-gfx1151.tar.gz
-cd HTR-Loom-Serve-DeepSeek-v0.0.6-linux-x86_64-gfx1151
+curl -LO https://github.com/HawgAuto/HTR-Loom-Serve-DeepSeek/releases/download/v0.0.7/HTR-Loom-Serve-DeepSeek-v0.0.7-linux-x86_64-gfx1151.tar.gz
+tar xf HTR-Loom-Serve-DeepSeek-v0.0.7-linux-x86_64-gfx1151.tar.gz
+cd HTR-Loom-Serve-DeepSeek-v0.0.7-linux-x86_64-gfx1151
 ```
 
-The package contains the server, its one library, the GPU kernels and the Engram metadata. To compile it yourself, see [Build from source](#build-from-source).
+The package contains `dsv41-loom-serve`, `dsv41-repack-htr`, `libhrx.so`, all 27 GPU kernels (plus 2 optional NPU kernels), and the Engram metadata. To compile it yourself, see [Build from source](#build-from-source).
 
 ### 3. Download the model
 
@@ -111,7 +111,7 @@ build/dsv41-loom-serve \
   --host 127.0.0.1 --port 8000
 ```
 
-Measured on Strix Halo (1M context, 2× Gen4 NVMe, `K3P v2` intra-expert 2× NVMe striping at **13.05 GB/s** `O_DIRECT` + EB-Hyp eviction + `dual_t16_soa_ks4`/VOPD BF16 GEMV + 8-wave `b128` `k3p_dedup8` + zero-copy full-graph DSpark-5 at **4.96–4.99 ms** + exact 128-boundary `win40+DSpark` saved-window prefix cache + calibrated streaming Tree-Shrink DP + MALL-LRU `EXP14` Layer-First Super-Block prefill): **29.5 tok/s** avg (**35.35 tok/s** peak; **54.3–63.2 tok/s** avg / **78.8 tok/s** peak GPU-only) on settled same-domain C++20 multi-turn coding (**26.6 tok/s** avg / **29.30 tok/s** peak with `<think>` reasoning, **96.2–98.8%** cache hit rate at `100–103 GiB` UMA cache, **100%** saved-window prefix resume in `0.8–2.6 ms`, `0` swap), **24.75–24.78 tok/s** (`40.35–40.40 ms`) warm `T=1` all-hit ceiling, and **1,464–1,489 tok/s** warm (**1,100 tok/s** cold NVMe) Layer-First prefill at 24.7K (**1,060–1,079 tok/s** at 7.0K). These kernel and runtime improvements also lift `1.65 bpw` 1M-context prefill to **1,365–1,407 / 1,390–1,394 / 1,424–1,429 tok/s** (4K / 8K / 16K), `Decode T=1` to **36.30 ms** (`27.55 tok/s`, `+2.1%` vs v0.0.6), `Verify T=6` to **61.77 ms** (`+7.2%` vs v0.0.6), and `DSpark-5` to **5.09 ms**. NVMe KV prefix disk caching is opt-in (`--cache-disk-gb 0` default) to avoid unsolicited SSD wear, and requests can be inspected or cancelled via `GET /v1/requests` and `POST /v1/requests/{id}/cancel`.
+Measured in **v0.0.7** on Strix Halo (1M context, 2× Gen4 NVMe, `K3P v2` intra-expert 2× NVMe striping at **12.87–13.05 GB/s** `O_DIRECT` + `ADAPT_LOG` EB-Hyp eviction + precision-gated real-router look-ahead `-7.0%` misses + Pure-Loom Wave32 mHC/QKV-RoPE/Split-K kernels + `dual_t16_soa_ks4`/VOPD BF16 GEMV + 8-wave `b128` `k3p_dedup8` + zero-copy full-graph DSpark-5 at **4.96–4.99 ms** + exact 128-boundary `win40+DSpark` saved-window prefix cache + calibrated streaming Tree-Shrink DP + MALL-LRU `EXP14` Layer-First Super-Block prefill): **29.5 tok/s** avg (**35.35 tok/s** peak; **54.3–63.2 tok/s** avg / **78.8 tok/s** peak GPU-only) on settled same-domain C++20 multi-turn coding (**26.6 tok/s** avg / **29.30 tok/s** peak with `<think>` reasoning, **96.2–98.8%** cache hit rate at `100–103 GiB` UMA cache, **100%** saved-window prefix resume in `0.8–2.6 ms`, `0` swap), **25.50 tok/s** (`39.27 ms`) warm `T=1` all-hit ceiling (**75.66 ms** `Verify T=6 @ 4K`), and **1,464–1,489 tok/s** warm (**1,100 tok/s** cold NVMe) Layer-First prefill at 24.7K (**1,060–1,079 tok/s** at 7.0K). These kernel and runtime improvements also lift `1.65 bpw` 1M-context prefill to **1,365–1,407 / 1,390–1,394 / 1,424–1,429 tok/s** (4K / 8K / 16K), `Decode T=1` to **35.31 ms** (**28.35 tok/s**, `+4.8%` vs v0.0.6), `BATCH_B1` to **35.15 ms** (**28.50 tok/s**), `Verify T=6` to **59.01 ms** (`+10.9%` vs v0.0.6), and `DSpark-5` to **5.09 ms**. NVMe KV prefix disk caching is opt-in (`--cache-disk-gb 0` default) to avoid unsolicited SSD wear, and requests can be inspected or cancelled via `GET /v1/requests` and `POST /v1/requests/{id}/cancel`.
 
 ## Build from source
 
@@ -146,7 +146,8 @@ python3 -m venv .venv && .venv/bin/pip install "tokenizers<1" numpy
 | `POST /v1/completions` | Text completion |
 | `POST /v1/messages` | Anthropic Messages |
 | `GET /v1/models` | Model list |
-| `GET /health`, `GET /metrics` | Status and Prometheus metrics |
+| `GET /v1/requests`, `POST /v1/requests/{id}/cancel` | Inspect or cancel active/queued requests |
+| `GET /health`, `GET /metrics` | Status and Prometheus metrics (incl. cancellation & cache counters) |
 
 ### Streaming
 

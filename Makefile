@@ -92,7 +92,7 @@ all: hsaco server
 help:
 	@echo "Targets:"
 	@echo "  all      GPU code objects + build/dsv41-loom-serve (default)"
-	@echo "  hsaco    GPU code objects only (20 Loom + 4 HIP modules)"
+	@echo "  hsaco    GPU code objects only (23 Loom + 4 HIP modules)"
 	@echo "  server   build/dsv41-loom-serve only"
 	@echo "  xdna     optional XDNA2 NPU shared-expert binaries"
 	@echo "  tests    test and benchmark binaries"
@@ -277,6 +277,7 @@ HRX_EXT     := $(HRX_ROOT)/bazel-$(notdir $(realpath $(HRX_ROOT)))/external
 dist: all xdna $(BUILD)/engram_meta.bin
 	rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)/build $(DIST_DIR)/licenses
 	$(CXX) $(CXXFLAGS) -s $(BUILD)/main.o $(RT_OBJS) $(SRV_OBJS) -L$(HRX_LIB) -Wl,-rpath,'$$ORIGIN' -lhrx -lpthread -lm -o $(DIST_DIR)/build/dsv41-loom-serve
+	$(CXX) $(CXXFLAGS) -s tools/dsv41_repack_htr.cpp $(BUILD)/safetensors.o -lpthread -lm -o $(DIST_DIR)/build/dsv41-repack-htr
 	install -m 755 $(HRX_LIB)/libhrx.so $(DIST_DIR)/build/
 	install -m 644 $(ALL_HSACOS) $(XDNA_BINS) $(BUILD)/engram_meta.bin $(DIST_DIR)/build/
 	install -m 644 README.md CHANGELOG.md LICENSE VERSION $(DIST_DIR)/

@@ -11,7 +11,7 @@ Before comparing numbers:
 
 The charts in the main README are drawn from the [version 0.0.6](#version-006) tables by [`assets/charts.py`](../assets/charts.py).
 
-## 3.125 bpw (`K3Plus` SSD-streamed) & 1.65 bpw (Waves 12A–22E)
+## Version 0.0.7 — 3.125 bpw (`K3Plus` SSD-streamed) & 1.65 bpw (Waves 12A–24)
 
 Measured on 2026-12-29 on one GMKtec EVO-X2 (AMD Strix Halo `gfx1151`, 40 CUs, 128 GB LPDDR5X-8000, default clocks, 2× Gen4 NVMe `O_DIRECT` striping at `13.05 GB/s`, Engram ON, 1M context `--ctx-size 1048576`, `SwapDelta <= 0`, `MemAvailable >= 5.0 GiB`, all `488` kernels across `27` `.hsaco` files audited at Wave32 with `0` spills / `0` private scratch).
 
@@ -21,10 +21,10 @@ Waves 21C–22D add zero-copy full-graph DSpark tree chains, 4-way K-split `t16_
 
 | Metric | Latency | Throughput / Notes |
 |---|---:|---|
-| Undrafted decode `T = 1` (all-hit ceiling) | **`40.35–40.40 ms`** | **`24.75–24.78 tok/s`** (`-0.27 ms` vs W21D via 8-wave `b128` `k3p_dedup8`; `8.00 GB` weights/tok) |
+| Undrafted decode `T = 1` (all-hit ceiling, `pos=64`, Wave 23D-2) | **`39.27 ms`** | **`25.50 tok/s`** (`-1.1 ms` vs W22E via SOA `eng_wkv`, YOCO `comp_kv_unpack` cache, Pure-Loom Wave32 mHC/QKV-RoPE/Split-K) |
 | Speculative verify `T = 2` (all-hit) | **`52.45–52.51 ms`** | `19.04–19.07 steps/s` (`-1.85 ms` vs W21C) |
 | Speculative verify `T = 4` (all-hit) | **`65.85–66.03 ms`** | `15.15–15.19 steps/s` (`-1.69 ms` vs W21C) |
-| Speculative verify `T = 6` (all-hit) | **`77.91–77.93 ms`** | `12.83 steps/s` (`-1.46 ms` vs W21C) |
+| Speculative verify `T = 6` (all-hit, `pos=4096`, Wave 23D-2) | **`75.66 ms`** | **`13.22 steps/s`** (`-2.25 ms` vs W22E) |
 | Speculative verify `T = 8` (all-hit) | **`90.28–90.38 ms`** | `11.07 steps/s` (`-0.91 ms` vs W21C) |
 | DSpark-5 `draft_tree_chain` (`K = 5`) | **`4.96–4.99 ms`** | **`-0.65 ms` (`-11.6%`)** vs W20C: full-graph chain + `dual_t16_k16_ks4` + VOPD BF16 router + 128-row Q4 Markov v2 |
 
@@ -39,6 +39,7 @@ Wave 22A captures exact `128`-boundary `win40 + DSpark` prefix-cache snapshots i
 | **5-turn C++20 coding** (Wave 22E `CAL_LAT` vs `OLD_LAT`, `100 GiB`, `320` tok/turn) | **`95.0–96.1%`** | **`7.4`** (Turn 5) | **`63.2 tok/s`** avg (**`78.81 tok/s`** peak) | **`25.85 tok/s`** avg (**`29.65 tok/s`** Turn 5; `1.66–2.65 s` TTFT) |
 | **4-turn C++20 coding** (Wave 22A settled T4, `100%` saved-window resume) | **`98.8%`** (settled `ema_mpt`) | **`2.81`** (settled `ema_mpt`) | — | **`32.71 tok/s`** (`1.47 s` TTFT vs `2.53 s` pre-W22A) |
 | **6-turn C++20 coding** (`thinking=True`, 5 healthy turns / 3,500 tok, `103.3 GiB`) | **`96.2%`** (`95.7–97.1%`) | **`8.1`** (`7.1–8.9`) | **`50.3 tok/s`** avg (**`57.97 tok/s`** peak) | **`26.6 tok/s`** avg (**`29.30 tok/s`** peak) |
+| **6-turn production `Dsv41Scheduler`** (Wave 24 real-router look-ahead `Probe A` vs `OFF`, `~100 GiB`) | **`96.3%`** (Turn 6) | **`-7.0%` misses** (`15,321 -> 14,246`) | — | **`25.55–29.03 tok/s`** warm turns (`+4.0%` wall on 4-turn `V5` `16.96s -> 16.31s` @ `64.6%` prec, `-10.0%` SSD blk `T=1`, bit-exact FNV-1a) |
 
 ### 3.125 bpw Layer-First Super-Block prefill (`1M` ctx, `92 GiB` UMA cache, `ub=2048`, `ring=32`)
 
@@ -52,17 +53,17 @@ Waves 21A–22E combine 1-pass `woa8`, `{dlc=1}`/`v_permlanex16`/vec `dense_f16`
 
 ### 1.65 bpw zero-regression verification & speedup (`1M` ctx, Engram ON)
 
-All Wave 21A–22E dense/MoE/indexer/prefill/DSpark optimizations carry over directly to `1.65 bpw` with zero regression (`PF4K/PF16K/T1/T6 cos = 1.00000000, max_abs = 0.0`):
+All Wave 21A–23D-2 dense/MoE/indexer/prefill/DSpark/Pure-Loom optimizations carry over directly to `1.65 bpw` with zero regression (`htr_w11_moe.loom` and `htr_w11_rht128.loom` hot kernels untouched; `PF4K/PF16K/T1/T6 cos = 1.00000000, max_abs = 0.0`):
 
-| Metric (`1.65 bpw`, `1M` ctx) | `v0.0.6` (`f5534b5`) | Wave 21D | Current (Waves 12A–22E) | Delta vs `v0.0.6` |
+| Metric (`1.65 bpw`, `1M` ctx) | `v0.0.6` (`f5534b5`) | Wave 22E | **`v0.0.7` (Waves 12A–24)** | Delta vs `v0.0.6` |
 |---|---:|---:|---:|---:|
-| Decode `B = 1` (`decode_step` / 64-tok loop) | `37.08 ms` (`26.97 tok/s`) | `37.26 ms` (`26.84 tok/s`) | **`36.30 ms` (`27.55 tok/s`)** / `27.06 tok/s` | **`-0.78 ms` (`+2.1%`)** |
-| Verify `T = 4` (`verify_tree_slot`) | — | `53.81 ms` | **`52.44–52.68 ms`** | `-2.47 ms` vs W20C |
-| Verify `T = 6` (`verify_tree_slot`) | `66.24 ms` | `63.36 ms` | **`61.77–61.78 ms`** | **`-4.46 ms` (`+7.2%`)** |
-| DSpark-5 `draft_tree_chain` (`K = 5`) | — | `5.21 ms` | **`5.09–5.14 ms`** | **`-0.70 ms` (`-12.0%`)** vs W20C |
-| Prefill `4,096` tok (`1M` ctx) | `3,529 ms` (`1,160.6 tok/s`) | `2,951–3,003 ms` | **`2,911–3,000 ms` (`1,365–1,407 tok/s`)** | **`+17.6–21.2%`** |
-| Prefill `8,192` tok (`1M` ctx) | — | `5,912 ms` (`1,385.7 tok/s`) | **`5,877–5,895 ms` (`1,390–1,394 tok/s`)** | `-73 ms` vs W20C |
-| Prefill `16,384` tok (`1M` ctx) | — | `11,544 ms` (`1,419.2 tok/s`) | **`11,465–11,504 ms` (`1,424–1,429 tok/s`)** | `-225 ms` vs W20C |
+| Decode `B = 1` (`T = 1` / `BATCH_B1`) | `37.08 ms` (`26.97 tok/s`) | `36.30 ms` (`27.55 tok/s`) | **`35.31 ms` (`28.35 tok/s`)** / **`35.15 ms` (`28.50 tok/s`)** | **`-1.77 ms` (`+4.8%`)** |
+| Verify `T = 4` (`verify_tree_slot`) | — | `52.44–52.68 ms` | **`52.44–52.68 ms`** | `-2.47 ms` vs W20C |
+| Verify `T = 6` (`verify_tree_slot`) | `66.24 ms` | `61.77–61.78 ms` | **`59.01 ms`** | **`-7.23 ms` (`+10.9%`)** |
+| DSpark-5 `draft_tree_chain` (`K = 5`) | — | `5.09–5.14 ms` | **`5.09–5.14 ms`** | **`-0.70 ms` (`-12.0%`)** vs W20C |
+| Prefill `4,096` tok (`1M` ctx) | `3,529 ms` (`1,160.6 tok/s`) | `2,911–3,000 ms` | **`2,911–3,000 ms` (`1,365–1,407 tok/s`)** | **`+17.6–21.2%`** |
+| Prefill `8,192` tok (`1M` ctx) | — | `5,877–5,895 ms` | **`5,877–5,895 ms` (`1,390–1,394 tok/s`)** | `-73 ms` vs W20C |
+| Prefill `16,384` tok (`1M` ctx) | — | `11,465–11,504 ms` | **`11,465–11,504 ms` (`1,424–1,429 tok/s`)** | `-225 ms` vs W20C |
 
 ## Version 0.0.6
 

@@ -2,6 +2,30 @@
 
 The version lives in `VERSION` and `src/version.hpp`; releases are tagged `v<version>`.
 
+## 0.0.7 — 2026-12-29
+
+- **3.125 bpw (`K3Plus`) SSD-streamed MoE runtime:** runs the near-lossless 208.1 GiB (`96.47%` QuantMark Fidelity) asymmetric `K3/K4` checkpoint on a single 128 GB Strix Halo host with zero swap (`MemAvailable >= 5–8 GiB`):
+  - Dedicated branchless `k3p` Wave32-SoA GPU kernels (`htr_w11_moe_k3p.hsaco`, `htr_w11_moe_k3p_d8.hsaco`, `htr_w11_moe_k3p_f16.hsaco`; all `27` `.hsaco` modules pass strict ISA audit with `0` spills, `0` private/scratch ops, `0` `v_div`, matching FP64 to `cos = 0.999999–1.000000` and sustaining `218–228 GB/s` cold-DRAM bandwidth).
+  - `dsv41-repack-htr` repacks routed MoE safetensors into `4096 B`-aligned Wave32-SoA direct-DMA stripes (`K3P v2/v3` weighted intra-expert 2× NVMe striping, `12.87–13.05 GB/s` `O_DIRECT`, `<=1 MiB` SQE sub-chunking, `w13`-first queue).
+  - Two-pool exact UMA `HtrExpertCache` (`~95–105 GiB`, `NOHUGEPAGE`), `ADAPT_LOG` Empirical-Bayes Hyperbolic (`ebhyp-log25`, `pool_a_frac=0.57`) eviction, `Hits-Before-Misses` GPU/NVMe overlap, `--load-hot-experts` / `--save-hot-experts` persistence, and per-drive `NvmeIoArbiter` co-scheduling with Engram.
+  - `HtrExpertCache` reliability & latency fixes: unique `piece_id` lookup on mid-flight `LoadingPred -> LoadingDemand` promotion, `eventfd` + `IORING_OP_POLL_ADD` (`~9 µs` demand wakeup), separate `w13`/`w2` promotion queues, and precision-gated real-router look-ahead (`Probe A`, `-7.0%` misses on 6-turn production `Dsv41Scheduler`, `+4.0%` wall on `V5`, `-10.0%` SSD blk on `T=1`, bit-exact FNV-1a).
+  - Streaming-native Post-Markov Tree Speculation (`verify_tree_slot`) with miss-adaptive `streaming_tree_shrink_dp`, `--spec-shed` cold-burst shedding, and partial `HrxGraph` decode capture (`stream_route_g`, `stream_sh_g`, `stream_tail[_pre]_g`).
+  - Settled same-domain C++20 multi-turn decode reaches **29.5 tok/s** avg (**35.35 tok/s** peak; **26.6–29.3 tok/s** with `<think>` reasoning), and warm `T=1` all-hit decode reaches **25.50 tok/s** (`39.27 ms`).
+- **Layer-First Super-Block prefill (`1,464–1,489 tok/s` warm / `1,100 tok/s` cold @ 24.7K, `1M` ctx):** processes `16K–32K` super-blocks one encoder layer at a time with single-layer Engram overlap, double-buffered `io_uring` ring, 64K RoPE cap at `1M` ctx, zero-spill `dsv41_idx_loom` (`3.23×` faster), MALL-LRU + `b64` `k3p_moe_f16`, `EXP14_PREFILL=1` VGPR scheduling, fused Sub-pass 3 mHC, and automatic post-prefill decode cache restoration (`cos = 0.99997` vs standard 64K-ctx ref).
+- **Cross-model GPU kernel & DSpark-5 speedups (lifting both `3.125 bpw` and `1.65 bpw`):**
+  - Pure-Loom Wave32 `dsv41_mhc_sk5_pre_rmsnorm_{t1,mt}_loom`, `dsv41_qkv_rope_win_loom`, `dsv41_sparse_attn_splitk_reduce_invrope_loom`, SOA `eng_wkv`, YOCO `comp_kv_unpack` reuse cache (`34/38` layers skipped), `dedup8_bf16`, `dual_t16_soa_k{16,20}_ks4`, VOPD `bf16_gemv_mt_ks2`, register-only DPP `fwht128_wave4`, full-vocab Q4 Markov head, and 128-WG parallel DSpark `pick_conf` & `argmax`.
+  - On `1.65 bpw` (`1M` ctx, zero regression): `Decode T=1` **35.31 ms** (**28.35 tok/s**, `+4.8%` vs `v0.0.6`), `BATCH_B1` **35.15 ms** (**28.50 tok/s**), `Verify T=6` **59.01 ms** (`+10.9%` vs `v0.0.6`), `DSpark-5` **5.09 ms**, and `4K / 8K / 16K` prefill **1,365–1,429 tok/s** (`+17.6–21.2%` vs `v0.0.6`).
+- **Exact saved-window prefix resume, incremental disk cache & multimodal prefix caching:**
+  - Captures exact 128-boundary `win40 + DSpark` prefix snapshots inside `commit_tree_path` & `run_spec_verify` (`0` byte diff across `5.375 MiB`), delivering 100% multi-turn prefix resume in `0.8–2.6 ms` (`-42%` multi-turn TTFT).
+  - Disk prefix cache writes only new blocks, flushes attention windows late (newest per chat only), and can resume from any cached block by replaying the tail.
+  - Content-hashed multimodal prefix caching and `O_DIRECT` vision weight loading (`--vision-max-tokens` 64..4096).
+- **CLI normalization & production server hardening:**
+  - Added llama.cpp-style aliases (`-m`, `-a`, `-np`, `-c`, `-ub`, `-b`, `-to`, `-cram`); legacy flags remain accepted.
+  - NVMe Tier-2 KV disk caching is now **opt-in** (`--cache-disk-gb 0` default) to prevent unsolicited SSD writes.
+  - Added client disconnect detection during prefill/decode/queue, per-request `X-Request-Id` & `--timeout`, `GET /v1/requests`, `POST /v1/requests/{id}/cancel`, and granular cancellation Prometheus counters on `GET /metrics`.
+- **Crystal runtime hooks:** merged opt-in live Engram draft prefetch, Crystal-Draft Mode B1/B2 runtime hooks, and `--crystal-moe-prefetch` with strict NVMe-idle gating.
+- **Packaging & tests:** `make dist` bundles both `build/dsv41-loom-serve` and `build/dsv41-repack-htr` alongside all `27` `.hsaco` and `2` `.xdna` binaries; added `test_k3p_kernels`, `test_htr_expert_cache`, `test_e2e_3125bpw`, `test_phase3b_hardening`, `test_prefix_cache_disk`, and `test_dsv41_crystal_wiring`.
+
 ## 0.0.6 — 2026-12-26
 
 - **Prefill runs in FP16 by default:** new FP16 kernels for the MoE and dense layers replace INT8. Against an FP64 reference, each layer's error drops from 1.1-2.0% to about 0.17%. Speed is within 3% of INT8 on long prompts, and about 10% faster at 100 tokens. `DSV41_IU8_WMMA=1` brings INT8 back.
