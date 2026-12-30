@@ -1,68 +1,68 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 536" width="880" height="536" font-family="ui-sans-serif,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img"><title>Single-request speed by workload (v0.0.7)</title>
 <text x="0.0" y="20.0" fill="#f0f3f6" font-size="17" text-anchor="start" font-weight="600">Single-request speed by workload (v0.0.7)</text>
-<text x="0.0" y="42.0" fill="#9198a1" font-size="13" text-anchor="start" font-weight="400">End-to-end tokens/s over HTTP, 1M context, Engram on, DSpark-5 (3.125 bpw on 1× Gen4 NVMe)</text>
+<text x="0.0" y="42.0" fill="#9198a1" font-size="13" text-anchor="start" font-weight="400">End-to-end tokens/s over HTTP, 1M context, Engram on, DSpark-5 (3.125 bpw on 2× Gen4 NVMe)</text>
 <rect x="0.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#ff7a3d"/>
 <text x="16.0" y="65.0" fill="#9198a1" font-size="12" text-anchor="start" font-weight="400">1.55 bpw</text>
 <rect x="84.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#6e7681"/>
 <text x="100.0" y="65.0" fill="#9198a1" font-size="12" text-anchor="start" font-weight="400">1.65 bpw</text>
 <rect x="168.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#2dd4bf"/>
-<text x="184.0" y="65.0" fill="#9198a1" font-size="12" text-anchor="start" font-weight="400">3.125 bpw (1× NVMe)</text>
+<text x="184.0" y="65.0" fill="#9198a1" font-size="12" text-anchor="start" font-weight="400">3.125 bpw (2× NVMe)</text>
 <text x="186.0" y="107.0" fill="#f0f3f6" font-size="14" text-anchor="end" font-weight="500">Python code</text>
 <text x="186.0" y="123.0" fill="#9198a1" font-size="11.5" text-anchor="end" font-weight="400">greedy</text>
 <rect x="200.0" y="86.0" width="560.7" height="15.0" rx="2.5" fill="#ff7a3d"/>
 <text x="768.7" y="98.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">55.9</text>
 <rect x="200.0" y="103.0" width="573.8" height="15.0" rx="2.5" fill="#6e7681"/>
 <text x="781.8" y="115.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">57.2</text>
-<rect x="200.0" y="120.0" width="130.7" height="15.0" rx="2.5" fill="#2dd4bf"/>
-<text x="338.7" y="132.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">13.0</text>
+<rect x="200.0" y="120.0" width="338.2" height="15.0" rx="2.5" fill="#2dd4bf"/>
+<text x="546.2" y="132.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">33.7</text>
 <text x="186.0" y="167.0" fill="#f0f3f6" font-size="14" text-anchor="end" font-weight="500">Python code</text>
 <text x="186.0" y="183.0" fill="#9198a1" font-size="11.5" text-anchor="end" font-weight="400">temperature 1.0</text>
 <rect x="200.0" y="146.0" width="540.3" height="15.0" rx="2.5" fill="#ff7a3d"/>
 <text x="748.3" y="158.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">53.9</text>
 <rect x="200.0" y="163.0" width="535.1" height="15.0" rx="2.5" fill="#6e7681"/>
 <text x="743.1" y="175.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">53.3</text>
-<rect x="200.0" y="180.0" width="170.3" height="15.0" rx="2.5" fill="#2dd4bf"/>
-<text x="378.3" y="192.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">17.0</text>
+<rect x="200.0" y="180.0" width="346.9" height="15.0" rx="2.5" fill="#2dd4bf"/>
+<text x="554.9" y="192.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">34.6</text>
 <text x="186.0" y="227.0" fill="#f0f3f6" font-size="14" text-anchor="end" font-weight="500">8-prompt suite</text>
 <text x="186.0" y="243.0" fill="#9198a1" font-size="11.5" text-anchor="end" font-weight="400">greedy</text>
 <rect x="200.0" y="206.0" width="481.0" height="15.0" rx="2.5" fill="#ff7a3d"/>
 <text x="689.0" y="218.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">48.0</text>
 <rect x="200.0" y="223.0" width="463.8" height="15.0" rx="2.5" fill="#6e7681"/>
 <text x="671.8" y="235.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">46.2</text>
-<rect x="200.0" y="240.0" width="105.8" height="15.0" rx="2.5" fill="#2dd4bf"/>
-<text x="313.8" y="252.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">10.6</text>
+<rect x="200.0" y="240.0" width="214.2" height="15.0" rx="2.5" fill="#2dd4bf"/>
+<text x="422.2" y="252.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">21.4</text>
 <text x="186.0" y="287.0" fill="#f0f3f6" font-size="14" text-anchor="end" font-weight="500">8-prompt suite</text>
 <text x="186.0" y="303.0" fill="#9198a1" font-size="11.5" text-anchor="end" font-weight="400">temperature 1.0</text>
 <rect x="200.0" y="266.0" width="444.0" height="15.0" rx="2.5" fill="#ff7a3d"/>
 <text x="652.0" y="278.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">44.3</text>
 <rect x="200.0" y="283.0" width="449.6" height="15.0" rx="2.5" fill="#6e7681"/>
 <text x="657.6" y="295.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">44.8</text>
-<rect x="200.0" y="300.0" width="110.0" height="15.0" rx="2.5" fill="#2dd4bf"/>
-<text x="318.0" y="312.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">11.0</text>
+<rect x="200.0" y="300.0" width="218.5" height="15.0" rx="2.5" fill="#2dd4bf"/>
+<text x="426.5" y="312.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">21.8</text>
 <text x="186.0" y="347.0" fill="#f0f3f6" font-size="14" text-anchor="end" font-weight="500">Technical explanation</text>
 <text x="186.0" y="363.0" fill="#9198a1" font-size="11.5" text-anchor="end" font-weight="400">greedy</text>
 <rect x="200.0" y="326.0" width="422.7" height="15.0" rx="2.5" fill="#ff7a3d"/>
 <text x="630.7" y="338.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">42.1</text>
 <rect x="200.0" y="343.0" width="441.8" height="15.0" rx="2.5" fill="#6e7681"/>
 <text x="649.8" y="355.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">44.0</text>
-<rect x="200.0" y="360.0" width="124.9" height="15.0" rx="2.5" fill="#2dd4bf"/>
-<text x="332.9" y="372.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">12.4</text>
+<rect x="200.0" y="360.0" width="269.0" height="15.0" rx="2.5" fill="#2dd4bf"/>
+<text x="490.4" y="372.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">26.8</text>
 <text x="186.0" y="407.0" fill="#f0f3f6" font-size="14" text-anchor="end" font-weight="500">Reasoning</text>
 <text x="186.0" y="423.0" fill="#9198a1" font-size="11.5" text-anchor="end" font-weight="400">temperature 0.6</text>
 <rect x="200.0" y="386.0" width="382.3" height="15.0" rx="2.5" fill="#ff7a3d"/>
 <text x="590.3" y="398.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">38.1</text>
 <rect x="200.0" y="403.0" width="411.2" height="15.0" rx="2.5" fill="#6e7681"/>
 <text x="619.2" y="415.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">41.0</text>
-<rect x="200.0" y="420.0" width="95.4" height="15.0" rx="2.5" fill="#2dd4bf"/>
-<text x="303.4" y="432.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">9.5</text>
+<rect x="200.0" y="420.0" width="206.4" height="15.0" rx="2.5" fill="#2dd4bf"/>
+<text x="414.4" y="432.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">20.6</text>
 <text x="186.0" y="467.0" fill="#f0f3f6" font-size="14" text-anchor="end" font-weight="500">Creative prose</text>
 <text x="186.0" y="483.0" fill="#9198a1" font-size="11.5" text-anchor="end" font-weight="400">temperature 0.7</text>
 <rect x="200.0" y="446.0" width="298.9" height="15.0" rx="2.5" fill="#ff7a3d"/>
 <text x="506.9" y="458.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">29.8</text>
 <rect x="200.0" y="463.0" width="285.2" height="15.0" rx="2.5" fill="#6e7681"/>
 <text x="493.2" y="475.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">28.4</text>
-<rect x="200.0" y="480.0" width="86.7" height="15.0" rx="2.5" fill="#2dd4bf"/>
-<text x="294.7" y="492.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">8.6</text>
+<rect x="200.0" y="480.0" width="176.0" height="15.0" rx="2.5" fill="#2dd4bf"/>
+<text x="384.0" y="492.0" fill="#f0f3f6" font-size="12.5" text-anchor="start" font-weight="600">17.5</text>
 <line x1="482.4" x2="482.4" y1="80" y2="500" stroke="#f0f3f6" stroke-width="1.5" stroke-dasharray="4 4" opacity=".75"/>
 <text x="482.4" y="520.0" fill="#9198a1" font-size="12" text-anchor="middle" font-weight="400">no drafting: 28.5 / 27.8 (3.125 all-hit: 25.5)</text>
 </svg>

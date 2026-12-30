@@ -2,13 +2,13 @@
 <text x="0.0" y="20.0" fill="#1f2328" font-size="17" text-anchor="start" font-weight="600">Batched decode (v0.0.7)</text>
 <text x="0.0" y="42.0" fill="#59636e" font-size="13" text-anchor="start" font-weight="400">Aggregate tokens/s, Engram on</text>
 <text x="366.0" y="20.0" fill="#1f2328" font-size="17" text-anchor="start" font-weight="600">Prefill (v0.0.7)</text>
-<text x="366.0" y="42.0" fill="#59636e" font-size="13" text-anchor="start" font-weight="400">Tokens/s by prompt length, 1M ctx, Engram on (3.125 bpw: 1,446 at 24.7K)</text>
+<text x="366.0" y="42.0" fill="#59636e" font-size="13" text-anchor="start" font-weight="400">Tokens/s by prompt length, 1M ctx, Engram on (3.125 bpw: 1,486 at 24.7K)</text>
 <rect x="0.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#d9480f"/>
 <text x="16.0" y="65.0" fill="#59636e" font-size="12" text-anchor="start" font-weight="400">1.55 bpw</text>
 <rect x="84.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#8c959f"/>
 <text x="100.0" y="65.0" fill="#59636e" font-size="12" text-anchor="start" font-weight="400">1.65 bpw</text>
 <rect x="168.0" y="56.0" width="10.0" height="10.0" rx="2.5" fill="#0f766e"/>
-<text x="184.0" y="65.0" fill="#59636e" font-size="12" text-anchor="start" font-weight="400">3.125 bpw (1× NVMe)</text>
+<text x="184.0" y="65.0" fill="#59636e" font-size="12" text-anchor="start" font-weight="400">3.125 bpw (2× NVMe)</text>
 <rect x="4.0" y="253.0" width="19.0" height="27.0" rx="2.5" fill="#d9480f"/>
 <text x="13.5" y="247.0" fill="#1f2328" font-size="10.5" text-anchor="middle" font-weight="600">28</text>
 <rect x="25.0" y="253.7" width="19.0" height="26.3" rx="2.5" fill="#8c959f"/>
@@ -43,44 +43,44 @@
 <text x="381.0" y="193.0" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">721</text>
 <rect x="397.0" y="200.0" width="23.0" height="80.0" rx="2.5" fill="#8c959f"/>
 <text x="408.5" y="194.0" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">712</text>
-<rect x="422.0" y="210.7" width="23.0" height="69.3" rx="2.5" fill="#0f766e"/>
-<text x="436.0" y="204.7" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">616</text>
+<rect x="422.0" y="211.3" width="23.0" height="68.7" rx="2.5" fill="#0f766e"/>
+<text x="436.0" y="205.3" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">612</text>
 <text x="408.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">512</text>
 <rect x="457.0" y="168.0" width="23.0" height="112.0" rx="2.5" fill="#d9480f"/>
 <text x="466.0" y="162.0" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">997</text>
 <rect x="482.0" y="169.2" width="23.0" height="110.8" rx="2.5" fill="#8c959f"/>
 <text x="493.5" y="163.2" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">986</text>
-<rect x="507.0" y="180.4" width="23.0" height="99.6" rx="2.5" fill="#0f766e"/>
-<text x="521.0" y="174.4" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">887</text>
+<rect x="507.0" y="185.8" width="23.0" height="94.2" rx="2.5" fill="#0f766e"/>
+<text x="521.0" y="179.8" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">838</text>
 <text x="493.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">1K</text>
 <rect x="542.0" y="145.6" width="23.0" height="134.4" rx="2.5" fill="#d9480f"/>
 <text x="551.0" y="139.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.20k</text>
 <rect x="567.0" y="146.8" width="23.0" height="133.2" rx="2.5" fill="#8c959f"/>
 <text x="578.5" y="140.8" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.19k</text>
-<rect x="592.0" y="156.7" width="23.0" height="123.3" rx="2.5" fill="#0f766e"/>
-<text x="606.0" y="150.7" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.10k</text>
+<rect x="592.0" y="155.2" width="23.0" height="124.8" rx="2.5" fill="#0f766e"/>
+<text x="606.0" y="149.2" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.11k</text>
 <text x="578.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">2K</text>
 <rect x="627.0" y="124.4" width="23.0" height="155.6" rx="2.5" fill="#d9480f"/>
 <text x="636.0" y="118.4" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.39k</text>
 <rect x="652.0" y="125.4" width="23.0" height="154.6" rx="2.5" fill="#8c959f"/>
 <text x="663.5" y="119.4" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.38k</text>
-<rect x="677.0" y="142.2" width="23.0" height="137.8" rx="2.5" fill="#0f766e"/>
-<text x="691.0" y="136.2" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.23k</text>
+<rect x="677.0" y="137.6" width="23.0" height="142.4" rx="2.5" fill="#0f766e"/>
+<text x="691.0" y="131.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.27k</text>
 <text x="663.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">4K</text>
 <rect x="712.0" y="121.1" width="23.0" height="158.9" rx="2.5" fill="#d9480f"/>
 <text x="721.0" y="115.1" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.41k</text>
 <rect x="737.0" y="121.6" width="23.0" height="158.4" rx="2.5" fill="#8c959f"/>
 <text x="748.5" y="115.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.41k</text>
-<rect x="762.0" y="126.7" width="23.0" height="153.3" rx="2.5" fill="#0f766e"/>
-<text x="776.0" y="120.7" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.36k</text>
+<rect x="762.0" y="122.6" width="23.0" height="157.4" rx="2.5" fill="#0f766e"/>
+<text x="776.0" y="116.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.40k</text>
 <text x="748.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">8K</text>
 <rect x="797.0" y="115.1" width="23.0" height="164.9" rx="2.5" fill="#d9480f"/>
 <text x="806.0" y="109.1" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.47k</text>
 <rect x="822.0" y="115.8" width="23.0" height="164.2" rx="2.5" fill="#8c959f"/>
 <text x="833.5" y="109.8" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.46k</text>
-<rect x="847.0" y="149.6" width="23.0" height="130.4" rx="2.5" fill="#0f766e"/>
-<text x="861.0" y="143.6" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.16k</text>
+<rect x="847.0" y="115.1" width="23.0" height="164.9" rx="2.5" fill="#0f766e"/>
+<text x="861.0" y="109.1" fill="#1f2328" font-size="9.5" text-anchor="middle" font-weight="600">1.47k</text>
 <text x="833.5" y="300.0" fill="#59636e" font-size="12.5" text-anchor="middle" font-weight="400">16K</text>
 <line x1="366" x2="880" y1="280" y2="280" stroke="#d8dee4"/>
-<text x="623.0" y="320.0" fill="#59636e" font-size="11.5" text-anchor="middle" font-weight="400">prompt tokens (1× Gen4 NVMe for 3.125 bpw)</text>
+<text x="623.0" y="320.0" fill="#59636e" font-size="11.5" text-anchor="middle" font-weight="400">prompt tokens (2× Gen4 NVMe for 3.125 bpw)</text>
 </svg>

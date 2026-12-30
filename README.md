@@ -14,14 +14,14 @@ Version 0.0.7 on a GMKtec EVO-X2 (Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, 128
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/workloads-dark.svg">
-  <img src="assets/workloads-light.svg" alt="Version 0.0.7 end-to-end tokens per second at 1.55, 1.65, and 3.125 bpw (1x NVMe): Python code greedy 55.9, 57.2, 13.0; Python code temperature 1.0 53.9, 53.3, 17.0; 8-prompt suite greedy 48.0, 46.2, 10.6; 8-prompt suite temperature 1.0 44.3, 44.8, 11.0; Technical explanation greedy 42.1, 44.0, 12.4; Reasoning temperature 0.6 38.1, 41.0, 9.5; Creative prose temperature 0.7 29.8, 28.4, 8.6; without drafting 28.5, 27.8, and 25.5 all-hit" width="100%">
+  <img src="assets/workloads-light.svg" alt="Version 0.0.7 end-to-end tokens per second at 1.55, 1.65, and 3.125 bpw (2x Gen4 NVMe): Python code greedy 55.9, 57.2, 33.7; Python code temperature 1.0 53.9, 53.3, 34.6; 8-prompt suite greedy 48.0, 46.2, 21.4; 8-prompt suite temperature 1.0 44.3, 44.8, 21.8; Technical explanation greedy 42.1, 44.0, 26.8; Reasoning temperature 0.6 38.1, 41.0, 20.6; Creative prose temperature 0.7 29.8, 28.4, 17.5; without drafting 28.5, 27.8, and 25.5 all-hit" width="100%">
 </picture>
 
-With DSpark-5 tree speculation and `0-TV` DICE, every resident `1.55` and `1.65 bpw` workload beats undrafted decode (including creative prose), with code reaching `55.9–57.2 tok/s`. The `3.125 bpw` (`208.1 GiB`, `96.47%` QuantMark Fidelity) bars above are measured on a **single `~2.58 GB/s` Gen4 NVMe** switching across unrelated domains; on **2× Gen4 NVMe** (or a faster Gen4 drive) in settled multi-turn chats, `3.125 bpw` reaches **`29.5 tok/s` avg / `35.4 tok/s` peak** (`26.6 / 29.3 tok/s` with `<think>`).
+With DSpark-5 tree speculation and `0-TV` DICE, every resident `1.55` and `1.65 bpw` workload beats undrafted decode (including creative prose), with code reaching `55.9–57.2 tok/s`. Streaming the near-lossless `3.125 bpw` checkpoint (`208.1 GiB`, `96.47%` QuantMark Fidelity) across 2× Gen4 NVMe (`3:5` `K3P v2` striping, best non-stalling rounds) hits **`33.7–34.6 tok/s`** on Python code, **`26.8 tok/s`** on technical explanation, and **`21.4–21.8 tok/s`** across the 8-domain suite.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/scaling-dark.svg">
-  <img src="assets/scaling-light.svg" alt="Version 0.0.7 batched decode rises from 28.5 to 177.0 tokens per second at 1.55 bpw and from 27.8 to 169.8 at 1.65 bpw (3.125 bpw single-slot all-hit ceiling 25.5); 1M-context real-text prefill from 512 to 16,384 tokens reaches 721 to 1,468 at 1.55 bpw, 712 to 1,462 at 1.65 bpw, and 616 to 1,365 at 8K / 1,160 at 16K / 1,446 at 24.7K on 3.125 bpw (1x NVMe)" width="100%">
+  <img src="assets/scaling-light.svg" alt="Version 0.0.7 batched decode rises from 28.5 to 177.0 tokens per second at 1.55 bpw and from 27.8 to 169.8 at 1.65 bpw (3.125 bpw single-slot all-hit ceiling 25.5); 1M-context real-text prefill from 512 to 16,384 tokens reaches 721 to 1,468 at 1.55 bpw, 712 to 1,462 at 1.65 bpw, and 612 to 1,468 at 16K (1,486 at 24.7K) on 3.125 bpw (2x Gen4 NVMe)" width="100%">
 </picture>
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the full tables and test conditions.

@@ -3,8 +3,7 @@
 
 Data: DeepSeek-V4.1-Flash-1214 on one Strix Halo host (GMKtec EVO-X2, gfx1151,
 128 GB LPDDR5X-8000, default clocks), version 0.0.7, Engram on.
-3.125 bpw bars are measured on 1x Gen4 NVMe (PNY CS2340); dual-NVMe / faster Gen4
-drives lift 3.125 bpw decode substantially (see docs/BENCHMARKS.md).
+3.125 bpw bars are best non-stalling rounds on 2x Gen4 NVMe (3:5 K3P v2 striping).
 Every number here also appears, with its test conditions, in docs/BENCHMARKS.md.
 
 Usage: python3 assets/charts.py   (writes next to this file)
@@ -24,16 +23,16 @@ THEMES = {
     ),
 }
 
-# (workload, mode, 1.55 bpw, 1.65 bpw, 3.125 bpw 1x NVMe):
+# (workload, mode, 1.55 bpw, 1.65 bpw, 3.125 bpw 2x NVMe):
 # live HTTP, end-to-end tok/s (prefill included), 1M ctx, Engram on, DSpark-5, v0.0.7
 WORKLOADS = [
-    ("Python code", "greedy", 55.89, 57.20, 13.03),
-    ("Python code", "temperature 1.0", 53.86, 53.34, 16.98),
-    ("8-prompt suite", "greedy", 47.95, 46.23, 10.55),
-    ("8-prompt suite", "temperature 1.0", 44.26, 44.82, 10.96),
-    ("Technical explanation", "greedy", 42.13, 44.04, 12.45),
-    ("Reasoning", "temperature 0.6", 38.11, 40.99, 9.51),
-    ("Creative prose", "temperature 0.7", 29.79, 28.43, 8.64),
+    ("Python code", "greedy", 55.89, 57.20, 33.71),
+    ("Python code", "temperature 1.0", 53.86, 53.34, 34.58),
+    ("8-prompt suite", "greedy", 47.95, 46.23, 21.35),
+    ("8-prompt suite", "temperature 1.0", 44.26, 44.82, 21.78),
+    ("Technical explanation", "greedy", 42.13, 44.04, 26.81),
+    ("Reasoning", "temperature 0.6", 38.11, 40.99, 20.57),
+    ("Creative prose", "temperature 0.7", 29.79, 28.43, 17.54),
 ]
 NO_DRAFT = (28.50, 27.79, 25.50)  # 1.55, 1.65, 3.125 all-hit T=1 ceiling
 
@@ -46,14 +45,14 @@ BATCH = [
     (32, 177.03, 169.81, None),
 ]
 
-# (label, 1.55 bpw, 1.65 bpw, 3.125 bpw 1x NVMe): 1M ctx real-text prefill, Engram on, v0.0.7
+# (label, 1.55 bpw, 1.65 bpw, 3.125 bpw 2x NVMe): 1M ctx real-text prefill, Engram on, v0.0.7
 PREFILL = [
-    ("512", 721.4, 712.0, 616.5),
-    ("1K", 996.7, 986.3, 886.7),
-    ("2K", 1196.3, 1185.8, 1097.4),
-    ("4K", 1385.4, 1375.7, 1226.8),
-    ("8K", 1414.3, 1409.5, 1364.9),
-    ("16K", 1468.0, 1461.8, 1160.4),
+    ("512", 721.4, 712.0, 611.5),
+    ("1K", 996.7, 986.3, 838.3),
+    ("2K", 1196.3, 1185.8, 1110.5),
+    ("4K", 1385.4, 1375.7, 1267.4),
+    ("8K", 1414.3, 1409.5, 1400.6),
+    ("16K", 1468.0, 1461.8, 1468.1),
 ]
 
 
@@ -79,7 +78,7 @@ def legend(t, x, y):
     return [
         bar(x, y - 9, 10, 10, t["a"]), text(x + 16, y, "1.55 bpw", t["mut"], 12),
         bar(x + 84, y - 9, 10, 10, t["b"]), text(x + 100, y, "1.65 bpw", t["mut"], 12),
-        bar(x + 168, y - 9, 10, 10, t["c"]), text(x + 184, y, "3.125 bpw (1× NVMe)", t["mut"], 12),
+        bar(x + 168, y - 9, 10, 10, t["c"]), text(x + 184, y, "3.125 bpw (2× NVMe)", t["mut"], 12),
     ]
 
 
@@ -91,7 +90,7 @@ def workloads(t):
     xb = x0 + nd * k
     o = [
         text(0, 20, "Single-request speed by workload (v0.0.7)", t["fg"], 17, weight=600),
-        text(0, 42, "End-to-end tokens/s over HTTP, 1M context, Engram on, DSpark-5 (3.125 bpw on 1× Gen4 NVMe)", t["mut"]),
+        text(0, 42, "End-to-end tokens/s over HTTP, 1M context, Engram on, DSpark-5 (3.125 bpw on 2× Gen4 NVMe)", t["mut"]),
         *legend(t, 0, 65),
     ]
     for i, (name, mode, v155, v165, v3125) in enumerate(WORKLOADS):
@@ -119,7 +118,7 @@ def scaling(t):
         text(0, 20, "Batched decode (v0.0.7)", t["fg"], 17, weight=600),
         text(0, 42, "Aggregate tokens/s, Engram on", t["mut"]),
         text(366, 20, "Prefill (v0.0.7)", t["fg"], 17, weight=600),
-        text(366, 42, "Tokens/s by prompt length, 1M ctx, Engram on (3.125 bpw: 1,446 at 24.7K)", t["mut"]),
+        text(366, 42, "Tokens/s by prompt length, 1M ctx, Engram on (3.125 bpw: 1,486 at 24.7K)", t["mut"]),
         *legend(t, 0, 65),
     ]
 
@@ -168,7 +167,7 @@ def scaling(t):
         o.append(text(x + 1.5 * bw_p + 2, y0 + 20, lbl, t["mut"], 12.5, "middle"))
     o += [
         f'<line x1="366" x2="880" y1="{y0}" y2="{y0}" stroke="{t["grid"]}"/>',
-        text(623, y0 + 40, "prompt tokens (1× Gen4 NVMe for 3.125 bpw)", t["mut"], 11.5, "middle"),
+        text(623, y0 + 40, "prompt tokens (2× Gen4 NVMe for 3.125 bpw)", t["mut"], 11.5, "middle"),
     ]
     return svg(w, h, "Batched decode and prefill throughput (v0.0.7)", o)
 
