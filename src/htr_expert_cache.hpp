@@ -36,6 +36,19 @@ struct HtrExpertCacheStats {
   double blocked_ms = 0.0;
 };
 
+struct HtrSlotTimeline {
+  uint64_t t_queued_ns = 0;
+  uint64_t t_submit_ns = 0;
+  uint64_t t_first_cqe_ns = 0;
+  uint64_t t_gu_done_ns = 0;
+  uint64_t t_all_done_ns = 0;
+  uint64_t t_drv0_done_ns = 0;
+  uint64_t t_drv1_done_ns = 0;
+  uint32_t drv0_bytes = 0;
+  uint32_t drv1_bytes = 0;
+  int32_t expert_id = -1;
+};
+
 struct HtrExpertReq {
   int expert_id = -1;       // global id = layer * 384 + local_e
   int slot_id = -1;
@@ -62,7 +75,7 @@ class HtrExpertCache {
     int num_slots_a = 0;          // Optional explicit Pool A slot override (tests)
     int num_slots_b = 0;          // Optional explicit Pool B slot override (tests)
     int io_qd = 64;
-    int pred_max_inflight = 4;    // auto-scaled: 2 on 1x NVMe, 4 on 2x+ NVMe
+    int pred_max_inflight = 2;    // auto-scaled: 1 on 1x NVMe, 2 on 2x+ NVMe (override via DSV41_PRED_MAX_INFLIGHT)
     int bg_max_inflight = 2;
     float use_decay = 0.99f;
     std::vector<std::string> packed_dirs;
@@ -126,8 +139,10 @@ class HtrExpertCache {
   void unpin_slots(const std::vector<HtrExpertReq>& reqs);
 
   // Speculative & background prefetching
-  void prefetch_layer(int next_layer, const std::vector<int>& expert_ids);
+  void prefetch_layer(int next_layer, const std::vector<int>& expert_ids,
+                      int max_add = 2, int max_active_jobs = 6);
   int prune_layer_preds(int next_layer, const std::vector<int>& keep_ids);
+  int prune_layer_preds_ex(int cur_layer, const int* keep_ids, int n_keep);
   void prefetch_background(const std::vector<int>& expert_ids, int free_reserve = -1);
   int prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve = 64, bool pool_b_only = false);
   int free_slots_b() const;
@@ -181,6 +196,8 @@ class HtrExpertCache {
 
   HtrExpertCacheStats stats() const;
   void reset_stats();
+  bool timeline_enabled() const { return timeline_enabled_; }
+  HtrSlotTimeline get_slot_timeline(int slot_id) const;
 
  private:
   static constexpr int kMaxExperts = Config::NUM_LAYERS * Config::N_ROUTED_EXPERTS; // 15,360
@@ -231,6 +248,7 @@ class HtrExpertCache {
     uint8_t* dst = nullptr;
     uint8_t mat_group = 0; // 0 = w13 (GU), 1 = w2 (Down)
     uint8_t prio = 0;      // 0 = demand, 1 = pred, 2 = bg
+    uint16_t piece_id = 0;
     bool needs_raw_repack = false;
     uint32_t raw_lead_trim = 0;
     uint32_t raw_actual_bytes = 0;
@@ -264,6 +282,7 @@ class HtrExpertCache {
     uint64_t last_prompt_id = 0;
     bool promoted = false;
     bool demoted = false;
+    bool is_pred_landed = false;
     uint8_t s3_q = 0;       // 0=none, 1=Small, 2=Main, 3=Demoted
     uint8_t s3_freq = 0;    // 2-bit saturating CLOCK counter [0..3]
     uint32_t s3_gen = 0;    // generation counter for O(1) lazy deque invalidation
@@ -394,9 +413,12 @@ class HtrExpertCache {
   std::atomic<int> io_inflight_{0};
   std::atomic<bool> prefill_bg_mode_{false};
   bool stop_ = false;
+  int wake_efd_ = -1;
   std::thread io_thread_;
 
   HtrExpertCacheStats stats_{};
+  bool timeline_enabled_ = false;
+  std::vector<HtrSlotTimeline> slot_tl_;
 };
 
 }  // namespace dsv41

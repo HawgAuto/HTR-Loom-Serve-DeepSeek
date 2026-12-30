@@ -340,6 +340,73 @@ struct GraphSetT {
   bool super_has_argmax = false;
 };
 
+
+struct MissTimelineAgg {
+  struct Bucket {
+    uint64_t cnt = 0;
+    uint64_t sum_miss = 0;
+    double ev_wait_us = 0;
+    double req_q_us = 0;
+    double io_wake_us = 0;
+    double pass_a_sub_us = 0;
+    double first_cqe_us = 0;
+    double gu_min_us = 0;
+    double gu_max_us = 0;
+    double all_min_us = 0;
+    double all_max_us = 0;
+    double drv0_us = 0;
+    double drv1_us = 0;
+    double wake_us = 0;
+    double blk_gu_us = 0;
+    double blk_w2_us = 0;
+    double moe_wall_us = 0;
+    uint64_t drv0_bytes = 0;
+    uint64_t drv1_bytes = 0;
+  };
+  Bucket b[6]; // 0, 1, 2, 3, 4, 5+ misses
+  uint64_t t_ev_enter_ns = 0;
+  uint64_t t_ev_done_ns = 0;
+  uint64_t t_req_done_ns = 0;
+  int cur_layer = -1;
+  int cur_T = 0;
+  uint64_t total_layers = 0;
+
+  static inline uint64_t now_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+  }
+
+  void dump_and_reset(const char* label) {
+    uint64_t tot = 0;
+    for (int i = 0; i < 6; ++i) tot += b[i].cnt;
+    if (tot == 0) return;
+    std::printf("\n=== [MISS_TIMELINE] %s (layers=%llu) ===\n", label, (unsigned long long)tot);
+    std::printf("%-5s %6s %5s | %7s %6s %6s %7s | %7s %7s %7s %7s %7s | %7s %7s | %6s %7s %7s %7s\n",
+                "nMiss", "layers", "avgM",
+                "evWait", "reqQ", "ioWak", "passA",
+                "1stCQE", "guMin", "guMax", "allMin", "allMax",
+                "drv0(P)", "drv1(L)",
+                "wake", "blkGU", "blkW2", "moeWal");
+    for (int i = 0; i < 6; ++i) {
+      const auto& x = b[i];
+      if (!x.cnt) continue;
+      double c = static_cast<double>(x.cnt);
+      const char* nm = (i == 5) ? "5+" : (i == 0 ? "0" : (i == 1 ? "1" : (i == 2 ? "2" : (i == 3 ? "3" : "4"))));
+      std::printf("%-5s %6llu %5.2f | %7.1f %6.1f %6.1f %7.1f | %7.1f %7.1f %7.1f %7.1f %7.1f | %7.1f %7.1f | %6.1f %7.1f %7.1f %7.1f\n",
+                  nm, (unsigned long long)x.cnt, x.sum_miss / c,
+                  x.ev_wait_us / c, x.req_q_us / c, x.io_wake_us / c, x.pass_a_sub_us / c,
+                  x.first_cqe_us / c, x.gu_min_us / c, x.gu_max_us / c, x.all_min_us / c, x.all_max_us / c,
+                  x.drv0_us / c, x.drv1_us / c,
+                  x.wake_us / c, x.blk_gu_us / c, x.blk_w2_us / c, x.moe_wall_us / c);
+    }
+    std::fflush(stdout);
+    for (int i = 0; i < 6; ++i) b[i] = Bucket{};
+  }
+  ~MissTimelineAgg() { dump_and_reset("SUMMARY"); }
+};
+static MissTimelineAgg g_miss_tl;
+
 struct EngineAux {
   struct VerifyWinBackup {
     int start_pos = -1;
@@ -504,10 +571,24 @@ struct EngineAux {
   int tree_last_start_pos = 0;
   int tree_last_T = 0;
   hrx_event_t stream_route_ev = nullptr;
+  hrx_event_t stream_tail_la_ev = nullptr;
+  htr::HrxBuffer b_la_x;                // BF16 [kMaxVerifyGraphT, D] for Probe B
+  htr::HrxBuffer b_la_logits;           // F32 [kMaxVerifyGraphT, E]
+  htr::HrxBuffer b_la_idx[3];           // I32 [kMaxVerifyGraphT, 8] host-mapped (L+1, L+2, L+3)
+  htr::HrxBuffer b_la_w[3];             // F32 [kMaxVerifyGraphT, 8] host-mapped (router weights!)
+  int la_depth = 0;
+  int la_topk = 6;
+  int la_probe_mode = 0;                // 0=Probe A (route_g), 1=Probe B1 (tail_pre_g), 2=Probe B2 (split tail_g)
+  int pending_tail_la_layer = -1;
+  int pending_tail_la_T = 0;
   ~EngineAux() {
     if (stream_route_ev) {
       hrx_event_release(stream_route_ev);
       stream_route_ev = nullptr;
+    }
+    if (stream_tail_la_ev) {
+      hrx_event_release(stream_tail_la_ev);
+      stream_tail_la_ev = nullptr;
     }
   }
   GraphSetT& get_batch_graph(const BatchGraphKey& key) {
@@ -541,6 +622,119 @@ void drop_aux(const Dsv41Engine* self) {
   std::lock_guard<std::mutex> lk(g_aux_mu);
   g_aux_map.erase(self);
 }
+
+static void issue_router_lookahead_for_layer(HtrExpertCache& cache, EngineAux& aux, int src_l, int T) {
+  constexpr int E = Config::N_ROUTED_EXPERTS;
+  if (aux.la_depth <= 0 || T <= 0 || T > kMaxVerifyGraphT || !aux.b_la_idx[0]) return;
+  static const int max_per_l_env = []() {
+    const char* e = std::getenv("DSV41_LA_MAX_PER_LAYER");
+    return (e && *e) ? std::max(1, std::atoi(e)) : 0;
+  }();
+  static const int max_active_env = []() {
+    const char* e = std::getenv("DSV41_LA_MAX_ACTIVE");
+    return (e && *e) ? std::max(1, std::atoi(e)) : 0;
+  }();
+  static const int min_freq_mt = []() {
+    const char* e = std::getenv("DSV41_LA_MIN_FREQ");
+    return (e && *e) ? std::max(1, std::atoi(e)) : 2;
+  }();
+  static const int max_rank_t1 = []() {
+    const char* e = std::getenv("DSV41_LA_MAX_RANK");
+    return (e && *e) ? std::max(1, std::atoi(e)) : 6;
+  }();
+  static const float min_w_gate = []() {
+    const char* e = std::getenv("DSV41_LA_MIN_W");
+    return (e && *e) ? std::strtof(e, nullptr) : 0.0f;
+  }();
+  static const int rank0_bypass = []() {
+    const char* e = std::getenv("DSV41_LA_RANK0_BYPASS");
+    return (e && *e) ? std::atoi(e) : 1;
+  }();
+  const int max_per_l = (max_per_l_env > 0) ? max_per_l_env : ((T == 1) ? 2 : 3);
+  const int max_active = (max_active_env > 0) ? max_active_env : ((T == 1) ? 3 : 4);
+  const int la_k = aux.la_topk;
+  const int req_freq = (T >= 2) ? min_freq_mt : 1;
+  std::vector<int> cands;
+  cands.reserve(static_cast<size_t>(max_per_l));
+  for (int d = 1; d <= aux.la_depth; ++d) {
+    const int tl = src_l + d;
+    if (tl >= Config::NUM_LAYERS) break;
+    const auto* pids = static_cast<const int32_t*>(aux.b_la_idx[d - 1].host_ptr());
+    const auto* pws  = static_cast<const float*>(aux.b_la_w[d - 1].host_ptr());
+    if (!pids) continue;
+    uint8_t freq[E] = {};
+    uint8_t best_r[E];
+    float sum_w[E] = {};
+    float max_w[E] = {};
+    int touched[128];
+    int n_t = 0;
+    const int lim_k = std::min(la_k, max_rank_t1);
+    for (int t = 0; t < T; ++t) {
+      for (int k = 0; k < lim_k; ++k) {
+        const int le = pids[t * la_k + k];
+        if (le < 0 || le >= E) continue;
+        const int gid = tl * E + le;
+        if (cache.is_cached_or_loading(gid)) continue;
+        const float wk = pws ? pws[t * la_k + k] : 0.0f;
+        if (freq[le] == 0) {
+          best_r[le] = static_cast<uint8_t>(k);
+          max_w[le] = wk;
+          if (n_t < 128) touched[n_t++] = le;
+        } else {
+          if (static_cast<uint8_t>(k) < best_r[le]) best_r[le] = static_cast<uint8_t>(k);
+          if (wk > max_w[le]) max_w[le] = wk;
+        }
+        sum_w[le] += wk;
+        if (freq[le] < 255) freq[le]++;
+      }
+    }
+    if (n_t == 0) continue;
+    int filt[128];
+    int n_f = 0;
+    for (int i = 0; i < n_t; ++i) {
+      const int le = touched[i];
+      const bool ok_freq = (freq[le] >= req_freq) || (rank0_bypass && best_r[le] < rank0_bypass);
+      const bool ok_w = (min_w_gate <= 0.0f) || (max_w[le] >= min_w_gate);
+      if (ok_freq && ok_w) filt[n_f++] = le;
+    }
+    if (n_f == 0) continue;
+    cands.clear();
+    const int take = std::min(n_f, max_per_l);
+    for (int pi = 0; pi < take; ++pi) {
+      int best_i = pi;
+      for (int j = pi + 1; j < n_f; ++j) {
+        const int ea = filt[j], eb = filt[best_i];
+        if (freq[ea] > freq[eb] ||
+            (freq[ea] == freq[eb] && (sum_w[ea] > sum_w[eb] || (sum_w[ea] == sum_w[eb] && best_r[ea] < best_r[eb])))) {
+          best_i = j;
+        }
+      }
+      std::swap(filt[pi], filt[best_i]);
+      cands.push_back(tl * E + filt[pi]);
+    }
+    if (!cands.empty()) {
+      cache.prefetch_layer(tl, cands, max_per_l, max_active);
+    }
+  }
+}
+
+static void drain_tail_router_lookahead(const htr::HrxContext& ctx, HtrExpertCache& cache, EngineAux& aux) {
+  if (aux.pending_tail_la_layer < 0 || !aux.stream_tail_la_ev) return;
+  static const uint32_t wait_flags = []() -> uint32_t {
+    const char* e = std::getenv("DSV41_EVENT_WAIT_MODE");
+    int m = (e && *e) ? std::atoi(e) : 1;
+    if (m == 2) return HRX_WAIT_FLAG_ACTIVE;
+    if (m == 1) return HRX_WAIT_FLAG_YIELD;
+    return HRX_WAIT_FLAG_NONE;
+  }();
+  ctx.flush();
+  ctx.sync_event(aux.stream_tail_la_ev, wait_flags);
+  const int src_l = aux.pending_tail_la_layer;
+  const int la_t = aux.pending_tail_la_T;
+  aux.pending_tail_la_layer = -1;
+  issue_router_lookahead_for_layer(cache, aux, src_l, la_t);
+}
+
 
 }  // namespace
 
@@ -576,6 +770,7 @@ Dsv41Engine::~Dsv41Engine() {
   }
   npu_sh_.reset();
   engram_.shutdown();
+  g_miss_tl.dump_and_reset("ENGINE_SHUTDOWN");
   drop_aux(this);
 }
 
@@ -1580,19 +1775,55 @@ void Dsv41Engine::ensure_graphs_slot0() {
     ctx_->graph_lanes_end();
   };
 
+  static const bool no_rla_cap = env_flag_enabled("DSV41_NO_ROUTER_LOOKAHEAD");
+  static const int rla_depth_cap_cfg = []() {
+    const char* e = std::getenv("DSV41_LA_DEPTH");
+    return (e && *e) ? std::max(0, std::min(3, std::atoi(e))) : 1;
+  }();
+  static const int rla_topk_cap_cfg = []() {
+    const char* e = std::getenv("DSV41_LA_TOPK");
+    return (e && *e) ? std::max(1, std::min(8, std::atoi(e))) : 6;
+  }();
+  static const int rla_probe_cap_cfg = []() {
+    const char* e = std::getenv("DSV41_LA_PROBE");
+    if (!e || !*e) return 0; // A by default until ABBA-proven
+    if (std::strcmp(e, "B2") == 0 || std::strcmp(e, "b2") == 0) return 2;
+    if (std::strcmp(e, "B1") == 0 || std::strcmp(e, "b1") == 0 || std::strcmp(e, "B") == 0 || std::strcmp(e, "b") == 0) return 1;
+    return 0;
+  }();
+  const int rla_depth_eff = (moe_streaming_ && !no_rla_cap) ? rla_depth_cap_cfg : 0;
+  const int la_probe_eff = (rla_depth_eff > 0) ? rla_probe_cap_cfg : 0;
+  if (moe_streaming_) {
+    aux.la_depth = rla_depth_eff;
+    aux.la_topk = rla_topk_cap_cfg;
+    aux.la_probe_mode = la_probe_eff;
+    if (rla_depth_eff > 0) {
+      if (!aux.b_la_logits) {
+        aux.b_la_logits = ctx_->alloc_buffer(static_cast<size_t>(kMaxVerifyGraphT) * E * sizeof(float), false, false);
+        for (int d = 0; d < 3; ++d) {
+          aux.b_la_idx[d] = ctx_->alloc_buffer(static_cast<size_t>(kMaxVerifyGraphT) * 8u * sizeof(int32_t), true, true);
+          aux.b_la_w[d] = ctx_->alloc_buffer(static_cast<size_t>(kMaxVerifyGraphT) * 8u * sizeof(float), true, true);
+        }
+      }
+      if (la_probe_eff >= 1 && !aux.b_la_x) {
+        aux.b_la_x = ctx_->alloc_buffer(static_cast<size_t>(kMaxVerifyGraphT) * D * sizeof(uint16_t), false, false);
+      }
+    }
+  }
+
   bool prev_fused_attn_pre = false;
   for (int l = 0; l < n_layers; ++l) {
     const auto& lw = weights_.layer(l);
     const bool fuse_next_attn = use_fused_mhc && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
-    const bool stream_fuse_pre = moe_streaming_ && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
+    const bool stream_fuse_pre = moe_streaming_ && (la_probe_eff != 2) && (l + 1 < n_layers) && (Config::engram_idx(l + 1) < 0);
     gs.stream_fused_next_pre[static_cast<size_t>(l)] = stream_fuse_pre ? 1u : 0u;
 
-    if (!moe_streaming_ || l == 0 || Config::engram_idx(l) >= 0) {
+    if (!moe_streaming_ || la_probe_eff == 2 || l == 0 || Config::engram_idx(l) >= 0) {
       auto& g = gs.pre_g[static_cast<size_t>(l)];
       g.begin(ctx_->gpu());
       {
         CaptureGuard cg(*ctx_, &g);
-        emit_pre_layer(l, /*skip_pre_rmsnorm=*/(!moe_streaming_ && prev_fused_attn_pre));
+        emit_pre_layer(l, /*skip_pre_rmsnorm=*/prev_fused_attn_pre);
       }
       g.instantiate(ctx_->compute_queue());
     }
@@ -1636,6 +1867,16 @@ void Dsv41Engine::ensure_graphs_slot0() {
           ops_.bf16_linear(*ctx_, b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, T, E, D, false);
           ops_.router_topk(*ctx_, b_topk_idx_, b_topk_w_, nullptr, b_rlogits_, lw.gate_bias,
                            T, E, K, 0, /*route_scale=*/1.0f);
+          if (rla_depth_eff > 0 && la_probe_eff == 0) {
+            for (int d = 1; d <= rla_depth_eff; ++d) {
+              if (l + d < n_layers) {
+                const auto& flw = weights_.layer(l + d);
+                ops_.bf16_linear(*ctx_, aux.b_la_logits, 0, b_x_, 0, flw.gate_w, 0, T, E, D, false);
+                ops_.router_topk(*ctx_, aux.b_la_idx[d - 1], aux.b_la_w[d - 1], nullptr,
+                                 aux.b_la_logits, flw.gate_bias, T, E, rla_topk_cap_cfg, 0, /*route_scale=*/1.0f);
+              }
+            }
+          }
         }
         g.instantiate(ctx_->compute_queue());
       }
@@ -1712,15 +1953,16 @@ void Dsv41Engine::ensure_graphs_slot0() {
           bool fused_next_pre = false;
           if (fuse_next_attn) {
             const auto& nlw = weights_.layer(l + 1);
+            const bool do_fuse_x = stream_fuse_pre || (la_probe_eff == 2);
             fused_next_pre = ops_.mhc_post_mixes_nt(*ctx_, b_h_, b_mhc_pre_next_, b_mhc_post_, b_mhc_comb_,
                                    b_mhc_pmix_, b_mhc_pss_,
                                    b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_,
                                    nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
                                    T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                                    /*sub_is_f32=*/true,
-                                   stream_fuse_pre ? &b_mhc_pre_ : nullptr,
-                                   stream_fuse_pre ? &b_x_ : nullptr,
-                                   stream_fuse_pre ? &nlw.attn_norm : nullptr);
+                                   do_fuse_x ? &b_mhc_pre_ : nullptr,
+                                   do_fuse_x ? &b_x_ : nullptr,
+                                   do_fuse_x ? &nlw.attn_norm : nullptr);
           } else if (ops_.has_mhc_post_f32()) {
             ops_.mhc_post_f32(*ctx_, b_h_, b_ffn_acc_, b_h_, b_mhc_post_, b_mhc_comb_, T, D);
           } else {
@@ -1735,6 +1977,19 @@ void Dsv41Engine::ensure_graphs_slot0() {
                               b_htr_sx_, b_logits_, T, /*out_bf16=*/false);
             ops_.argmax_f32(*ctx_, b_argmax_, b_logits_, Config::VOCAB_SIZE);
           }
+          if (la_probe_eff >= 1 && rla_depth_eff > 0 && l + 1 < n_layers) {
+            const auto& pre_mix_b = (Config::engram_idx(l + 1) < 0) ? b_mhc_pre_next_ : b_mhc_pre_;
+            for (int d = 1; d <= rla_depth_eff; ++d) {
+              if (l + d < n_layers) {
+                const auto& flw = weights_.layer(l + d);
+                ops_.mhc_pre_rmsnorm(*ctx_, aux.b_la_x, b_h_, pre_mix_b, flw.ffn_norm, T, D, Config::RMS_EPS);
+                ops_.bf16_linear(*ctx_, aux.b_la_logits, 0, aux.b_la_x, 0, flw.gate_w, 0, T, E, D, false);
+                ops_.router_topk(*ctx_, aux.b_la_idx[d - 1], aux.b_la_w[d - 1], nullptr,
+                                 aux.b_la_logits, flw.gate_bias, T, E, rla_topk_cap_cfg, 0, /*route_scale=*/1.0f);
+              }
+            }
+          }
+          prev_fused_attn_pre = (!stream_fuse_pre) ? fused_next_pre : false;
         }
         g.instantiate(ctx_->compute_queue());
       }
@@ -1921,6 +2176,7 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
     ctx_->sync();
     pt0 = std::chrono::steady_clock::now();
   }
+  if (l == 0) aux.pending_tail_la_layer = -1;
   if (use_g) {
     auto& gs = aux.verify_graphs[static_cast<size_t>(T)];
     if (!moe_streaming_ || l == 0 || !gs.stream_fused_next_pre[static_cast<size_t>(l - 1)]) {
@@ -2092,6 +2348,9 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
       ops_.rope_inplace(*ctx_, b_kv_, 0, b_cos_[rope_idx], T, 1, HD, Config::ROPE_DIM,
                         start_pos, 1, /*inverse=*/false);
     }
+  }
+  if (use_g && moe_streaming_ && aux.pending_tail_la_layer >= 0) {
+    drain_tail_router_lookahead(*ctx_, expert_cache_, aux);
   }
   const htr::HrxBuffer* attn_win_buf = &win_kv_pool_[static_cast<size_t>(l)];
   size_t attn_win_off = win_slot_off;
@@ -2451,6 +2710,12 @@ void Dsv41Engine::forward_layer_slot(int slot, int l, int T, int start_pos,
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                              /*use_prefill_groups=*/false, /*skip_combine=*/!env_flag_enabled("DSV41_NO_GRAPH_K3P_COMBINE"));
       (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
+      if (aux.la_probe_mode >= 1 && aux.la_depth > 0 && l + 1 < Config::NUM_LAYERS) {
+        if (!aux.stream_tail_la_ev) aux.stream_tail_la_ev = ctx_->create_event(/*timed=*/false);
+        ctx_->record_event(aux.stream_tail_la_ev);
+        aux.pending_tail_la_layer = l;
+        aux.pending_tail_la_T = T;
+      }
     } else {
       gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
     }
@@ -2800,6 +3065,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
     forward_layer_range_slot(slot, 0, s1, T, start_pos, true, hook);
 
     if (engram_.ready() && n_layers > 1 && weights_.layer(1).has_engram) {
+      if (moe_streaming_ && aux.pending_tail_la_layer >= 0) drain_tail_router_lookahead(*ctx_, expert_cache_, aux);
       ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
       const auto& rows0 = engram_.wait_and_get(0);
       if (!engram_.last_used_direct(0)) {
@@ -2812,6 +3078,7 @@ void Dsv41Engine::forward_chunk_slot(int slot, const int32_t* tokens, int T, int
     forward_layer_range_slot(slot, s1, s2, T, start_pos, true, hook);
 
     if (engram_.ready() && n_layers > 14 && weights_.layer(14).has_engram) {
+      if (moe_streaming_ && aux.pending_tail_la_layer >= 0) drain_tail_router_lookahead(*ctx_, expert_cache_, aux);
       ctx_->flush(); // Submit prior GPU layers before blocking on Engram SSD I/O
       const auto& rows1 = engram_.wait_and_get(1);
       if (!engram_.last_used_direct(1)) {
@@ -5597,8 +5864,12 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
 
     if (vg_ready) {
       auto& gs = aux.verify_graphs[static_cast<size_t>(total_T)];
+      if (l == 0) aux.pending_tail_la_layer = -1;
       if (!moe_streaming_ || l == 0 || !gs.stream_fused_next_pre[static_cast<size_t>(l - 1)]) {
         gs.pre_g[static_cast<size_t>(l)].launch(ctx_->stream());
+      }
+      if (moe_streaming_ && aux.pending_tail_la_layer >= 0) {
+        drain_tail_router_lookahead(*ctx_, expert_cache_, aux);
       }
     } else {
       if (dsp_on) {
@@ -5873,6 +6144,12 @@ void Dsv41Engine::verify_batch(const int* slots, const int32_t* const* toks, con
                                /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                                /*use_prefill_groups=*/false, /*skip_combine=*/!env_flag_enabled("DSV41_NO_GRAPH_K3P_COMBINE"));
         (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
+        if (aux.la_probe_mode >= 1 && aux.la_depth > 0 && l + 1 < Config::NUM_LAYERS) {
+          if (!aux.stream_tail_la_ev) aux.stream_tail_la_ev = ctx_->create_event(/*timed=*/false);
+          ctx_->record_event(aux.stream_tail_la_ev);
+          aux.pending_tail_la_layer = l;
+          aux.pending_tail_la_T = total_T;
+        }
       } else {
         gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
       }
@@ -6483,6 +6760,10 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
       ctx_->copy_d2d(b_kv_, 0, aux.b_win_hist, 0, static_cast<size_t>(T) * HD * sizeof(uint16_t));
     }
 
+    if (l == 0) aux.pending_tail_la_layer = -1;
+    if (moe_streaming_ && aux.pending_tail_la_layer >= 0) {
+      drain_tail_router_lookahead(*ctx_, expert_cache_, aux);
+    }
     int n_pref_comp = 0;
     int kv_src = 0;
     size_t comp_slot_off = 0;
@@ -6630,6 +6911,12 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
                              /*is_prefill_chunk=*/false, /*overwrite_y=*/false,
                              /*use_prefill_groups=*/false, /*skip_combine=*/!env_flag_enabled("DSV41_NO_GRAPH_K3P_COMBINE"));
       (gs.stream_fused_next_pre[static_cast<size_t>(l)] ? gs.stream_tail_pre_g[static_cast<size_t>(l)] : gs.stream_tail_g[static_cast<size_t>(l)]).launch(ctx_->stream());
+      if (aux.la_probe_mode >= 1 && aux.la_depth > 0 && l + 1 < Config::NUM_LAYERS) {
+        if (!aux.stream_tail_la_ev) aux.stream_tail_la_ev = ctx_->create_event(/*timed=*/false);
+        ctx_->record_event(aux.stream_tail_la_ev);
+        aux.pending_tail_la_layer = l;
+        aux.pending_tail_la_T = T;
+      }
     } else {
       gs.post_g[static_cast<size_t>(l)].launch(ctx_->stream());
     }
@@ -6637,6 +6924,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
 
   if (n_layers > 0) run_layer_tree(0);
   if (engram_.ready() && n_layers > 1 && weights_.layer(1).has_engram) {
+    if (moe_streaming_ && aux.pending_tail_la_layer >= 0) drain_tail_router_lookahead(*ctx_, expert_cache_, aux);
     ctx_->flush();
     const auto& rows0 = engram_.wait_and_get(0);
     if (!engram_.last_used_direct(0)) {
@@ -6645,6 +6933,7 @@ void Dsv41Engine::verify_tree_slot(int slot, const int32_t* tokens, const int32_
   }
   for (int l = 1; l < std::min(14, n_layers); ++l) run_layer_tree(l);
   if (engram_.ready() && n_layers > 14 && weights_.layer(14).has_engram) {
+    if (moe_streaming_ && aux.pending_tail_la_layer >= 0) drain_tail_router_lookahead(*ctx_, expert_cache_, aux);
     ctx_->flush();
     const auto& rows1 = engram_.wait_and_get(1);
     if (!engram_.last_used_direct(1)) {
@@ -6867,6 +7156,8 @@ void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_pref
   constexpr int E = Config::N_ROUTED_EXPERTS;
   constexpr int K = Config::TOP_K;
 
+  const bool tl_on = expert_cache_.timeline_enabled();
+  const uint64_t t_ev0 = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
   if (route_ev) {
     static const uint32_t wait_flags = []() -> uint32_t {
       const char* e = std::getenv("DSV41_EVENT_WAIT_MODE");
@@ -6879,10 +7170,14 @@ void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_pref
   } else {
     ctx_->sync();
   }
+  const uint64_t t_ev1 = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
   const auto* ids = static_cast<const int32_t*>(b_topk_idx_.host_ptr());
   if (routing_trace_cb_) routing_trace_cb_(l, T, ids);
   const int n_pairs = T * K;
-  if (T <= 16 && crystal_prefetch_.loaded()) {
+  auto& aux = get_aux(this);
+  const bool use_rla = !is_prefill_chunk && (route_ev != nullptr) &&
+                       (aux.la_depth > 0) && (T <= kMaxVerifyGraphT) && aux.b_la_idx[0];
+  if (!use_rla && T <= 16 && crystal_prefetch_.loaded()) {
     const bool nvme_idle = (ema_moe_misses_per_tok_ < 12.0f) && expert_cache_.demand_nvme_idle();
     crystal_prefetch_.observe_and_trigger_async(l, ids, n_pairs, /*lookahead=*/4, /*max_experts=*/4, nvme_idle);
   }
@@ -6896,11 +7191,26 @@ void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_pref
       uniq_g[n_uniq++] = l * E + le;
     }
   }
+  if (use_rla) {
+    expert_cache_.prune_layer_preds_ex(l, uniq_g, n_uniq);
+  }
+  auto issue_router_lookahead = [&]() {
+    if (!use_rla || aux.la_probe_mode != 0) return;
+    issue_router_lookahead_for_layer(expert_cache_, aux, l, T);
+  };
   streaming_pinned_cur_.clear();
   if (expert_cache_.try_pin_layer_all(uniq_g, n_uniq, streaming_pinned_cur_)) {
     if (!streaming_pinned_prev_.empty()) {
       expert_cache_.unpin_slots(streaming_pinned_prev_);
       streaming_pinned_prev_.clear();
+    }
+    issue_router_lookahead();
+    if (tl_on) {
+      g_miss_tl.t_ev_enter_ns = t_ev0;
+      g_miss_tl.t_ev_done_ns = t_ev1;
+      g_miss_tl.t_req_done_ns = MissTimelineAgg::now_ns();
+      g_miss_tl.cur_layer = l;
+      g_miss_tl.cur_T = T;
     }
     streaming_prefetched_layer_ = l;
     streaming_prefetched_all_hit_ = true;
@@ -6911,6 +7221,14 @@ void Dsv41Engine::prefetch_streaming_moe_after_router(int l, int T, bool is_pref
                                    nullptr, streaming_pinned_cur_, &streaming_pinned_prev_);
   for (const auto& r : streaming_pinned_cur_) {
     if (!r.already_ready) step_moe_misses_++;
+  }
+  issue_router_lookahead();
+  if (tl_on) {
+    g_miss_tl.t_ev_enter_ns = t_ev0;
+    g_miss_tl.t_ev_done_ns = t_ev1;
+    g_miss_tl.t_req_done_ns = MissTimelineAgg::now_ns();
+    g_miss_tl.cur_layer = l;
+    g_miss_tl.cur_T = T;
   }
   streaming_prefetched_layer_ = l;
   streaming_prefetched_all_hit_ = false;
@@ -7044,7 +7362,18 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
     };
 
     if (all_hit) {
+      const bool tl_on = expert_cache_.timeline_enabled() && g_miss_tl.cur_layer == l;
+      const uint64_t t_m0 = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
       dispatch_all_hit_single_pass();
+      if (tl_on) {
+        const uint64_t t_m1 = MissTimelineAgg::now_ns();
+        auto& bk = g_miss_tl.b[0];
+        bk.cnt++;
+        bk.ev_wait_us += (g_miss_tl.t_ev_done_ns - g_miss_tl.t_ev_enter_ns) * 1e-3;
+        bk.req_q_us += (g_miss_tl.t_req_done_ns - g_miss_tl.t_ev_done_ns) * 1e-3;
+        bk.moe_wall_us += (t_m1 - g_miss_tl.t_ev_done_ns) * 1e-3;
+        (void)t_m0;
+      }
       streaming_pinned_prev_.swap(streaming_pinned_cur_);
       streaming_pinned_cur_.clear();
       return;
@@ -7158,6 +7487,8 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
 
       static const bool no_ssl_sw_ab = env_flag_enabled("DSV41_NO_SSL_SWIGLU");
       const bool use_ssl_sw_ab = !no_ssl_sw_ab && ops_.has_k3p_ssl_swiglu();
+      const bool tl_on = expert_cache_.timeline_enabled() && g_miss_tl.cur_layer == l;
+      const uint64_t t_pa0 = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
       // PASS A (Hits — ZERO NVMe wait! Overlaps ~1.5 ms GPU compute with missed experts' NVMe DMA!)
       htr_.moe_routed_decode_k3p_rht_x(*ctx_, b_x_, lw.moe, b_topk_idx_, b_moe_xrot_, T, K, skip_rht_x);
       htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_topk_idx_, b_moe_xrot_, b_moe_mid_, b_moe_h_,
@@ -7172,11 +7503,13 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
                                          h_ge, h_goff, h_gcnt, h_ssl, h_ng,
                                          ng_hit, max_c_hit);
       ctx_->flush();
+      const uint64_t t_pa1 = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
 
       // PASS B (Misses — wait ONLY for missed experts; overlap miss w13 with miss w2 DMA!)
       for (const auto& r : streaming_pinned_cur_) {
         if (!exp_ready[r.expert_id % E]) expert_cache_.wait_gu_ready(r.slot_id);
       }
+      const uint64_t t_gu_w = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
       htr_.moe_routed_decode_k3p_plan_w13(*ctx_, lw.moe, b_topk_idx_, b_moe_xrot_, b_dec_hbm_mid_, b_moe_h_,
                                           m_ge, m_goff, m_gcnt, m_ssl, m_stk, m_ng,
                                           ng_miss, max_c_miss, T, K, Config::SWIGLU_LIMIT,
@@ -7186,9 +7519,11 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
                                        nsl_miss, lw.moe.w2.N, Config::SWIGLU_LIMIT);
       }
       ctx_->flush();
+      const uint64_t t_w2_w0 = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
       for (const auto& r : streaming_pinned_cur_) {
         if (!exp_ready[r.expert_id % E]) expert_cache_.wait_all_ready(r.slot_id);
       }
+      const uint64_t t_all_w = tl_on ? MissTimelineAgg::now_ns() : 0ULL;
       htr_.moe_routed_decode_k3p_plan_w2(*ctx_, lw.moe, b_moe_h_, b_moe_out_,
                                          m_ge, m_goff, m_gcnt, m_ssl, m_ng,
                                          ng_miss, max_c_miss);
@@ -7197,6 +7532,56 @@ void Dsv41Engine::dispatch_streaming_moe(int l, int T, bool skip_rht_x,
       if (!skip_combine) {
         htr_.moe_routed_decode_k3p_combine(*ctx_, b_ffn_acc_, lw.moe, b_topk_w_, b_moe_out_,
                                            T, K, Config::ROUTED_SCALING_FACTOR);
+      }
+      if (tl_on) {
+        const uint64_t t_end = MissTimelineAgg::now_ns();
+        int n_real_m = 0;
+        uint64_t min_q = UINT64_MAX, min_sub = UINT64_MAX, min_1cqe = UINT64_MAX;
+        uint64_t min_gu = UINT64_MAX, max_gu = 0, min_all = UINT64_MAX, max_all = 0;
+        uint64_t max_d0 = 0, max_d1 = 0, sum_b0 = 0, sum_b1 = 0;
+        for (const auto& r : streaming_pinned_cur_) {
+          if (r.already_ready) continue;
+          auto sl_tl = expert_cache_.get_slot_timeline(r.slot_id);
+          if (sl_tl.t_queued_ns == 0) continue;
+          n_real_m++;
+          if (sl_tl.t_queued_ns < min_q) min_q = sl_tl.t_queued_ns;
+          if (sl_tl.t_submit_ns && sl_tl.t_submit_ns < min_sub) min_sub = sl_tl.t_submit_ns;
+          if (sl_tl.t_first_cqe_ns && sl_tl.t_first_cqe_ns < min_1cqe) min_1cqe = sl_tl.t_first_cqe_ns;
+          if (sl_tl.t_gu_done_ns) {
+            if (sl_tl.t_gu_done_ns < min_gu) min_gu = sl_tl.t_gu_done_ns;
+            if (sl_tl.t_gu_done_ns > max_gu) max_gu = sl_tl.t_gu_done_ns;
+          }
+          if (sl_tl.t_all_done_ns) {
+            if (sl_tl.t_all_done_ns < min_all) min_all = sl_tl.t_all_done_ns;
+            if (sl_tl.t_all_done_ns > max_all) max_all = sl_tl.t_all_done_ns;
+          }
+          if (sl_tl.t_drv0_done_ns > max_d0) max_d0 = sl_tl.t_drv0_done_ns;
+          if (sl_tl.t_drv1_done_ns > max_d1) max_d1 = sl_tl.t_drv1_done_ns;
+          sum_b0 += sl_tl.drv0_bytes;
+          sum_b1 += sl_tl.drv1_bytes;
+        }
+        if (n_real_m > 0 && min_q < UINT64_MAX) {
+          auto& bk = g_miss_tl.b[std::min(n_real_m, 5)];
+          bk.cnt++;
+          bk.sum_miss += static_cast<uint64_t>(n_real_m);
+          bk.ev_wait_us += (g_miss_tl.t_ev_done_ns - g_miss_tl.t_ev_enter_ns) * 1e-3;
+          bk.req_q_us += (g_miss_tl.t_req_done_ns - g_miss_tl.t_ev_done_ns) * 1e-3;
+          if (min_sub < UINT64_MAX && min_sub >= min_q) bk.io_wake_us += (min_sub - min_q) * 1e-3;
+          bk.pass_a_sub_us += (t_pa1 - t_pa0) * 1e-3;
+          if (min_1cqe < UINT64_MAX && min_sub < UINT64_MAX && min_1cqe >= min_sub) bk.first_cqe_us += (min_1cqe - min_sub) * 1e-3;
+          if (min_gu < UINT64_MAX && min_gu >= min_q) bk.gu_min_us += (min_gu - min_q) * 1e-3;
+          if (max_gu >= min_q) bk.gu_max_us += (max_gu - min_q) * 1e-3;
+          if (min_all < UINT64_MAX && min_all >= min_q) bk.all_min_us += (min_all - min_q) * 1e-3;
+          if (max_all >= min_q) bk.all_max_us += (max_all - min_q) * 1e-3;
+          if (max_d0 >= min_q) bk.drv0_us += (max_d0 - min_q) * 1e-3;
+          if (max_d1 >= min_q) bk.drv1_us += (max_d1 - min_q) * 1e-3;
+          if (max_all > 0 && t_all_w >= max_all) bk.wake_us += (t_all_w - max_all) * 1e-3;
+          bk.blk_gu_us += (t_gu_w - t_pa1) * 1e-3;
+          bk.blk_w2_us += (t_all_w - t_w2_w0) * 1e-3;
+          bk.moe_wall_us += (t_end - g_miss_tl.t_ev_done_ns) * 1e-3;
+          bk.drv0_bytes += sum_b0;
+          bk.drv1_bytes += sum_b1;
+        }
       }
       streaming_pinned_prev_.swap(streaming_pinned_cur_);
       streaming_pinned_cur_.clear();

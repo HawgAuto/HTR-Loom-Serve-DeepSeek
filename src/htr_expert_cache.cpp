@@ -3,6 +3,8 @@
 #include "safetensors.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -35,6 +37,12 @@
 #endif
 
 namespace dsv41 {
+
+static inline uint64_t tl_now_ns() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 namespace {
 
@@ -348,6 +356,11 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
   for (int i = num_slots_ - 1; i >= num_slots_a_; --i) free_list_b_.push_back(i);
 
   slot_ready_flags_ = std::make_unique<std::atomic<uint8_t>[]>(static_cast<size_t>(num_slots_));
+  {
+    const char* te = std::getenv("DSV41_MISS_TIMELINE");
+    timeline_enabled_ = (te && *te && std::strcmp(te, "0") != 0);
+    if (timeline_enabled_) slot_tl_.assign(static_cast<size_t>(num_slots_), HtrSlotTimeline{});
+  }
   for (int i = 0; i < num_slots_; ++i) slot_ready_flags_[i].store(0u, std::memory_order_relaxed);
   expert_to_slot_.fill(-1);
   for (int i = 0; i < kMaxExperts; ++i) expert_resident_[i].store(0u, std::memory_order_relaxed);
@@ -412,6 +425,7 @@ void HtrExpertCache::init(const htr::HrxContext& ctx,
 
   // 5. Launch io_uring I/O worker thread
   stop_ = false;
+  wake_efd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   io_thread_ = std::thread(&HtrExpertCache::io_thread_main, this);
 
   std::fprintf(stderr,
@@ -463,7 +477,15 @@ void HtrExpertCache::shutdown() {
       stop_ = true;
     }
     cv_io_.notify_all();
+    if (wake_efd_ >= 0) {
+      uint64_t one = 1;
+      [[maybe_unused]] ssize_t _wr = ::write(wake_efd_, &one, sizeof(one));
+    }
     io_thread_.join();
+  }
+  if (wake_efd_ >= 0) {
+    ::close(wake_efd_);
+    wake_efd_ = -1;
   }
   for (int fd : open_fds_) {
     if (fd >= 0) ::close(fd);
@@ -746,6 +768,7 @@ void HtrExpertCache::build_pieces_locked(int slot_id, int expert_id, int /*layer
                                         loc.w13_file_off2, s1_13, sb + s0_13, 0);
       const int n_w2 = emit_interleaved(loc.w2_file_off,   s0_2,  sb + loc.w13_bytes,
                                         loc.w2_file_off2,  s1_2,  sb + loc.w13_bytes + s0_2, 1);
+      for (size_t pi = 0; pi < job->unsent.size(); ++pi) job->unsent[pi].piece_id = static_cast<uint16_t>(pi);
       job->gu_left.store(n_gu, std::memory_order_relaxed);
       job->total_left.store(n_gu + n_w2, std::memory_order_relaxed);
       return;
@@ -777,6 +800,7 @@ void HtrExpertCache::build_pieces_locked(int slot_id, int expert_id, int /*layer
       p_dn.job = job;
       job->unsent.push_back(std::move(p_dn));
 
+      for (size_t pi = 0; pi < job->unsent.size(); ++pi) job->unsent[pi].piece_id = static_cast<uint16_t>(pi);
       job->gu_left.store(1, std::memory_order_relaxed);
       job->total_left.store(2, std::memory_order_relaxed);
     } else {
@@ -820,6 +844,7 @@ void HtrExpertCache::build_pieces_locked(int slot_id, int expert_id, int /*layer
       p2.job = job;
       job->unsent.push_back(std::move(p2));
 
+      for (size_t pi = 0; pi < job->unsent.size(); ++pi) job->unsent[pi].piece_id = static_cast<uint16_t>(pi);
       job->gu_left.store(2, std::memory_order_relaxed);
       job->total_left.store(3, std::memory_order_relaxed);
     }
@@ -859,6 +884,7 @@ void HtrExpertCache::build_pieces_locked(int slot_id, int expert_id, int /*layer
   p_dn.job = job;
   job->unsent.push_back(std::move(p_dn));
 
+  for (size_t pi = 0; pi < job->unsent.size(); ++pi) job->unsent[pi].piece_id = static_cast<uint16_t>(pi);
   job->gu_left.store(1, std::memory_order_relaxed);
   job->total_left.store(2, std::memory_order_relaxed);
 }
@@ -904,6 +930,7 @@ int HtrExpertCache::alloc_slot_locked(uint8_t pool_id, bool is_prefill, bool all
     slots_[victim].last_prompt_id = 0;
     slots_[victim].promoted = false;
     slots_[victim].demoted = false;
+    slots_[victim].is_pred_landed = false;
     return victim;
   };
 
@@ -1196,6 +1223,7 @@ void HtrExpertCache::free_slot_locked(int slot_id) {
   sl.hit_count = 0;
   sl.promoted = false;
   sl.demoted = false;
+  sl.is_pred_landed = false;
   sl.job.reset();
   if (sl.pool_id == 0) free_list_a_.push_back(slot_id);
   else free_list_b_.push_back(slot_id);
@@ -1221,6 +1249,10 @@ bool HtrExpertCache::try_pin_layer_all(const int* expert_ids, int n_experts,
     if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
     sl.use_count += decay_scale_;
     sl.hit_count++;
+    if (sl.is_pred_landed) {
+      stats_.pred_hits++;
+      sl.is_pred_landed = false;
+    }
     if (use_eb_hyp_) {
       if (sl.s3_q == 3) s3_detach_locked(sid);
       sl.demoted = false;
@@ -1261,6 +1293,8 @@ void HtrExpertCache::request_layer_into(int layer,
   }
 
   bool queued_any = false;
+  std::vector<Piece> new_w13_pcs;
+  std::vector<Piece> new_w2_pcs;
 
   // 1. Settle outstanding speculative predictions for `layer`
   if (layer >= 0 && layer < Config::NUM_LAYERS && !layer_preds_[layer].empty()) {
@@ -1275,18 +1309,32 @@ void HtrExpertCache::request_layer_into(int layer,
       if (sl.job && sl.job->layer != layer) continue;
       if (is_selected(sl.expert_id)) {
         if (sl.state == SlotState::Landed) {
-          stats_.pred_hits++;
+          if (sl.is_pred_landed) {
+            stats_.pred_hits++;
+            sl.is_pred_landed = false;
+          }
           sl.demoted = false;
         } else if (sl.state == SlotState::LoadingPred && sl.job) {
           stats_.pred_promoted++;
+          sl.is_pred_landed = false;
+          sl.demoted = false;
           sl.state = SlotState::LoadingDemand;
           sl.job->prio = 0;
+          if (timeline_enabled_ && sid >= 0 && sid < static_cast<int>(slot_tl_.size())) {
+            auto& tl = slot_tl_[static_cast<size_t>(sid)];
+            if (tl.t_queued_ns == 0) {
+              tl = HtrSlotTimeline{};
+              tl.t_queued_ns = tl_now_ns();
+              tl.expert_id = sl.expert_id;
+            }
+          }
           int moved = 0;
           while (!sl.job->unsent.empty()) {
             Piece pc = std::move(sl.job->unsent.front());
             sl.job->unsent.pop_front();
             pc.prio = 0;
-            demand_q_.push_back(std::move(pc));
+            if (pc.mat_group == 0) new_w13_pcs.push_back(std::move(pc));
+            else new_w2_pcs.push_back(std::move(pc));
             moved++;
           }
           demand_pending_pieces_.fetch_add(moved + sl.job->inflight.load(std::memory_order_relaxed),
@@ -1334,8 +1382,7 @@ void HtrExpertCache::request_layer_into(int layer,
   }
 
   // 2. Pin hits or enqueue demand misses (stage w13 pieces ahead of w2 across all misses!)
-  std::vector<Piece> new_w13_pcs;
-  std::vector<Piece> new_w2_pcs;
+
   for (int ei = 0; ei < n_experts; ++ei) {
     const int eid = expert_ids[ei];
     const bool is_draft_only = (demote_new && demote_new[ei] != 0);
@@ -1374,18 +1421,31 @@ void HtrExpertCache::request_layer_into(int layer,
       res.w13_byte_off = sl.byte_off;
       res.w2_byte_off = sl.byte_off + disk_locs_[eid].w13_bytes;
       if (sl.state == SlotState::Landed) {
+        if (sl.is_pred_landed) {
+          stats_.pred_hits++;
+          sl.is_pred_landed = false;
+        }
         stats_.demand_hits++;
         res.already_ready = true;
       } else {
         if (sl.state != SlotState::LoadingDemand && sl.job) {
           sl.state = SlotState::LoadingDemand;
           sl.job->prio = 0;
+          if (timeline_enabled_ && sid >= 0 && sid < static_cast<int>(slot_tl_.size())) {
+            auto& tl = slot_tl_[static_cast<size_t>(sid)];
+            if (tl.t_queued_ns == 0) {
+              tl = HtrSlotTimeline{};
+              tl.t_queued_ns = tl_now_ns();
+              tl.expert_id = sl.expert_id;
+            }
+          }
           int moved = 0;
           while (!sl.job->unsent.empty()) {
             Piece pc = std::move(sl.job->unsent.front());
             sl.job->unsent.pop_front();
             pc.prio = 0;
-            demand_q_.push_back(std::move(pc));
+            if (pc.mat_group == 0) new_w13_pcs.push_back(std::move(pc));
+            else new_w2_pcs.push_back(std::move(pc));
             moved++;
           }
           demand_pending_pieces_.fetch_add(moved + sl.job->inflight.load(std::memory_order_relaxed),
@@ -1433,6 +1493,12 @@ void HtrExpertCache::request_layer_into(int layer,
       sl.job = job;
       set_slot_locked(eid, sid);
 
+      if (timeline_enabled_ && sid >= 0 && sid < static_cast<int>(slot_tl_.size())) {
+        auto& tl = slot_tl_[static_cast<size_t>(sid)];
+        tl = HtrSlotTimeline{};
+        tl.t_queued_ns = tl_now_ns();
+        tl.expert_id = eid;
+      }
       build_pieces_locked(sid, eid, layer, 0, job);
       int np = static_cast<int>(job->unsent.size());
       while (!job->unsent.empty()) {
@@ -1464,7 +1530,13 @@ void HtrExpertCache::request_layer_into(int layer,
   }
 
   lk.unlock();
-  if (queued_any) cv_io_.notify_one();
+  if (queued_any) {
+    cv_io_.notify_one();
+    if (wake_efd_ >= 0 && io_inflight_.load(std::memory_order_acquire) > 0) {
+      uint64_t one = 1;
+      [[maybe_unused]] ssize_t _wr = ::write(wake_efd_, &one, sizeof(one));
+    }
+  }
 }
 
 bool HtrExpertCache::is_gu_ready(int slot_id) const {
@@ -1519,20 +1591,42 @@ void HtrExpertCache::unpin_slots(const std::vector<HtrExpertReq>& reqs) {
   }
 }
 
-void HtrExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_ids) {
-  if (next_layer < 0 || next_layer >= Config::NUM_LAYERS) return;
-  if (demand_pending_pieces_.load(std::memory_order_relaxed) > 0) return;
+void HtrExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_ids,
+                                    int max_add, int max_active_jobs) {
+  if (next_layer < 0 || next_layer >= Config::NUM_LAYERS || expert_ids.empty() || max_add <= 0) return;
   std::unique_lock<std::mutex> lk(mu_);
-  if (!demand_q_.empty() || pred_q_.size() >= 8) return;
+  int active_jobs = 0;
+  int active_pool[2] = {0, 0};
+  for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+    for (int sid : layer_preds_[static_cast<size_t>(l)]) {
+      const auto& s = slots_[sid];
+      if (s.state == SlotState::LoadingPred) {
+        active_jobs++;
+        active_pool[s.pool_id ? 1 : 0]++;
+      }
+    }
+  }
+  if (active_jobs >= max_active_jobs) return;
+  static const int stage_cap = []() {
+    const char* e = std::getenv("DSV41_PRED_STAGE_CAP");
+    return (e && *e) ? std::max(2, std::atoi(e)) : 16;
+  }();
   bool queued_any = false;
   int added = 0;
-  auto& pred_list = layer_preds_[next_layer];
+  auto& pred_list = layer_preds_[static_cast<size_t>(next_layer)];
   for (int eid : expert_ids) {
-    if (added >= 2 || pred_q_.size() >= 12) break;
+    if (added >= max_add || active_jobs >= max_active_jobs) break;
     if (!has_expert_on_disk(eid) || find_slot_locked(eid) >= 0) continue;
+    const uint8_t pid = disk_locs_[eid].pool_id;
     int sid = -1;
     try {
-      sid = alloc_slot_locked(disk_locs_[eid].pool_id, false, /*allow_evict_am=*/false, -1, false, -1.0f, next_layer);
+      // First try free list / recycled s3_dem_q_ staging slots (zero ADAPT_LOG eviction!)
+      sid = alloc_slot_locked(pid, false, /*allow_evict_am=*/false, -1, false, -1.0f, next_layer);
+      // Bounded <=16-slot staging borrow per pool (<=0.3% of cache) so ADAPT_LOG stays protected!
+      if (sid < 0 &&
+          (static_cast<int>(s3_dem_q_[pid ? 1 : 0].size()) + active_pool[pid ? 1 : 0]) < stage_cap) {
+        sid = alloc_slot_locked(pid, false, /*allow_evict_am=*/true, -1, false, -1.0f, next_layer);
+      }
     } catch (...) { break; }
     if (sid < 0) continue;
     auto& sl = slots_[sid];
@@ -1547,21 +1641,92 @@ void HtrExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expe
     sl.pin_count = 0;
     sl.lru_tick = ++lru_clock_;
     if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
-    sl.use_count = 0.5f * decay_scale_;
+    sl.use_count = 0.05f * decay_scale_;
     sl.hit_count = 0;
-    if (use_eb_hyp_) { s3_detach_locked(sid); sl.demoted = false; hyp_touch_locked(sid, eid, false); }
-    else if (use_s3fifo_) s3_attach_locked(sid, 1, 0);
-    else { sl.promoted = false; sl.demoted = false; }
+    sl.demoted = true;
+    sl.is_pred_landed = true;
+    if (use_eb_hyp_) {
+      s3_detach_locked(sid);
+      hyp_touch_locked(sid, eid, false);
+    } else if (use_s3fifo_) {
+      s3_attach_locked(sid, 3, 0);
+    } else {
+      sl.promoted = false;
+    }
     sl.job = job;
     set_slot_locked(eid, sid);
     pred_list.push_back(sid);
     build_pieces_locked(sid, eid, next_layer, 1, job);
-    for (const auto& pc : job->unsent) pred_q_.push_back(pc);
+    // Queue w13 pieces before w2 so mid-flight promotion finishes w13 first!
+    for (const auto& pc : job->unsent) if (pc.mat_group == 0) pred_q_.push_back(pc);
+    for (const auto& pc : job->unsent) if (pc.mat_group != 0) pred_q_.push_back(pc);
     queued_any = true;
     added++;
+    active_jobs++;
+    active_pool[pid ? 1 : 0]++;
   }
   lk.unlock();
   if (queued_any) cv_io_.notify_one();
+}
+
+int HtrExpertCache::prune_layer_preds_ex(int cur_layer, const int* keep_ids, int n_keep) {
+  if (cur_layer < 0 || cur_layer >= Config::NUM_LAYERS) return 0;
+  std::lock_guard<std::mutex> lk(mu_);
+  int pruned = 0;
+  auto is_kept = [&](int eid) {
+    for (int i = 0; i < n_keep; ++i) if (keep_ids[i] == eid) return true;
+    return false;
+  };
+  for (int l = 0; l <= cur_layer; ++l) {
+    auto& pred_list = layer_preds_[static_cast<size_t>(l)];
+    if (pred_list.empty()) continue;
+    for (size_t i = 0; i < pred_list.size(); ) {
+      int sid = pred_list[i];
+      auto& sl = slots_[sid];
+      const bool keep = (l == cur_layer) && sl.expert_id >= 0 && is_kept(sl.expert_id);
+      if (keep) {
+        ++i;
+        continue;
+      }
+      if (sl.state == SlotState::LoadingPred && sl.job && sl.job->layer == l) {
+        int inf = sl.job->inflight.load(std::memory_order_acquire);
+        int uns = static_cast<int>(sl.job->unsent.size());
+        if (inf == 0) {
+          sl.job->abandoned.store(true, std::memory_order_release);
+          sl.job->unsent.clear();
+          stats_.pred_canceled++;
+          free_slot_locked(sid);
+          pred_list.erase(pred_list.begin() + static_cast<std::ptrdiff_t>(i));
+          pruned++;
+          continue;
+        } else if (uns >= 1) {
+          sl.job->abandoned.store(true, std::memory_order_release);
+          sl.job->unsent.clear();
+          stats_.pred_abandoned++;
+          clear_meta_evicted_locked(sl.expert_id);
+          clear_slot_if_match_locked(sl.expert_id, sid);
+          sl.expert_id = -1;
+          sl.is_pred_landed = false;
+          sl.state = SlotState::Abandoning;
+          pred_list.erase(pred_list.begin() + static_cast<std::ptrdiff_t>(i));
+          pruned++;
+          continue;
+        }
+      } else if (sl.state == SlotState::Landed && sl.is_pred_landed && sl.pin_count == 0) {
+        stats_.pred_demoted++;
+        sl.demoted = true;
+        if (use_eb_hyp_ || use_s3fifo_) s3_attach_locked(sid, 3, 0);
+        pred_list.erase(pred_list.begin() + static_cast<std::ptrdiff_t>(i));
+        pruned++;
+        continue;
+      } else if (l < cur_layer) {
+        pred_list.erase(pred_list.begin() + static_cast<std::ptrdiff_t>(i));
+        continue;
+      }
+      ++i;
+    }
+  }
+  return pruned;
 }
 
 int HtrExpertCache::prune_layer_preds(int next_layer, const std::vector<int>& keep_ids) {
@@ -2356,6 +2521,14 @@ void HtrExpertCache::reset_stats() {
   stats_ = HtrExpertCacheStats{};
 }
 
+HtrSlotTimeline HtrExpertCache::get_slot_timeline(int slot_id) const {
+  if (!timeline_enabled_ || slot_id < 0 || slot_id >= static_cast<int>(slot_tl_.size())) {
+    return HtrSlotTimeline{};
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  return slot_tl_[static_cast<size_t>(slot_id)];
+}
+
 void HtrExpertCache::io_thread_main() {
   struct io_uring_params p = {};
   const unsigned ring_entries = 256;
@@ -2408,7 +2581,14 @@ void HtrExpertCache::io_thread_main() {
   // Strict NVMe-idle gate: with K3P v2 intra-expert 2x striping, demand misses use both drives,
   // so only submit speculative Crystal reads when zero demand pieces are in-flight!
   const int pred_tail_thresh = 0;
-  const int eff_pred_max = is_2x ? std::min(opts_.pred_max_inflight, 4) : std::min(opts_.pred_max_inflight, 2);
+  static const int pred_inf_env = []() {
+    const char* e = std::getenv("DSV41_PRED_MAX_INFLIGHT");
+    return (e && *e) ? std::max(1, std::atoi(e)) : 0;
+  }();
+  const int eff_pred_max = (pred_inf_env > 0) ? pred_inf_env
+                           : (is_2x ? std::min(opts_.pred_max_inflight, 2) : std::min(opts_.pred_max_inflight, 1));
+  static constexpr uint64_t kWakeUserData = 0xFFFFFFFFFFFFFFFEULL;
+  bool wake_armed = false;
 
   auto pop_next_piece_locked = [&](Piece& out) -> bool {
     if (!demand_q_.empty()) {
@@ -2442,7 +2622,16 @@ void HtrExpertCache::io_thread_main() {
       if (best_idx != SIZE_MAX) {
         Piece pc = std::move(pred_q_[best_idx]);
         pred_q_.erase(pred_q_.begin() + static_cast<std::ptrdiff_t>(best_idx));
-        if (!pc.job->unsent.empty()) pc.job->unsent.pop_front();
+        bool found_unsent = false;
+        auto& uq = pc.job->unsent;
+        for (auto it = uq.begin(); it != uq.end(); ++it) {
+          if (it->piece_id == pc.piece_id) {
+            uq.erase(it);
+            found_unsent = true;
+            break;
+          }
+        }
+        if (!found_unsent) return false;
         out = std::move(pc);
         return true;
       }
@@ -2464,7 +2653,16 @@ void HtrExpertCache::io_thread_main() {
         if (!arbiter_ && demand_inflight > 0) break;
         Piece chosen = std::move(bg_q_[i]);
         bg_q_.erase(bg_q_.begin() + static_cast<std::ptrdiff_t>(i));
-        if (!chosen.job->unsent.empty()) chosen.job->unsent.pop_front();
+        bool found_unsent = false;
+        auto& uq = chosen.job->unsent;
+        for (auto it = uq.begin(); it != uq.end(); ++it) {
+          if (it->piece_id == chosen.piece_id) {
+            uq.erase(it);
+            found_unsent = true;
+            break;
+          }
+        }
+        if (!found_unsent) continue;
         out = std::move(chosen);
         return true;
       }
@@ -2528,7 +2726,31 @@ void HtrExpertCache::io_thread_main() {
       if (!stop_) std::this_thread::sleep_for(std::chrono::microseconds(50));
       continue;
     }
+    if (wake_efd_ >= 0 && !wake_armed) {
+      unsigned sq_idx = (*sq_tail) & (*sq_mask);
+      struct io_uring_sqe* sqe = &sqes[sq_idx];
+      std::memset(sqe, 0, sizeof(*sqe));
+      sqe->opcode = IORING_OP_POLL_ADD;
+      sqe->fd = wake_efd_;
+      sqe->poll32_events = POLLIN;
+      sqe->user_data = kWakeUserData;
+      sq_arr[sq_idx] = sq_idx;
+      __atomic_store_n(sq_tail, *sq_tail + 1, __ATOMIC_RELEASE);
+      to_submit++;
+      wake_armed = true;
+    }
 
+    if (timeline_enabled_ && to_submit > 0) {
+      const uint64_t ts = tl_now_ns();
+      for (int id = 0; id < max_qd; ++id) {
+        const auto& pc = inflight_slots[id];
+        if (pc.job && pc.prio == 0 && !pc.job->is_ring &&
+            pc.slot_id >= 0 && pc.slot_id < static_cast<int>(slot_tl_.size())) {
+          auto& tl = slot_tl_[static_cast<size_t>(pc.slot_id)];
+          if (tl.t_submit_ns == 0) tl.t_submit_ns = ts;
+        }
+      }
+    }
     int rc = static_cast<int>(::syscall(__NR_io_uring_enter, rfd, to_submit, 1,
                                         IORING_ENTER_GETEVENTS, nullptr, 0));
     if (rc < 0 && errno == EINTR) continue;
@@ -2541,9 +2763,16 @@ void HtrExpertCache::io_thread_main() {
       int n_done = 0;
       while (head != tail && n_done < 128) {
         struct io_uring_cqe* cqe = &cqes[head & (*cq_mask)];
-        int id = static_cast<int>(cqe->user_data);
+        uint64_t ud = cqe->user_data;
         int res = cqe->res;
         head++;
+        if (ud == kWakeUserData) {
+          wake_armed = false;
+          uint64_t drain = 0;
+          if (wake_efd_ >= 0) [[maybe_unused]] ssize_t _rd = ::read(wake_efd_, &drain, sizeof(drain));
+          continue;
+        }
+        int id = static_cast<int>(ud);
         done_batch[n_done++] = {std::move(inflight_slots[id]), id, res};
       }
       __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
@@ -2559,6 +2788,7 @@ void HtrExpertCache::io_thread_main() {
         }
       }
 
+      const uint64_t t_cqe_now = timeline_enabled_ ? tl_now_ns() : 0ULL;
       std::lock_guard<std::mutex> lk(mu_);
       bool notify_waiters = false;
       for (int di = 0; di < n_done; ++di) {
@@ -2574,6 +2804,18 @@ void HtrExpertCache::io_thread_main() {
           if (arbiter_) arbiter_->moe_demand_end(pc.drive_id);
           demand_pending_pieces_.fetch_sub(1, std::memory_order_relaxed);
           stats_.bytes_demand += (res > 0 ? static_cast<uint64_t>(res) : 0ULL);
+          if (timeline_enabled_ && !pc.job->is_ring &&
+              pc.slot_id >= 0 && pc.slot_id < static_cast<int>(slot_tl_.size())) {
+            auto& tl = slot_tl_[static_cast<size_t>(pc.slot_id)];
+            if (tl.t_first_cqe_ns == 0) tl.t_first_cqe_ns = t_cqe_now;
+            if (pc.drive_id == 0) {
+              tl.t_drv0_done_ns = t_cqe_now;
+              tl.drv0_bytes += (res > 0 ? static_cast<uint32_t>(res) : 0u);
+            } else {
+              tl.t_drv1_done_ns = t_cqe_now;
+              tl.drv1_bytes += (res > 0 ? static_cast<uint32_t>(res) : 0u);
+            }
+          }
         } else if (pc.prio == 1) {
           pred_inflight--;
           if (arbiter_) arbiter_->moe_spec_end(pc.drive_id);
@@ -2605,6 +2847,10 @@ void HtrExpertCache::io_thread_main() {
             if (!job.is_ring && find_slot_locked(job.expert_id) == pc.slot_id) {
               publish_meta_w13_locked(pc.slot_id, job.expert_id);
             }
+            if (timeline_enabled_ && !job.is_ring &&
+                pc.slot_id >= 0 && pc.slot_id < static_cast<int>(slot_tl_.size())) {
+              slot_tl_[static_cast<size_t>(pc.slot_id)].t_gu_done_ns = t_cqe_now;
+            }
             slot_ready_flags_[pc.slot_id].fetch_or(1u, std::memory_order_release);
             notify_waiters = true;
           }
@@ -2613,10 +2859,17 @@ void HtrExpertCache::io_thread_main() {
         if (tot == 0) {
           auto& sl = slots_[pc.slot_id];
           sl.state = SlotState::Landed;
+          if (sl.is_pred_landed && use_eb_hyp_) {
+            s3_attach_locked(pc.slot_id, 3, 0);
+          }
           // Publish w2 meta BEFORE setting all_ready flag!
           if (!job.is_ring && find_slot_locked(job.expert_id) == pc.slot_id) {
             publish_meta_w13_locked(pc.slot_id, job.expert_id);
             publish_meta_w2_locked(pc.slot_id, job.expert_id);
+          }
+          if (timeline_enabled_ && !job.is_ring &&
+              pc.slot_id >= 0 && pc.slot_id < static_cast<int>(slot_tl_.size())) {
+            slot_tl_[static_cast<size_t>(pc.slot_id)].t_all_done_ns = t_cqe_now;
           }
           slot_ready_flags_[pc.slot_id].store(3u, std::memory_order_release);
           sl.job.reset();
